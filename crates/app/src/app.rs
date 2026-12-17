@@ -12,10 +12,10 @@ use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{column, container, row, stack};
 use iced::{Element, Fill, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
 use music_core::{
-    AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistInfo, DownloadItem,
-    ImportedItem, LibraryItemId, LibraryProvider, Mbid, Page as ResultPage, RemoteArtist,
-    RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongSort,
-    StreamOptions,
+    AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
+    DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, Mbid, Page as ResultPage,
+    RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider,
+    Song, SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -93,6 +93,8 @@ pub enum Message {
     Control(PlayerCommand),
     /// Fetch an album's songs, then play or queue them.
     PlayAlbum(AlbumId, Placement),
+    /// Fetch an artist's songs (discography order), then play or queue them.
+    PlayArtist(ArtistId, Placement),
     Enqueue(Result<Vec<Song>, String>, Placement),
     SeekPreview(f32),
     SeekCommit,
@@ -503,6 +505,7 @@ impl App {
                     move |result| Message::Enqueue(result, placement),
                 )
             }
+            Message::PlayArtist(id, placement) => self.play_artist(id, false, placement),
             Message::Enqueue(result, placement) => match result {
                 Ok(songs) => self.enqueue(songs, placement, 0),
                 Err(error) => self.toast(error, true),
@@ -975,31 +978,8 @@ impl App {
                     let songs = state.top_songs.clone();
                     return self.enqueue(songs, Placement::Now, 0);
                 }
-                let Some(library) = self.library.clone() else {
-                    return Task::none();
-                };
                 let artist = state.id.clone();
-                Task::perform(
-                    async move {
-                        library
-                            .artist_songs(&artist, ARTIST_SONGS)
-                            .await
-                            .map(|mut songs| {
-                                if shuffle {
-                                    songs.shuffle(&mut rand::rng());
-                                } else {
-                                    // Discography order: oldest album first, then disc and track.
-                                    songs.sort_by(|a, b| {
-                                        (a.year, &a.album, a.disc, a.track)
-                                            .cmp(&(b.year, &b.album, b.disc, b.track))
-                                    });
-                                }
-                                songs
-                            })
-                            .map_err(|e| describe(&e))
-                    },
-                    |result| Message::Enqueue(result, Placement::Now),
-                )
+                self.play_artist(artist, shuffle, Placement::Now)
             }
             (PageMessage::SongsLoaded { generation, result }, Screen::Songs(state)) => {
                 state.loaded(generation, result);
@@ -1649,6 +1629,34 @@ impl App {
     fn seek_to(&mut self, position: Duration) {
         self.position = position;
         self.send(PlayerCommand::Seek(position));
+    }
+
+    /// Fetch an artist's songs, shuffled or in discography order, then play or queue them.
+    fn play_artist(&self, artist: ArtistId, shuffle: bool, placement: Placement) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move {
+                library
+                    .artist_songs(&artist, ARTIST_SONGS)
+                    .await
+                    .map(|mut songs| {
+                        if shuffle {
+                            songs.shuffle(&mut rand::rng());
+                        } else {
+                            // Discography order: oldest album first, then disc and track.
+                            songs.sort_by(|a, b| {
+                                (a.year, &a.album, a.disc, a.track)
+                                    .cmp(&(b.year, &b.album, b.disc, b.track))
+                            });
+                        }
+                        songs
+                    })
+                    .map_err(|e| describe(&e))
+            },
+            move |result| Message::Enqueue(result, placement),
+        )
     }
 
     fn enqueue(&mut self, songs: Vec<Song>, placement: Placement, start: usize) -> Task<Message> {

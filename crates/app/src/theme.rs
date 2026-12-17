@@ -6,7 +6,8 @@ use iced::widget::{button, container, scrollable, slider, text_input};
 use iced::{Border, Color, Shadow, Theme, Vector};
 
 pub const ACCENT: Color = Color::from_rgb(0.42, 0.55, 1.0);
-const BACKGROUND: Color = Color::from_rgb(0.071, 0.075, 0.086);
+/// The window background; also the ink on light buttons.
+pub const BACKGROUND: Color = Color::from_rgb(0.071, 0.075, 0.086);
 const SURFACE: Color = Color::from_rgb(0.102, 0.106, 0.122);
 const SURFACE_RAISED: Color = Color::from_rgb(0.141, 0.149, 0.169);
 const TEXT: Color = Color::from_rgb(0.92, 0.93, 0.95);
@@ -164,6 +165,52 @@ pub fn primary_round(_theme: &Theme, status: button::Status) -> button::Style {
         },
         shadow: Shadow::default(),
         snap: true,
+    }
+}
+
+/// The smaller light round buttons beside a card's play button.
+pub fn light_round(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => Color::WHITE,
+        button::Status::Pressed => alpha(TEXT, 0.75),
+        _ => alpha(TEXT, 0.9),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: BACKGROUND,
+        border: Border {
+            radius: 100.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Dims cover art while its hover controls are showing.
+pub fn art_overlay(radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..container::Style::default().background(alpha(Color::BLACK, 0.55))
+    }
+}
+
+pub fn tooltip(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            radius: RADIUS.into(),
+            ..Border::default()
+        },
+        shadow: Shadow {
+            color: alpha(Color::BLACK, 0.5),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
+        },
+        text_color: Some(TEXT),
+        ..container::Style::default().background(SURFACE_RAISED)
     }
 }
 

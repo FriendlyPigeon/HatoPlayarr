@@ -1,9 +1,11 @@
 //! Shared view helpers: cover art, album cards, the virtualized grid, links and states.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use iced::widget::{
     Space, button, column, container, hover, image, responsive, row, scrollable, sensor, text,
+    tooltip,
 };
 use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::{Album, ArtistRef, LibraryItemId};
@@ -24,6 +26,8 @@ const CARD_GAP: f32 = 20.0;
 const CARD_TEXT_HEIGHT: f32 = 46.0;
 /// Rows rendered above and below the visible ones, so fast scrolling doesn't flash empty.
 const OVERSCAN_ROWS: usize = 2;
+/// How long the pointer rests on a button before its tooltip appears.
+const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 /// Cover art (or a placeholder) that requests its image when scrolled into view.
 pub fn cover<'a>(images: &'a Images, key: Option<ImageKey>, size: f32) -> Element<'a, Message> {
@@ -97,23 +101,16 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
             .map(|id| ImageKey::cover(id, images::THUMB)),
         size,
     );
-    let play = button(icon(Icon::Play, 22.0))
-        .padding(10)
-        .style(theme::primary_round)
-        .on_press(Message::PlayAlbum(album.id.clone(), Placement::Now));
-    let overlay = container(play)
-        .width(Fill)
-        .height(Fill)
-        .align_x(Alignment::End)
-        .align_y(Alignment::End)
-        .padding(10);
+    let controls = art_controls(size, theme::RADIUS, |placement| {
+        Message::PlayAlbum(album.id.clone(), placement)
+    });
     let subtitle = match album.year {
         Some(year) => format!("{} · {year}", album.artist_line()),
         None => album.artist_line(),
     };
     button(
         column![
-            hover(art, overlay),
+            hover(art, controls),
             column![line(&album.name, 14.0), muted_line(subtitle, 12.0)].spacing(2)
         ]
         .spacing(8)
@@ -122,6 +119,81 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
     .padding(0)
     .style(theme::flat(false))
     .on_press(Message::Navigate(Route::Album(album.id.clone())))
+    .into()
+}
+
+/// Feishin-style controls over a card's art while it's hovered: the art dims and "play next",
+/// "play" and "add to queue" sit across its middle at a quarter, half and three quarters of the
+/// width. `play` builds the message for each placement.
+fn art_controls<'a>(
+    size: f32,
+    radius: f32,
+    play: impl Fn(Placement) -> Message,
+) -> Element<'a, Message> {
+    let primary = (size * 0.25).clamp(32.0, 56.0);
+    let secondary = (size * 0.16).clamp(24.0, 36.0);
+    let slot = |control| container(control).width(Fill).align_x(Alignment::Center);
+    let buttons = row![
+        slot(round_button(
+            Icon::PlayNext,
+            secondary,
+            "Play next",
+            true,
+            play(Placement::Next)
+        )),
+        slot(round_button(
+            Icon::Play,
+            primary,
+            "Play",
+            false,
+            play(Placement::Now)
+        )),
+        slot(round_button(
+            Icon::Add,
+            secondary,
+            "Add to queue",
+            true,
+            play(Placement::Last)
+        )),
+    ]
+    .width(Fill)
+    .align_y(Alignment::Center)
+    // Three equal slots across the middle 3/4 put the centers at 25%, 50% and 75%.
+    .padding([0.0, size / 8.0]);
+    container(buttons)
+        .center(Fill)
+        .style(theme::art_overlay(radius))
+        .into()
+}
+
+/// A round icon button with a tooltip: the accent play button, or a smaller light one.
+fn round_button<'a>(
+    kind: Icon,
+    diameter: f32,
+    tip: &'a str,
+    light: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let (style, ink): (fn(&iced::Theme, button::Status) -> button::Style, _) = if light {
+        (theme::light_round, Some(theme::BACKGROUND))
+    } else {
+        (theme::primary_round, None)
+    };
+    let control = button(container(tinted(kind, (diameter * 0.55).round(), ink)).center(Fill))
+        .width(diameter)
+        .height(diameter)
+        .padding(0)
+        .style(style)
+        .on_press(message);
+    tooltip(
+        control,
+        container(text(tip).size(12))
+            .padding([4, 8])
+            .style(theme::tooltip),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .delay(TOOLTIP_DELAY)
     .into()
 }
 
@@ -356,9 +428,13 @@ pub fn artist_card<'a>(
     let subtitle = artist.album_count.map_or(String::new(), |n| {
         crate::format::count(n, "album", "albums")
     });
+    let art = portrait(images, artist_image_key(artist, images::THUMB), size);
+    let controls = art_controls(size, size / 2.0, |placement| {
+        Message::PlayArtist(artist.id.clone(), placement)
+    });
     button(
         column![
-            portrait(images, artist_image_key(artist, images::THUMB), size),
+            hover(art, controls),
             column![line(&artist.name, 14.0), muted_line(subtitle, 12.0)]
                 .spacing(2)
                 .align_x(Alignment::Center),
