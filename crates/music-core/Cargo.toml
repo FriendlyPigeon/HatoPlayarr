@@ -1,0 +1,21 @@
+[package]
+name = "music-core"
+description = "Provider-agnostic domain model and provider traits"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# In-memory LibraryProvider for tests and offline UI work.
+memory = []
+
+[dependencies]
+async-trait.workspace = true
+unicode-normalization.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

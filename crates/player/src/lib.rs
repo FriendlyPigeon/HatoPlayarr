@@ -1,0 +1,14 @@
+//! Everything about playing music that isn't UI: the queue, the controller actor that drives
+//! the audio engine, scrobbling and Auto DJ. Depends only on `music-core` traits, so it works
+//! with any library, similarity or audio backend.
+
+pub mod auto_dj;
+mod controller;
+pub mod queue;
+pub mod scrobble;
+
+pub use auto_dj::{AutoDjMode, AutoDjSettings, AutoDjStrategy};
+pub use controller::{
+    PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, spawn,
+};
+pub use queue::{Origin, Queue, QueueItem, Repeat};

@@ -1,0 +1,5 @@
+{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome","serverVersion":"0.58.0","openSubsonic":true,
+"artists":{"lastModified":1733000000000,"ignoredArticles":"The El La Los Las Le Les","index":[
+{"name":"B","artist":[{"id":"b1","name":"Björk","coverArt":"ar-b1_0","albumCount":9,"artistImageUrl":"https://example.com/bjork.jpg","musicBrainzId":"87c5dedd-371d-4a53-9f7f-80522fb7f3cb","sortName":"björk","roles":["albumartist","artist"]}]},
+{"name":"R","artist":[{"id":"4tZwfgrHOc3mvqYlEYSvVi","name":"Radiohead","coverArt":"ar-4tZwfgrHOc3mvqYlEYSvVi_0","albumCount":9,"starred":"2025-01-02T10:00:00Z","musicBrainzId":"a74b1b7f-71a5-4011-9441-d0b5e4122711"}]}
+]}}}

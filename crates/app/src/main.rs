@@ -1,0 +1,36 @@
+//! Desktop music player: Navidrome for the library, Lidarr for getting new music.
+
+mod app;
+mod format;
+mod icons;
+mod images;
+mod media_controls;
+mod persist;
+mod player_bridge;
+mod router;
+mod screens;
+mod services;
+mod settings;
+mod theme;
+mod ui;
+mod widgets;
+
+use tracing_subscriber::EnvFilter;
+
+fn main() -> iced::Result {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,wgpu=warn,naga=warn,iced_wgpu=warn")),
+        )
+        .init();
+
+    iced::application(app::App::boot, app::App::update, app::App::view)
+        .title(app::App::title)
+        .subscription(app::App::subscription)
+        .theme(app::App::theme)
+        .window_size((1320.0, 860.0))
+        // Closing goes through `Message::CloseRequested`, which saves the queue first.
+        .exit_on_close_request(false)
+        .run()
+}

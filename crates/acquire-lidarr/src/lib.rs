@@ -1,0 +1,887 @@
+//! [`AcquisitionProvider`] for Lidarr (API v1), ported from the Feishin fork's Lidarr client.
+//!
+//! Safety rules, same as the fork: adding an artist never wants anything by default
+//! (`monitor: none`), and requesting an album wants only that album.
+
+pub mod types;
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use music_core::{
+    AcquisitionCapabilities, AcquisitionOptions, AcquisitionProvider, AcquisitionStatus,
+    AlbumAcquisitionState, DownloadItem, ImportedItem, Mbid, MonitorMode, NamedOption,
+    ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result,
+    RootFolder, TrackedArtist,
+};
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::types as wire;
+
+#[derive(Debug, Clone)]
+pub struct LidarrConfig {
+    /// Lidarr's web address, e.g. `http://localhost:8686` (a URL base path is fine).
+    pub url: Url,
+    pub api_key: String,
+}
+
+pub struct LidarrProvider {
+    http: reqwest::Client,
+    /// Root of the web UI, always ending in `/`.
+    root: Url,
+    api_key: String,
+}
+
+impl LidarrProvider {
+    pub fn new(config: LidarrConfig) -> Result<Self> {
+        let mut root = config.url;
+        if !root.path().ends_with('/') {
+            root.set_path(&format!("{}/", root.path()));
+        }
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        Ok(Self {
+            http,
+            root,
+            api_key: config.api_key,
+        })
+    }
+
+    fn endpoint(&self, path: &str) -> Url {
+        self.root
+            .join("api/v1/")
+            .and_then(|base| base.join(path))
+            .expect("valid Lidarr endpoint")
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let mut request = self
+            .http
+            .request(method, self.endpoint(path))
+            .header("X-Api-Key", &self.api_key)
+            .query(query);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(network_error)?;
+        let status = response.status();
+        let text = response.text().await.map_err(network_error)?;
+        if !status.is_success() {
+            return Err(http_error(status, &text));
+        }
+        // Some commands answer 2xx with an empty body.
+        let text = if text.trim().is_empty() {
+            "null"
+        } else {
+            &text
+        };
+        serde_json::from_str(text).map_err(|e| ProviderError::Decode(format!("{path}: {e}")))
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
+        self.call(Method::GET, path, query, None).await
+    }
+
+    async fn send<B: Serialize>(&self, method: Method, path: &str, body: &B) -> Result<Value> {
+        let body = serde_json::to_value(body).map_err(|e| ProviderError::Other(e.to_string()))?;
+        self.call(method, path, &[], Some(&body)).await
+    }
+
+    async fn tracked_artist(&self, mbid: &Mbid) -> Result<Option<wire::Artist>> {
+        let artists: Vec<wire::Artist> = self.get("artist", &[("mbId", mbid.to_string())]).await?;
+        Ok(artists.into_iter().find(|a| a.tracked_id().is_some()))
+    }
+
+    async fn tracked_album(&self, mbid: &Mbid) -> Result<Option<wire::Album>> {
+        let albums: Vec<wire::Album> = self
+            .get("album", &[("foreignAlbumId", mbid.to_string())])
+            .await?;
+        Ok(albums
+            .into_iter()
+            .find(|a| a.foreign_album_id == mbid.as_str() && a.tracked_id().is_some()))
+    }
+
+    /// The artist as Lidarr's metadata server knows it, raw (to post back when adding).
+    async fn lookup_artist(&self, mbid: &Mbid) -> Result<Option<Value>> {
+        let found: Vec<Value> = self
+            .get("artist/lookup", &[("term", format!("lidarr:{mbid}"))])
+            .await?;
+        Ok(found
+            .into_iter()
+            .find(|a| a.get("foreignArtistId").and_then(Value::as_str) == Some(mbid.as_str())))
+    }
+
+    async fn lookup_album(&self, mbid: &Mbid) -> Result<Option<Value>> {
+        let found: Vec<Value> = self
+            .get("album/lookup", &[("term", format!("lidarr:{mbid}"))])
+            .await?;
+        Ok(found
+            .into_iter()
+            .find(|a| a.get("foreignAlbumId").and_then(Value::as_str) == Some(mbid.as_str())))
+    }
+
+    async fn queue(&self) -> Result<Vec<wire::QueueItem>> {
+        let page: wire::QueuePage = self
+            .get(
+                "queue",
+                &[
+                    ("page", "1".into()),
+                    ("pageSize", "200".into()),
+                    ("includeArtist", "true".into()),
+                    ("includeAlbum", "true".into()),
+                ],
+            )
+            .await?;
+        Ok(page.records)
+    }
+
+    /// Root folder and profiles: the caller's choice, else the root folder's defaults, else
+    /// the first of each.
+    async fn defaults(&self, options: &RequestOptions) -> Result<(String, i64, i64)> {
+        if let (Some(root), Some(quality), Some(metadata)) = (
+            &options.root_folder,
+            options.quality_profile_id,
+            options.metadata_profile_id,
+        ) {
+            return Ok((root.clone(), quality, metadata));
+        }
+        let effective = self.options().await?.effective(
+            options.root_folder.as_deref(),
+            options.quality_profile_id,
+            options.metadata_profile_id,
+        );
+        let missing = |what: &str| ProviderError::Other(format!("Lidarr has no {what} set up"));
+        Ok((
+            effective
+                .root_folder
+                .ok_or_else(|| missing("root folder"))?,
+            effective
+                .quality_profile_id
+                .ok_or_else(|| missing("quality profile"))?,
+            effective
+                .metadata_profile_id
+                .ok_or_else(|| missing("metadata profile"))?,
+        ))
+    }
+
+    async fn monitor_and_search(&self, album_id: i64, monitored: bool, search: bool) -> Result<()> {
+        self.send(
+            Method::PUT,
+            "album/monitor",
+            &wire::MonitorAlbums {
+                album_ids: vec![album_id],
+                monitored,
+            },
+        )
+        .await?;
+        if search {
+            self.search(album_id).await?;
+        }
+        Ok(())
+    }
+
+    async fn search(&self, album_id: i64) -> Result<()> {
+        self.send(
+            Method::POST,
+            "command",
+            &wire::Command {
+                name: "AlbumSearch",
+                album_ids: Some(vec![album_id]),
+                artist_id: None,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn request_album(&self, album: &Mbid, options: &RequestOptions) -> Result<()> {
+        if let Some(tracked) = self.tracked_album(album).await? {
+            let id = tracked.tracked_id().expect("tracked");
+            return self.monitor_and_search(id, true, options.search_now).await;
+        }
+        // Not in Lidarr yet: add just this album. Lidarr adds the artist too if needed, with
+        // nothing else wanted.
+        let lookup = self
+            .lookup_album(album)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        let (root, quality, metadata) = self.defaults(options).await?;
+        let body = add_album_body(lookup, &root, quality, metadata, options.search_now);
+        self.call::<Value>(Method::POST, "album", &[], Some(&body))
+            .await
+            .map(drop)
+    }
+
+    async fn request_artist(&self, artist: &Mbid, options: &RequestOptions) -> Result<()> {
+        if self.tracked_artist(artist).await?.is_some() {
+            return Ok(());
+        }
+        let lookup = self
+            .lookup_artist(artist)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        let (root, quality, metadata) = self.defaults(options).await?;
+        let body = add_artist_body(lookup, &root, quality, metadata, options);
+        self.call::<Value>(Method::POST, "artist", &[], Some(&body))
+            .await
+            .map(drop)
+    }
+
+    fn image_url(&self, images: &[wire::Image], kind: &str) -> Option<String> {
+        let image = images
+            .iter()
+            .find(|image| image.cover_type.eq_ignore_ascii_case(kind))?;
+        // Remote (cover art archive, fanart.tv) URLs need no key; prefer them.
+        if let Some(remote) = image.remote_url.as_deref().filter(|u| !u.is_empty()) {
+            return Some(remote.to_owned());
+        }
+        let local = image.url.as_deref().filter(|u| !u.is_empty())?;
+        // Behind a URL base, Lidarr may already include it (`/lidarr/MediaCover/...`).
+        let base = self.root.path().trim_end_matches('/');
+        let mut url = if !base.is_empty() && local.starts_with(&format!("{base}/")) {
+            self.root.join(local).ok()?
+        } else {
+            self.root.join(local.trim_start_matches('/')).ok()?
+        };
+        url.query_pairs_mut().append_pair("apikey", &self.api_key);
+        Some(url.into())
+    }
+
+    fn remote_artist(&self, artist: wire::Artist) -> RemoteArtist {
+        let image_url = self
+            .image_url(&artist.images, "poster")
+            .or_else(|| self.image_url(&artist.images, "fanart"));
+        let tracked = artist.tracked_id().map(|id| TrackedArtist {
+            provider_id: id.to_string(),
+            monitored: artist.monitored,
+            album_count: artist.statistics.as_ref().and_then(|s| s.album_count),
+            track_file_count: artist.statistics.as_ref().and_then(|s| s.track_file_count),
+        });
+        RemoteArtist {
+            mbid: Mbid::new(artist.foreign_artist_id),
+            name: artist.artist_name,
+            disambiguation: artist.disambiguation.filter(|d| !d.is_empty()),
+            overview: artist.overview.filter(|o| !o.is_empty()),
+            image_url,
+            tracked,
+        }
+    }
+
+    fn remote_album(
+        &self,
+        album: wire::Album,
+        artist: Option<&wire::Artist>,
+        downloading: &HashMap<i64, f32>,
+    ) -> RemoteAlbum {
+        let artist = album.artist.as_ref().or(artist);
+        let state = album_state(&album, downloading);
+        RemoteAlbum {
+            provider_id: album.tracked_id().map(|id| id.to_string()),
+            mbid: Mbid::new(album.foreign_album_id.clone()),
+            cover_url: self.image_url(&album.images, "cover"),
+            artist_name: artist.map(|a| a.artist_name.clone()).unwrap_or_default(),
+            artist_mbid: artist.map(|a| Mbid::new(a.foreign_artist_id.clone())),
+            year: album
+                .release_date
+                .as_deref()
+                .and_then(|date| date.get(..4))
+                .and_then(|year| year.parse().ok()),
+            release_type: album
+                .album_type
+                .as_deref()
+                .unwrap_or("album")
+                .to_lowercase(),
+            secondary_types: album
+                .secondary_types
+                .iter()
+                .map(|t| t.name().to_lowercase())
+                .collect(),
+            track_count: album
+                .statistics
+                .as_ref()
+                .map(|s| s.track_count)
+                .filter(|n| *n > 0),
+            title: album.title,
+            state,
+        }
+    }
+}
+
+fn album_state(album: &wire::Album, downloading: &HashMap<i64, f32>) -> AlbumAcquisitionState {
+    let Some(id) = album.tracked_id() else {
+        return AlbumAcquisitionState::NotTracked;
+    };
+    if let Some(&progress) = downloading.get(&id) {
+        return AlbumAcquisitionState::Downloading { progress };
+    }
+    let stats = album.statistics.clone().unwrap_or_default();
+    let total = if stats.track_count > 0 {
+        stats.track_count
+    } else {
+        stats.total_track_count
+    };
+    match stats.track_file_count {
+        0 => AlbumAcquisitionState::Missing {
+            monitored: album.monitored,
+        },
+        have if total > 0 && have >= total => AlbumAcquisitionState::Available,
+        have => AlbumAcquisitionState::Partial { have, total },
+    }
+}
+
+fn monitor_name(mode: MonitorMode) -> &'static str {
+    match mode {
+        MonitorMode::None => "none",
+        MonitorMode::All => "all",
+        MonitorMode::Future => "future",
+        MonitorMode::Missing => "missing",
+        MonitorMode::Existing => "existing",
+        MonitorMode::Latest => "latest",
+        MonitorMode::First => "first",
+    }
+}
+
+/// `POST /artist` body: the lookup result plus where and how to add it.
+fn add_artist_body(
+    mut lookup: Value,
+    root: &str,
+    quality: i64,
+    metadata: i64,
+    options: &RequestOptions,
+) -> Value {
+    let wants_something = options.monitor != MonitorMode::None;
+    let fields = json!({
+        "rootFolderPath": root,
+        "qualityProfileId": quality,
+        "metadataProfileId": metadata,
+        "monitored": wants_something,
+        // Don't start wanting future releases unless asked to.
+        "monitorNewItems": if wants_something { "all" } else { "none" },
+        "addOptions": {
+            "monitor": monitor_name(options.monitor),
+            "searchForMissingAlbums": wants_something && options.search_now,
+        },
+    });
+    merge(&mut lookup, fields);
+    lookup
+}
+
+/// `POST /album` body: the album lookup result, wanted, with its artist added if needed
+/// (wanting nothing else).
+fn add_album_body(
+    mut lookup: Value,
+    root: &str,
+    quality: i64,
+    metadata: i64,
+    search: bool,
+) -> Value {
+    let artist_fields = json!({
+        "rootFolderPath": root,
+        "qualityProfileId": quality,
+        "metadataProfileId": metadata,
+        "monitored": true,
+        "monitorNewItems": "none",
+        "addOptions": { "monitor": "none", "searchForMissingAlbums": false },
+    });
+    if let Some(artist) = lookup.get_mut("artist") {
+        merge(artist, artist_fields);
+    }
+    merge(
+        &mut lookup,
+        json!({ "monitored": true, "addOptions": { "searchForNewAlbum": search } }),
+    );
+    lookup
+}
+
+fn merge(target: &mut Value, fields: Value) {
+    if let (Some(target), Value::Object(fields)) = (target.as_object_mut(), fields) {
+        target.extend(fields);
+    }
+}
+
+fn network_error(error: reqwest::Error) -> ProviderError {
+    if error.is_decode() {
+        ProviderError::Decode(error.to_string())
+    } else {
+        ProviderError::Network(error.to_string())
+    }
+}
+
+fn http_error(status: StatusCode, body: &str) -> ProviderError {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Unauthorized,
+        StatusCode::NOT_FOUND => ProviderError::NotFound,
+        _ => {
+            // Validation failures come as a list; other errors as `{ "message": ... }`.
+            let message = serde_json::from_str::<Vec<wire::ValidationError>>(body)
+                .ok()
+                .filter(|errors| !errors.is_empty())
+                .map(|errors| {
+                    errors
+                        .into_iter()
+                        .map(|e| e.error_message)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .or_else(|| {
+                    serde_json::from_str::<Value>(body)
+                        .ok()
+                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                })
+                .unwrap_or_else(|| body.chars().take(200).collect());
+            ProviderError::Server {
+                code: i64::from(status.as_u16()),
+                message,
+            }
+        }
+    }
+}
+
+/// Lidarr's `timeleft`: `hh:mm:ss`, or `d.hh:mm:ss` past a day.
+fn parse_time_left(text: &str) -> Option<Duration> {
+    let (days, clock) = match text.split_once('.') {
+        // A day count only when the part before the dot is all digits and a clock follows.
+        Some((days, clock))
+            if !days.is_empty()
+                && days.chars().all(|c| c.is_ascii_digit())
+                && clock.contains(':') =>
+        {
+            (days.parse::<u64>().ok()?, clock)
+        }
+        _ => (0, text),
+    };
+    let mut parts = clock.split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    Some(
+        Duration::from_secs(days * 86_400 + hours * 3600 + minutes * 60)
+            + Duration::from_secs_f64(seconds),
+    )
+}
+
+fn download_item(item: wire::QueueItem) -> DownloadItem {
+    let progress = match (item.size, item.sizeleft) {
+        (Some(size), Some(left)) if size > 0.0 => ((size - left) / size).clamp(0.0, 1.0) as f32,
+        _ => 0.0,
+    };
+    let problem = matches!(
+        item.tracked_download_status.as_deref(),
+        Some("warning" | "error")
+    );
+    let error = item
+        .error_message
+        .clone()
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            problem.then(|| {
+                item.status_messages
+                    .iter()
+                    .flat_map(|m| m.messages.iter().cloned().chain(m.title.clone()))
+                    .next()
+                    .unwrap_or_else(|| "Needs attention in Lidarr".into())
+            })
+        });
+    DownloadItem {
+        id: item.id.to_string(),
+        title: item.title.clone().unwrap_or_default(),
+        artist_name: item.artist.as_ref().map(|a| a.artist_name.clone()),
+        album_title: item.album.as_ref().map(|a| a.title.clone()),
+        album_mbid: item
+            .album
+            .as_ref()
+            .map(|a| Mbid::new(a.foreign_album_id.clone())),
+        progress,
+        status: item
+            .tracked_download_state
+            .clone()
+            .or(item.status.clone())
+            .unwrap_or_else(|| "queued".into()),
+        time_left: item.timeleft.as_deref().and_then(parse_time_left),
+        error,
+    }
+}
+
+fn imported_item(item: wire::HistoryItem) -> ImportedItem {
+    ImportedItem {
+        id: item.id.to_string(),
+        artist_name: item.artist.map(|a| a.artist_name),
+        album_title: item.album.as_ref().map(|a| a.title.clone()),
+        album_mbid: item.album.map(|a| Mbid::new(a.foreign_album_id)),
+        date: item.date,
+    }
+}
+
+const IMPORTED: &str = "downloadImported";
+
+#[async_trait]
+impl AcquisitionProvider for LidarrProvider {
+    fn name(&self) -> &str {
+        "Lidarr"
+    }
+
+    fn capabilities(&self) -> AcquisitionCapabilities {
+        AcquisitionCapabilities {
+            request_artist: true,
+            request_album: true,
+            request_track: false,
+            monitoring: true,
+            progress: true,
+        }
+    }
+
+    async fn status(&self) -> Result<AcquisitionStatus> {
+        let status: wire::SystemStatus = self.get("system/status", &[]).await?;
+        Ok(AcquisitionStatus {
+            name: status.app_name.unwrap_or_else(|| "Lidarr".into()),
+            version: status.version,
+        })
+    }
+
+    async fn options(&self) -> Result<AcquisitionOptions> {
+        let (roots, qualities, metadatas) = tokio::try_join!(
+            self.get::<Vec<wire::RootFolder>>("rootfolder", &[]),
+            self.get::<Vec<wire::Profile>>("qualityprofile", &[]),
+            self.get::<Vec<wire::Profile>>("metadataprofile", &[]),
+        )?;
+        let named = |profiles: Vec<wire::Profile>| {
+            profiles
+                .into_iter()
+                .map(|p| NamedOption {
+                    id: p.id,
+                    name: p.name,
+                })
+                .collect()
+        };
+        Ok(AcquisitionOptions {
+            root_folders: roots
+                .into_iter()
+                .map(|r| RootFolder {
+                    path: r.path,
+                    default_quality_profile_id: r.default_quality_profile_id,
+                    default_metadata_profile_id: r.default_metadata_profile_id,
+                })
+                .collect(),
+            quality_profiles: named(qualities),
+            metadata_profiles: named(metadatas),
+        })
+    }
+
+    async fn search_artists(&self, term: &str) -> Result<Vec<RemoteArtist>> {
+        let found: Vec<wire::Artist> = self.get("artist/lookup", &[("term", term.into())]).await?;
+        Ok(found.into_iter().map(|a| self.remote_artist(a)).collect())
+    }
+
+    async fn search_albums(&self, term: &str) -> Result<Vec<RemoteAlbum>> {
+        let found: Vec<wire::Album> = self.get("album/lookup", &[("term", term.into())]).await?;
+        let none = HashMap::new();
+        Ok(found
+            .into_iter()
+            .map(|a| self.remote_album(a, None, &none))
+            .collect())
+    }
+
+    async fn artist(&self, mbid: &Mbid) -> Result<Option<RemoteArtist>> {
+        if let Some(tracked) = self.tracked_artist(mbid).await? {
+            return Ok(Some(self.remote_artist(tracked)));
+        }
+        match self.lookup_artist(mbid).await? {
+            Some(raw) => {
+                let artist: wire::Artist = serde_json::from_value(raw)
+                    .map_err(|e| ProviderError::Decode(e.to_string()))?;
+                let mut remote = self.remote_artist(artist);
+                remote.tracked = None;
+                Ok(Some(remote))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn discography(&self, artist_mbid: &Mbid) -> Result<Vec<RemoteAlbum>> {
+        let Some(artist) = self.tracked_artist(artist_mbid).await? else {
+            return Ok(Vec::new());
+        };
+        let id = artist.tracked_id().expect("tracked");
+        let query = [("artistId", id.to_string())];
+        let (albums, queue) =
+            tokio::join!(self.get::<Vec<wire::Album>>("album", &query), self.queue(),);
+        // The queue only adds progress; a failure there shouldn't hide the discography.
+        let downloading: HashMap<i64, f32> = queue
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let album = item.album_id?;
+                Some((album, download_item(item).progress))
+            })
+            .collect();
+        Ok(albums?
+            .into_iter()
+            .map(|album| self.remote_album(album, Some(&artist), &downloading))
+            .collect())
+    }
+
+    async fn album(&self, album_mbid: &Mbid) -> Result<Option<RemoteAlbum>> {
+        let none = HashMap::new();
+        if let Some(album) = self.tracked_album(album_mbid).await? {
+            return Ok(Some(self.remote_album(album, None, &none)));
+        }
+        match self.lookup_album(album_mbid).await? {
+            Some(raw) => {
+                let mut album: wire::Album = serde_json::from_value(raw)
+                    .map_err(|e| ProviderError::Decode(e.to_string()))?;
+                album.id = None;
+                Ok(Some(self.remote_album(album, None, &none)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn album_tracks(&self, album_mbid: &Mbid) -> Result<Vec<RemoteTrack>> {
+        let Some(album) = self.tracked_album(album_mbid).await? else {
+            return Ok(Vec::new());
+        };
+        let id = album.tracked_id().expect("tracked");
+        let tracks: Vec<wire::Track> = self.get("track", &[("albumId", id.to_string())]).await?;
+        Ok(tracks
+            .into_iter()
+            .map(|t| RemoteTrack {
+                title: t.title,
+                track_number: t.track_number.filter(|n| !n.is_empty()),
+                duration: t.duration.filter(|ms| *ms > 0).map(Duration::from_millis),
+                has_file: t.has_file,
+            })
+            .collect())
+    }
+
+    async fn request(&self, target: &RequestTarget, options: &RequestOptions) -> Result<()> {
+        match target {
+            RequestTarget::Artist { mbid } => self.request_artist(mbid, options).await,
+            // Lidarr works in whole albums: a track request wants its album.
+            RequestTarget::Album { mbid, .. }
+            | RequestTarget::Track {
+                album_mbid: mbid, ..
+            } => self.request_album(mbid, options).await,
+        }
+    }
+
+    async fn set_album_monitored(&self, album_mbid: &Mbid, monitored: bool) -> Result<()> {
+        let album = self
+            .tracked_album(album_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        self.monitor_and_search(album.tracked_id().expect("tracked"), monitored, false)
+            .await
+    }
+
+    async fn search_album_now(&self, album_mbid: &Mbid) -> Result<()> {
+        let album = self
+            .tracked_album(album_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        self.search(album.tracked_id().expect("tracked")).await
+    }
+
+    async fn activity(&self) -> Result<Vec<DownloadItem>> {
+        Ok(self.queue().await?.into_iter().map(download_item).collect())
+    }
+
+    async fn recent_imports(&self, since: Option<&str>) -> Result<Vec<ImportedItem>> {
+        let mut items: Vec<wire::HistoryItem> = match since {
+            Some(date) => {
+                self.get(
+                    "history/since",
+                    &[
+                        ("date", date.into()),
+                        ("eventType", IMPORTED.into()),
+                        ("includeArtist", "true".into()),
+                        ("includeAlbum", "true".into()),
+                    ],
+                )
+                .await?
+            }
+            None => {
+                let page: wire::HistoryPage = self
+                    .get(
+                        "history",
+                        &[
+                            ("page", "1".into()),
+                            ("pageSize", "50".into()),
+                            ("sortKey", "date".into()),
+                            ("sortDirection", "descending".into()),
+                            ("includeArtist", "true".into()),
+                            ("includeAlbum", "true".into()),
+                        ],
+                    )
+                    .await?;
+                page.records
+            }
+        };
+        items.retain(|item| item.event_type.as_deref() == Some(IMPORTED));
+        // RFC 3339 timestamps from one server sort correctly as text.
+        items.sort_by(|a, b| b.date.cmp(&a.date));
+        Ok(items.into_iter().map(imported_item).collect())
+    }
+
+    fn web_url_for_artist(&self, artist_mbid: &Mbid) -> Option<String> {
+        self.root
+            .join(&format!("artist/{artist_mbid}"))
+            .ok()
+            .map(String::from)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn album(id: Option<i64>, files: u32, tracks: u32, monitored: bool) -> wire::Album {
+        wire::Album {
+            id,
+            monitored,
+            statistics: Some(wire::AlbumStatistics {
+                track_file_count: files,
+                track_count: tracks,
+                total_track_count: tracks,
+            }),
+            ..wire::Album::default()
+        }
+    }
+
+    #[test]
+    fn album_states() {
+        let none = HashMap::new();
+        assert_eq!(
+            album_state(&album(None, 0, 10, false), &none),
+            AlbumAcquisitionState::NotTracked
+        );
+        assert_eq!(
+            album_state(&album(Some(0), 0, 10, false), &none),
+            AlbumAcquisitionState::NotTracked
+        );
+        assert_eq!(
+            album_state(&album(Some(3), 0, 10, true), &none),
+            AlbumAcquisitionState::Missing { monitored: true }
+        );
+        assert_eq!(
+            album_state(&album(Some(3), 4, 10, true), &none),
+            AlbumAcquisitionState::Partial { have: 4, total: 10 }
+        );
+        assert_eq!(
+            album_state(&album(Some(3), 10, 10, true), &none),
+            AlbumAcquisitionState::Available
+        );
+        let downloading = HashMap::from([(3, 0.5)]);
+        assert_eq!(
+            album_state(&album(Some(3), 0, 10, true), &downloading),
+            AlbumAcquisitionState::Downloading { progress: 0.5 }
+        );
+    }
+
+    #[test]
+    fn time_left() {
+        assert_eq!(parse_time_left("00:10:05"), Some(Duration::from_secs(605)));
+        assert_eq!(
+            parse_time_left("1.02:00:00"),
+            Some(Duration::from_secs(93_600))
+        );
+        assert_eq!(
+            parse_time_left("00:00:01.5"),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(parse_time_left("soon"), None);
+    }
+
+    #[test]
+    fn artist_body_wants_nothing_by_default() {
+        let lookup = json!({ "artistName": "X", "foreignArtistId": "mbid", "images": [] });
+        let body = add_artist_body(lookup, "/music", 1, 2, &RequestOptions::default());
+        assert_eq!(body["artistName"], "X");
+        assert_eq!(body["monitored"], false);
+        assert_eq!(body["monitorNewItems"], "none");
+        assert_eq!(body["addOptions"]["monitor"], "none");
+        assert_eq!(body["addOptions"]["searchForMissingAlbums"], false);
+        assert_eq!(body["rootFolderPath"], "/music");
+    }
+
+    #[test]
+    fn album_body_wants_only_that_album() {
+        let lookup = json!({
+            "title": "Album",
+            "foreignAlbumId": "rg",
+            "monitored": false,
+            "artist": { "artistName": "X", "foreignArtistId": "a" }
+        });
+        let body = add_album_body(lookup, "/music", 1, 2, true);
+        assert_eq!(body["monitored"], true);
+        assert_eq!(body["addOptions"]["searchForNewAlbum"], true);
+        assert_eq!(body["artist"]["addOptions"]["monitor"], "none");
+        assert_eq!(body["artist"]["monitorNewItems"], "none");
+        assert_eq!(body["artist"]["qualityProfileId"], 1);
+        assert_eq!(body["artist"]["foreignArtistId"], "a");
+    }
+
+    #[test]
+    fn validation_errors_become_messages() {
+        let error = http_error(
+            StatusCode::BAD_REQUEST,
+            r#"[{"propertyName":"Path","errorMessage":"This artist has already been added"}]"#,
+        );
+        assert_eq!(
+            error,
+            ProviderError::Server {
+                code: 400,
+                message: "This artist has already been added".into()
+            }
+        );
+        assert_eq!(
+            http_error(StatusCode::UNAUTHORIZED, ""),
+            ProviderError::Unauthorized
+        );
+    }
+    #[test]
+    fn local_images_respect_the_url_base() {
+        let provider = LidarrProvider::new(LidarrConfig {
+            url: "http://nas:8686/lidarr".parse().unwrap(),
+            api_key: "k".into(),
+        })
+        .unwrap();
+        let image = |url: &str| wire::Image {
+            cover_type: "cover".into(),
+            url: Some(url.into()),
+            remote_url: None,
+        };
+        let plain = provider.image_url(&[image("/MediaCover/1/cover.jpg?lastWrite=2")], "cover");
+        let based = provider.image_url(&[image("/lidarr/MediaCover/1/cover.jpg")], "cover");
+        assert_eq!(
+            plain.as_deref(),
+            Some("http://nas:8686/lidarr/MediaCover/1/cover.jpg?lastWrite=2&apikey=k")
+        );
+        assert_eq!(
+            based.as_deref(),
+            Some("http://nas:8686/lidarr/MediaCover/1/cover.jpg?apikey=k")
+        );
+        // Remote URLs need no key and win.
+        let remote = wire::Image {
+            remote_url: Some("https://img/x.jpg".into()),
+            ..image("/MediaCover/1/cover.jpg")
+        };
+        assert_eq!(
+            provider.image_url(&[remote], "cover").as_deref(),
+            Some("https://img/x.jpg")
+        );
+    }
+}

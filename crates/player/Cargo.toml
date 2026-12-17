@@ -1,0 +1,29 @@
+[package]
+name = "player"
+description = "Queue model, the player controller actor, scrobbling and Auto DJ"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+music-core.workspace = true
+audio-engine = { workspace = true, default-features = false }
+flume.workspace = true
+rand.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+music-core = { workspace = true, features = ["memory"] }
+audio-engine.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+library-subsonic.workspace = true
+tokio = { workspace = true, features = ["test-util", "io-std", "io-util"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

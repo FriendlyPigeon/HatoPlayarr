@@ -1,0 +1,4 @@
+/target
+.direnv/
+# Local secrets for live integration tests
+.env

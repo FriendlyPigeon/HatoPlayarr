@@ -1,0 +1,441 @@
+//! Settings: server connection, playback and Auto DJ.
+
+use std::fmt;
+
+use iced::widget::{
+    Space, button, checkbox, column, container, pick_list, row, text, text_input, toggler,
+};
+use iced::{Alignment, Element, Fill};
+use music_core::{AcquisitionOptions, NamedOption};
+use player::{AutoDjMode, AutoDjStrategy};
+
+use crate::app::Message;
+use crate::router::PageId;
+use crate::settings::{ReplayGain, Settings};
+use crate::theme;
+use crate::widgets::{self, page_scroll};
+
+/// The server fields being edited; only applied once the connection test passes.
+#[derive(Debug, Clone, Default)]
+pub struct Form {
+    pub url: String,
+    pub username: String,
+    pub password: String,
+    pub status: Status,
+    pub lidarr_url: String,
+    pub lidarr_key: String,
+    pub lidarr_status: Status,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Status {
+    #[default]
+    Idle,
+    Connecting,
+    Connected(String),
+    Failed(String),
+}
+
+impl Form {
+    pub fn from_settings(settings: &Settings) -> Self {
+        Self {
+            url: settings.navidrome.url.clone(),
+            username: settings.navidrome.username.clone(),
+            password: settings.navidrome.password.clone(),
+            status: Status::Idle,
+            lidarr_url: settings.lidarr.url.clone(),
+            lidarr_key: settings.lidarr.api_key.clone(),
+            lidarr_status: Status::Idle,
+        }
+    }
+
+    fn can_connect(&self) -> bool {
+        self.status != Status::Connecting
+            && !self.url.trim().is_empty()
+            && !self.username.trim().is_empty()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum FormMessage {
+    Url(String),
+    Username(String),
+    Password(String),
+    Connect,
+    ReplayGain(ReplayGain),
+    Bitrate(Bitrate),
+    Scrobble(bool),
+    AutoDj(bool),
+    AutoDjStrategy(AutoDjStrategy),
+    AutoDjMode(AutoDjMode),
+    AutoDjCount(usize),
+    AutoDjOnlySimilar(bool),
+    LidarrUrl(String),
+    LidarrKey(String),
+    LidarrConnect,
+    LidarrRootFolder(String),
+    LidarrQuality(Choice),
+    LidarrMetadata(Choice),
+    LidarrSearchNow(bool),
+    ListenBrainz(bool),
+}
+
+/// A Lidarr profile in a pick list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choice(pub NamedOption);
+
+impl fmt::Display for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0.name)
+    }
+}
+
+/// Streaming quality: `None` streams the original file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bitrate(pub Option<u32>);
+
+impl fmt::Display for Bitrate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            None => f.write_str("Original"),
+            Some(kbps) => write!(f, "{kbps} kbps"),
+        }
+    }
+}
+
+const BITRATES: [Bitrate; 5] = [
+    Bitrate(None),
+    Bitrate(Some(320)),
+    Bitrate(Some(256)),
+    Bitrate(Some(192)),
+    Bitrate(Some(128)),
+];
+
+impl fmt::Display for ReplayGain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ReplayGain::Off => "Off",
+            ReplayGain::Track => "Track",
+            ReplayGain::Album => "Album",
+        })
+    }
+}
+
+pub fn view<'a>(
+    page: PageId,
+    form: &'a Form,
+    settings: &'a Settings,
+    lidarr: Option<&'a AcquisitionOptions>,
+) -> Element<'a, Message> {
+    let msg = |m: FormMessage| Message::Settings(m);
+
+    let status: Element<'a, Message> = match &form.status {
+        Status::Idle => Space::new().into(),
+        Status::Connecting => text("Connecting…").color(theme::MUTED).into(),
+        Status::Connected(server) => text(format!("Connected to {server}"))
+            .color(theme::SUCCESS)
+            .into(),
+        Status::Failed(error) => text(error).color(theme::DANGER).into(),
+    };
+    let connect = form.can_connect().then_some(msg(FormMessage::Connect));
+    let server = card(
+        "Library server",
+        "Navidrome, or another OpenSubsonic server.",
+        column![
+            field(
+                "Address",
+                text_input("https://music.example.com", &form.url)
+                    .on_input(|v| Message::Settings(FormMessage::Url(v)))
+                    .on_submit_maybe(connect.clone())
+                    .style(theme::input)
+                    .padding(10)
+                    .into()
+            ),
+            field(
+                "Username",
+                text_input("", &form.username)
+                    .on_input(|v| Message::Settings(FormMessage::Username(v)))
+                    .on_submit_maybe(connect.clone())
+                    .style(theme::input)
+                    .padding(10)
+                    .into()
+            ),
+            field(
+                "Password",
+                text_input("", &form.password)
+                    .secure(true)
+                    .on_input(|v| Message::Settings(FormMessage::Password(v)))
+                    .on_submit_maybe(connect.clone())
+                    .style(theme::input)
+                    .padding(10)
+                    .into()
+            ),
+            row![
+                button(text("Connect"))
+                    .padding([8, 20])
+                    .style(theme::pill)
+                    .on_press_maybe(connect),
+                status
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(12),
+    );
+
+    let playback = &settings.playback;
+    let playback_card = card(
+        "Playback",
+        "",
+        column![
+            setting(
+                "Volume normalization (ReplayGain)",
+                pick_list(
+                    [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album],
+                    Some(playback.replay_gain),
+                    |v| Message::Settings(FormMessage::ReplayGain(v))
+                )
+                .into()
+            ),
+            setting(
+                "Streaming quality",
+                pick_list(BITRATES, Some(Bitrate(playback.max_bitrate_kbps)), |v| {
+                    Message::Settings(FormMessage::Bitrate(v))
+                })
+                .into()
+            ),
+            setting(
+                "Report plays to the server (scrobbling)",
+                toggler(playback.scrobble)
+                    .on_toggle(|v| Message::Settings(FormMessage::Scrobble(v)))
+                    .into()
+            ),
+        ]
+        .spacing(12),
+    );
+
+    let dj = &settings.auto_dj;
+    let auto_dj = card(
+        "Auto DJ",
+        "Keeps the music going: when the queue is about to run out, adds songs from your \
+         library that fit what's playing. Similar artists you don't have yet show up as \
+         suggestions instead; nothing is ever downloaded automatically.",
+        column![
+            setting(
+                "Enabled",
+                toggler(dj.enabled)
+                    .on_toggle(|v| Message::Settings(FormMessage::AutoDj(v)))
+                    .into()
+            ),
+            setting(
+                "Pick",
+                pick_list(
+                    [AutoDjStrategy::Similar, AutoDjStrategy::LibraryRandom],
+                    Some(dj.strategy),
+                    |v| Message::Settings(FormMessage::AutoDjStrategy(v))
+                )
+                .into()
+            ),
+            setting(
+                "Add",
+                pick_list(
+                    [AutoDjMode::Songs, AutoDjMode::Albums],
+                    Some(dj.mode),
+                    |v| Message::Settings(FormMessage::AutoDjMode(v))
+                )
+                .into()
+            ),
+            setting(
+                "Songs per batch",
+                pick_list([5usize, 10, 20, 30], Some(dj.item_count), |v| {
+                    Message::Settings(FormMessage::AutoDjCount(v))
+                })
+                .into()
+            ),
+            checkbox(dj.only_similar)
+                .label("Only add similar music (stop rather than fall back to random)")
+                .on_toggle(|v| Message::Settings(FormMessage::AutoDjOnlySimilar(v))),
+        ]
+        .spacing(12),
+    );
+
+    let lidarr_card = lidarr_card(form, settings, lidarr);
+    let discovery = card(
+        "Discovery",
+        "Similar artists come from ListenBrainz (listenbrainz.org). Used for Auto DJ and the \
+         \"similar artists you don't have\" suggestions; only artist IDs are sent.",
+        setting(
+            "Use ListenBrainz for similar artists",
+            toggler(settings.discovery.listenbrainz)
+                .on_toggle(|v| Message::Settings(FormMessage::ListenBrainz(v)))
+                .into(),
+        ),
+    );
+
+    page_scroll(
+        page,
+        column![
+            widgets::heading("Settings"),
+            server,
+            lidarr_card,
+            playback_card,
+            auto_dj,
+            discovery
+        ]
+        .spacing(20)
+        .max_width(720),
+    )
+}
+
+fn card<'a>(
+    title: &'a str,
+    description: &'a str,
+    body: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut content = column![widgets::section_title(title)].spacing(8);
+    if !description.is_empty() {
+        content = content.push(text(description).size(13).color(theme::MUTED));
+    }
+    container(content.push(Space::new().height(4)).push(body))
+        .padding(20)
+        .width(Fill)
+        .style(theme::card)
+        .into()
+}
+
+fn field<'a>(label: &'a str, input: Element<'a, Message>) -> Element<'a, Message> {
+    column![text(label).size(13).color(theme::MUTED), input]
+        .spacing(4)
+        .into()
+}
+
+fn setting<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
+    row![text(label).width(Fill), control]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn lidarr_card<'a>(
+    form: &'a Form,
+    settings: &'a Settings,
+    options: Option<&'a AcquisitionOptions>,
+) -> Element<'a, Message> {
+    let status: Element<'a, Message> = match &form.lidarr_status {
+        Status::Idle => Space::new().into(),
+        Status::Connecting => text("Connecting…").color(theme::MUTED).into(),
+        Status::Connected(version) => text(format!("Connected to {version}"))
+            .color(theme::SUCCESS)
+            .into(),
+        Status::Failed(error) => text(error).color(theme::DANGER).into(),
+    };
+    let connect = (form.lidarr_status != Status::Connecting && !form.lidarr_url.trim().is_empty())
+        .then_some(Message::Settings(FormMessage::LidarrConnect));
+    let mut body = column![
+        field(
+            "Address",
+            text_input("http://localhost:8686", &form.lidarr_url)
+                .on_input(|v| Message::Settings(FormMessage::LidarrUrl(v)))
+                .on_submit_maybe(connect.clone())
+                .style(theme::input)
+                .padding(10)
+                .into()
+        ),
+        field(
+            "API key",
+            text_input("Lidarr → Settings → General → Security", &form.lidarr_key)
+                .secure(true)
+                .on_input(|v| Message::Settings(FormMessage::LidarrKey(v)))
+                .on_submit_maybe(connect.clone())
+                .style(theme::input)
+                .padding(10)
+                .into()
+        ),
+        row![
+            button(text("Connect"))
+                .padding([8, 20])
+                .style(theme::pill)
+                .on_press_maybe(connect),
+            status
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+
+    if let Some(options) = options {
+        let lidarr = &settings.lidarr;
+        // Show what a request will actually use, defaults included.
+        let effective = options.effective(
+            lidarr.root_folder.as_deref(),
+            lidarr.quality_profile_id,
+            lidarr.metadata_profile_id,
+        );
+        let root = effective.root_folder;
+        let find = |profiles: &[NamedOption], id: Option<i64>| {
+            profiles
+                .iter()
+                .find(|p| Some(p.id) == id)
+                .cloned()
+                .map(Choice)
+        };
+        let quality = find(&options.quality_profiles, effective.quality_profile_id);
+        let metadata = find(&options.metadata_profiles, effective.metadata_profile_id);
+        let roots: Vec<String> = options
+            .root_folders
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        body = body
+            .push(Space::new().height(4))
+            .push(text("When adding music").size(13).color(theme::MUTED))
+            .push(setting(
+                "Root folder",
+                pick_list(roots, root, |v| {
+                    Message::Settings(FormMessage::LidarrRootFolder(v))
+                })
+                .into(),
+            ))
+            .push(setting(
+                "Quality profile",
+                pick_list(
+                    options
+                        .quality_profiles
+                        .iter()
+                        .cloned()
+                        .map(Choice)
+                        .collect::<Vec<_>>(),
+                    quality,
+                    |v| Message::Settings(FormMessage::LidarrQuality(v)),
+                )
+                .into(),
+            ))
+            .push(setting(
+                "Metadata profile",
+                pick_list(
+                    options
+                        .metadata_profiles
+                        .iter()
+                        .cloned()
+                        .map(Choice)
+                        .collect::<Vec<_>>(),
+                    metadata,
+                    |v| Message::Settings(FormMessage::LidarrMetadata(v)),
+                )
+                .into(),
+            ))
+            .push(setting(
+                "Search for requested albums right away",
+                toggler(lidarr.search_on_request)
+                    .on_toggle(|v| Message::Settings(FormMessage::LidarrSearchNow(v)))
+                    .into(),
+            ));
+    }
+
+    card(
+        "Lidarr",
+        "Optional. Shows what's missing on artist pages and lets you request albums and \
+         artists. Adding an artist never wants anything by itself; you pick the albums.",
+        body,
+    )
+}

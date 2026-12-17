@@ -1,0 +1,61 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+music-core = { path = "crates/music-core" }
+library-subsonic = { path = "crates/library-subsonic" }
+acquire-lidarr = { path = "crates/acquire-lidarr" }
+similar-listenbrainz = { path = "crates/similar-listenbrainz" }
+audio-engine = { path = "crates/audio-engine" }
+player = { path = "crates/player" }
+discovery = { path = "crates/discovery" }
+
+# External crates
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+directories = "6.0.0"
+flume = "0.12.0"
+futures = "0.3.34"
+hex = "0.4.3"
+iced = { version = "0.14.0", features = ["tokio", "image", "svg", "advanced", "lazy"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
+keyring = "4.2.0"
+libmpv2 = "7.0.1"
+lru = "0.19.2"
+md-5 = "0.11.0"
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["default-tls", "http2", "charset", "json", "query"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+souvlaki = "0.9.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+unicode-normalization = "0.1.26"
+url = { version = "2.5.9", features = ["serde"] }
+wiremock = "0.6.5"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.dev.package."*"]
+# Keep dependencies (image decoding, wgpu, mpv bindings) fast in debug builds.
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = "thin"

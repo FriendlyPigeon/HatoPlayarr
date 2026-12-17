@@ -1,0 +1,848 @@
+//! The player actor: owns the queue and the audio engine, takes commands, publishes state.
+//!
+//! The UI never touches the engine directly. It sends [`PlayerCommand`]s through a
+//! [`PlayerHandle`] and renders the latest [`PlayerSnapshot`]; frequent position updates come
+//! as separate [`PlayerEvent::Position`] events so the whole snapshot isn't rebuilt 4×/second.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode};
+use music_core::{LibraryProvider, SimilarArtist, SimilarityProvider, Song, SongId, StreamOptions};
+use tokio::sync::{broadcast, mpsc, watch};
+
+use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
+use crate::queue::{Origin, Queue, QueueItem, Repeat};
+use crate::scrobble::ScrobbleTracker;
+
+/// Pressing "previous" this far into a track restarts it instead.
+const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
+/// How long the library artist index (for Auto DJ's similar-artist tier) stays fresh.
+const ARTIST_INDEX_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PlaybackStatus {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+/// Everything the UI needs to draw the player, except the live position.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerSnapshot {
+    pub queue: Arc<Queue>,
+    pub status: PlaybackStatus,
+    pub position: Duration,
+    pub duration: Option<Duration>,
+    pub volume: f32,
+    pub muted: bool,
+    pub buffering: bool,
+    pub auto_dj: AutoDjSettings,
+}
+
+impl PlayerSnapshot {
+    pub fn current(&self) -> Option<&QueueItem> {
+        self.queue.current()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PlayerEvent {
+    /// State changed (anything but the position).
+    Changed(Arc<PlayerSnapshot>),
+    Position {
+        position: Duration,
+        duration: Option<Duration>,
+    },
+    /// A different item became current (for scrobbling displays, MPRIS, notifications).
+    TrackChanged(Option<Box<QueueItem>>),
+    /// Auto DJ added songs and found similar artists that aren't in the library.
+    AutoDjAdded {
+        count: usize,
+        suggestions: Vec<SimilarArtist>,
+    },
+    Error(String),
+}
+
+#[derive(Clone)]
+pub enum PlayerCommand {
+    /// Replace the queue and play `start`.
+    PlayNow {
+        songs: Vec<Song>,
+        start: usize,
+    },
+    PlayNext(Vec<Song>),
+    AddLast(Vec<Song>),
+    Remove(Vec<u64>),
+    Move {
+        uid: u64,
+        to: usize,
+    },
+    Clear,
+    ClearAutoDj,
+    JumpTo(u64),
+    TogglePause,
+    Play,
+    Pause,
+    Stop,
+    Next,
+    Previous,
+    Seek(Duration),
+    SetVolume(f32),
+    SetMuted(bool),
+    SetRepeat(Repeat),
+    SetShuffle(bool),
+    SetReplayGain(ReplayGainMode),
+    SetStreamOptions(StreamOptions),
+    SetAutoDj(AutoDjSettings),
+    SetScrobbling(bool),
+    /// Switch to another library (settings changed). Stops playback and clears the queue.
+    SetLibrary(Arc<dyn LibraryProvider>),
+    SetSimilarity(Option<Arc<dyn SimilarityProvider>>),
+    /// Restore a saved queue, paused at `position`.
+    Restore {
+        queue: Queue,
+        position: Duration,
+    },
+}
+
+impl std::fmt::Debug for PlayerCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PlayNow { songs, start } => write!(f, "PlayNow({} songs, {start})", songs.len()),
+            Self::PlayNext(s) => write!(f, "PlayNext({})", s.len()),
+            Self::AddLast(s) => write!(f, "AddLast({})", s.len()),
+            Self::SetLibrary(l) => write!(f, "SetLibrary({})", l.name()),
+            Self::SetSimilarity(s) => {
+                write!(
+                    f,
+                    "SetSimilarity({:?})",
+                    s.as_ref().map(|s| s.name().to_owned())
+                )
+            }
+            Self::Restore { queue, position } => {
+                write!(f, "Restore({} items, {position:?})", queue.len())
+            }
+            other => write!(f, "{}", command_name(other)),
+        }
+    }
+}
+
+fn command_name(command: &PlayerCommand) -> &'static str {
+    match command {
+        PlayerCommand::Remove(_) => "Remove",
+        PlayerCommand::Move { .. } => "Move",
+        PlayerCommand::Clear => "Clear",
+        PlayerCommand::ClearAutoDj => "ClearAutoDj",
+        PlayerCommand::JumpTo(_) => "JumpTo",
+        PlayerCommand::TogglePause => "TogglePause",
+        PlayerCommand::Play => "Play",
+        PlayerCommand::Pause => "Pause",
+        PlayerCommand::Stop => "Stop",
+        PlayerCommand::Next => "Next",
+        PlayerCommand::Previous => "Previous",
+        PlayerCommand::Seek(_) => "Seek",
+        PlayerCommand::SetVolume(_) => "SetVolume",
+        PlayerCommand::SetMuted(_) => "SetMuted",
+        PlayerCommand::SetRepeat(_) => "SetRepeat",
+        PlayerCommand::SetShuffle(_) => "SetShuffle",
+        PlayerCommand::SetReplayGain(_) => "SetReplayGain",
+        PlayerCommand::SetStreamOptions(_) => "SetStreamOptions",
+        PlayerCommand::SetAutoDj(_) => "SetAutoDj",
+        PlayerCommand::SetScrobbling(_) => "SetScrobbling",
+        _ => "Command",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerConfig {
+    pub stream: StreamOptions,
+    pub volume: f32,
+    pub replay_gain: ReplayGainMode,
+    pub scrobble: bool,
+    pub auto_dj: AutoDjSettings,
+}
+
+impl Default for PlayerConfig {
+    fn default() -> Self {
+        Self {
+            stream: StreamOptions::default(),
+            volume: 1.0,
+            replay_gain: ReplayGainMode::Off,
+            scrobble: true,
+            auto_dj: AutoDjSettings::default(),
+        }
+    }
+}
+
+/// Cheap to clone; talks to the controller task.
+#[derive(Clone)]
+pub struct PlayerHandle {
+    commands: mpsc::UnboundedSender<PlayerCommand>,
+    events: broadcast::Sender<PlayerEvent>,
+    snapshot: watch::Receiver<Arc<PlayerSnapshot>>,
+}
+
+impl PlayerHandle {
+    /// Send a command. Silently dropped if the controller has stopped.
+    pub fn send(&self, command: PlayerCommand) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<PlayerEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn snapshot(&self) -> Arc<PlayerSnapshot> {
+        self.snapshot.borrow().clone()
+    }
+
+    /// Resolves whenever the snapshot changes.
+    pub fn watch(&self) -> watch::Receiver<Arc<PlayerSnapshot>> {
+        self.snapshot.clone()
+    }
+}
+
+/// Start the controller on the current tokio runtime.
+pub fn spawn(
+    engine: Arc<dyn PlaybackEngine>,
+    library: Arc<dyn LibraryProvider>,
+    similarity: Option<Arc<dyn SimilarityProvider>>,
+    config: PlayerConfig,
+) -> PlayerHandle {
+    let (command_tx, command_rx) = mpsc::unbounded_channel();
+    let (event_tx, _) = broadcast::channel(256);
+    let initial = Arc::new(PlayerSnapshot {
+        volume: config.volume,
+        auto_dj: config.auto_dj.clone(),
+        ..PlayerSnapshot::default()
+    });
+    let (snapshot_tx, snapshot_rx) = watch::channel(initial);
+
+    if let Err(error) = engine.set_volume(config.volume) {
+        tracing::warn!(%error, "could not set initial volume");
+    }
+    if let Err(error) = engine.set_replay_gain(config.replay_gain) {
+        tracing::warn!(%error, "could not set ReplayGain mode");
+    }
+
+    let (auto_dj_tx, auto_dj_rx) = mpsc::unbounded_channel();
+    let controller = Controller {
+        engine_events: engine.events(),
+        engine,
+        library,
+        similarity,
+        queue: Queue::new(),
+        queue_arc: Arc::new(Queue::new()),
+        status: PlaybackStatus::Stopped,
+        position: Duration::ZERO,
+        duration: None,
+        volume: config.volume,
+        muted: false,
+        buffering: false,
+        loaded: None,
+        preloaded: None,
+        stream: config.stream,
+        scrobble_enabled: config.scrobble,
+        scrobble: ScrobbleTracker::default(),
+        auto_dj: config.auto_dj,
+        auto_dj_tx,
+        auto_dj_in_flight: false,
+        auto_dj_last_attempt: None,
+        artist_index: None,
+        history: VecDeque::new(),
+        events: event_tx.clone(),
+        snapshot: snapshot_tx,
+    };
+    tokio::spawn(controller.run(command_rx, auto_dj_rx));
+
+    PlayerHandle {
+        commands: command_tx,
+        events: event_tx,
+        snapshot: snapshot_rx,
+    }
+}
+
+/// What a finished Auto DJ run sends back to the controller.
+struct AutoDjResult {
+    seed: u64,
+    outcome: AutoDjOutcome,
+    /// The library artist index, if this run had to build it.
+    built_index: Option<Arc<LibraryArtistIndex>>,
+}
+
+struct Controller {
+    engine: Arc<dyn PlaybackEngine>,
+    engine_events: flume::Receiver<EngineEvent>,
+    library: Arc<dyn LibraryProvider>,
+    similarity: Option<Arc<dyn SimilarityProvider>>,
+
+    queue: Queue,
+    /// Shared copy of `queue` for snapshots, refreshed after each queue change.
+    queue_arc: Arc<Queue>,
+    status: PlaybackStatus,
+    position: Duration,
+    duration: Option<Duration>,
+    volume: f32,
+    muted: bool,
+    buffering: bool,
+    /// Queue item the engine has as its current source.
+    loaded: Option<u64>,
+    /// Queue item the engine has preloaded as its next source.
+    preloaded: Option<u64>,
+    stream: StreamOptions,
+
+    scrobble_enabled: bool,
+    scrobble: ScrobbleTracker,
+
+    auto_dj: AutoDjSettings,
+    auto_dj_tx: mpsc::UnboundedSender<AutoDjResult>,
+    auto_dj_in_flight: bool,
+    /// (seed uid, remaining) of the last Auto DJ run, so one situation triggers once.
+    auto_dj_last_attempt: Option<(u64, usize)>,
+    artist_index: Option<(Instant, Arc<LibraryArtistIndex>)>,
+    /// Recently played song IDs, newest last.
+    history: VecDeque<SongId>,
+
+    events: broadcast::Sender<PlayerEvent>,
+    snapshot: watch::Sender<Arc<PlayerSnapshot>>,
+}
+
+impl Controller {
+    async fn run(
+        mut self,
+        mut commands: mpsc::UnboundedReceiver<PlayerCommand>,
+        mut auto_dj_results: mpsc::UnboundedReceiver<AutoDjResult>,
+    ) {
+        let engine_events = self.engine_events.clone();
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => {
+                        tracing::debug!(?command, "player command");
+                        self.handle(command);
+                    }
+                    None => break,
+                },
+                event = engine_events.recv_async() => match event {
+                    Ok(event) => self.on_engine(event),
+                    Err(_) => break,
+                },
+                Some(result) = auto_dj_results.recv() => self.on_auto_dj(result),
+            }
+        }
+        let _ = self.engine.stop();
+        tracing::debug!("player controller stopped");
+    }
+
+    fn handle(&mut self, command: PlayerCommand) {
+        match command {
+            PlayerCommand::PlayNow { songs, start } => {
+                self.queue.replace(songs, start);
+                self.queue_changed();
+                self.load_current(true);
+            }
+            PlayerCommand::PlayNext(songs) => {
+                self.queue.play_next(songs);
+                self.after_queue_edit();
+            }
+            PlayerCommand::AddLast(songs) => {
+                self.queue.add_last(songs, Origin::User);
+                self.after_queue_edit();
+            }
+            PlayerCommand::Remove(uids) => {
+                let current_removed = self.queue.remove(&uids);
+                self.queue_changed();
+                if current_removed {
+                    if self.queue.current().is_some() {
+                        self.load_current(self.status == PlaybackStatus::Playing);
+                    } else {
+                        self.stop();
+                    }
+                } else {
+                    self.after_queue_edit();
+                }
+            }
+            PlayerCommand::Move { uid, to } => {
+                self.queue.move_item(uid, to);
+                self.after_queue_edit();
+            }
+            PlayerCommand::Clear => {
+                self.queue.clear();
+                self.queue_changed();
+                self.stop();
+            }
+            PlayerCommand::ClearAutoDj => {
+                self.queue.clear_upcoming_auto_dj();
+                self.after_queue_edit();
+            }
+            PlayerCommand::JumpTo(uid) => {
+                if self.queue.jump_to(uid).is_some() {
+                    self.queue_changed();
+                    self.load_current(true);
+                }
+            }
+            PlayerCommand::TogglePause => match self.status {
+                PlaybackStatus::Playing => self.set_paused(true),
+                PlaybackStatus::Paused => self.set_paused(false),
+                PlaybackStatus::Stopped => self.play_from_stopped(),
+            },
+            PlayerCommand::Play => match self.status {
+                PlaybackStatus::Paused => self.set_paused(false),
+                PlaybackStatus::Stopped => self.play_from_stopped(),
+                PlaybackStatus::Playing => {}
+            },
+            PlayerCommand::Pause => {
+                if self.status == PlaybackStatus::Playing {
+                    self.set_paused(true);
+                }
+            }
+            PlayerCommand::Stop => self.stop(),
+            PlayerCommand::Next => {
+                if self.queue.advance(false).is_some() {
+                    self.queue_changed();
+                    self.load_current(self.status != PlaybackStatus::Paused);
+                }
+            }
+            PlayerCommand::Previous => {
+                if self.position > RESTART_THRESHOLD || self.queue.current_index() == Some(0) {
+                    self.seek(Duration::ZERO);
+                } else if self.queue.previous().is_some() {
+                    self.queue_changed();
+                    self.load_current(self.status != PlaybackStatus::Paused);
+                }
+            }
+            PlayerCommand::Seek(position) => self.seek(position),
+            PlayerCommand::SetVolume(volume) => {
+                self.volume = volume.clamp(0.0, 1.0);
+                self.engine_call("volume", |e| e.set_volume(volume));
+                self.publish();
+            }
+            PlayerCommand::SetMuted(muted) => {
+                self.muted = muted;
+                self.engine_call("mute", |e| e.set_muted(muted));
+                self.publish();
+            }
+            PlayerCommand::SetRepeat(repeat) => {
+                self.queue.set_repeat(repeat);
+                self.after_queue_edit();
+            }
+            PlayerCommand::SetShuffle(on) => {
+                self.queue.set_shuffle(on);
+                self.after_queue_edit();
+            }
+            PlayerCommand::SetReplayGain(mode) => {
+                self.engine_call("replaygain", |e| e.set_replay_gain(mode));
+            }
+            PlayerCommand::SetStreamOptions(options) => self.stream = options,
+            PlayerCommand::SetAutoDj(settings) => {
+                self.auto_dj = settings;
+                self.auto_dj_last_attempt = None;
+                self.publish();
+                self.maybe_auto_dj();
+            }
+            PlayerCommand::SetScrobbling(on) => self.scrobble_enabled = on,
+            PlayerCommand::SetLibrary(library) => {
+                self.library = library;
+                self.artist_index = None;
+                self.queue.clear();
+                self.queue_changed();
+                self.stop();
+            }
+            PlayerCommand::SetSimilarity(similarity) => self.similarity = similarity,
+            PlayerCommand::Restore { queue, position } => {
+                self.queue = queue;
+                self.queue_changed();
+                if self.queue.current().is_some() {
+                    self.load_current(false);
+                    if !position.is_zero() {
+                        self.seek(position);
+                    }
+                } else {
+                    self.publish();
+                }
+            }
+        }
+    }
+
+    fn on_engine(&mut self, event: EngineEvent) {
+        match event {
+            EngineEvent::Started => {
+                self.buffering = false;
+                self.report_now_playing();
+            }
+            EngineEvent::AdvancedToNext => self.on_advanced(),
+            EngineEvent::Position(position) => {
+                self.position = position;
+                if self.status == PlaybackStatus::Playing
+                    && let Some(song) = self.scrobble.position(position)
+                {
+                    self.submit_scrobble(song);
+                }
+                self.send(PlayerEvent::Position {
+                    position,
+                    duration: self.duration,
+                });
+            }
+            EngineEvent::Duration(duration) => {
+                self.duration = Some(duration);
+                self.send(PlayerEvent::Position {
+                    position: self.position,
+                    duration: self.duration,
+                });
+            }
+            EngineEvent::Paused(paused) => {
+                if self.loaded.is_some() {
+                    let status = if paused {
+                        PlaybackStatus::Paused
+                    } else {
+                        PlaybackStatus::Playing
+                    };
+                    if status != self.status {
+                        self.status = status;
+                        self.publish();
+                    }
+                }
+            }
+            EngineEvent::Buffering(buffering) => {
+                if buffering != self.buffering {
+                    self.buffering = buffering;
+                    self.publish();
+                }
+            }
+            EngineEvent::Ended => {
+                self.status = PlaybackStatus::Stopped;
+                self.position = Duration::ZERO;
+                self.loaded = None;
+                self.preloaded = None;
+                self.publish();
+            }
+            EngineEvent::Error(message) => {
+                tracing::warn!(%message, "playback error");
+                self.send(PlayerEvent::Error(message));
+                if self.preloaded.is_none() {
+                    self.status = PlaybackStatus::Stopped;
+                    self.loaded = None;
+                    self.publish();
+                }
+            }
+        }
+    }
+
+    /// The engine moved to the preloaded item on its own (gapless).
+    fn on_advanced(&mut self) {
+        let Some(expected) = self.preloaded.take() else {
+            return;
+        };
+        let matches = self
+            .queue
+            .peek_next(true)
+            .and_then(|i| self.queue.get(i))
+            .map(|i| i.uid)
+            == Some(expected);
+        if matches {
+            self.queue.advance(true);
+        } else if self.queue.jump_to(expected).is_none() {
+            // The preloaded item was removed just as it started: play the right one.
+            if self.queue.advance(true).is_some() {
+                self.queue_changed();
+                self.load_current(true);
+            }
+            return;
+        }
+        self.queue_changed();
+        self.loaded = Some(expected);
+        self.started_item();
+        self.report_now_playing();
+        self.sync_preload();
+        self.publish();
+        self.maybe_auto_dj();
+    }
+
+    fn on_auto_dj(&mut self, result: AutoDjResult) {
+        let AutoDjResult {
+            seed,
+            outcome,
+            built_index,
+        } = result;
+        self.auto_dj_in_flight = false;
+        if let Some(index) = built_index {
+            self.artist_index = Some((Instant::now(), index));
+        }
+        tracing::info!(tiers = ?outcome.tiers, suggestions = outcome.suggestions.len(), "auto dj");
+        // The user may have turned it off or cleared the queue meanwhile.
+        if !self.auto_dj.enabled || self.queue.position_of(seed).is_none() {
+            return;
+        }
+        let count = outcome.songs.len();
+        if count > 0 {
+            self.queue.add_last(outcome.songs, Origin::AutoDj);
+            self.after_queue_edit();
+        }
+        self.send(PlayerEvent::AutoDjAdded {
+            count,
+            suggestions: outcome.suggestions,
+        });
+    }
+
+    /// Load the current queue item into the engine.
+    fn load_current(&mut self, play: bool) {
+        let Some(item) = self.queue.current().cloned() else {
+            self.stop();
+            return;
+        };
+        match self.library.stream_source(&item.song, &self.stream) {
+            Ok(source) => self.engine_call("load", |e| e.load(&source, !play)),
+            Err(error) => {
+                self.send(PlayerEvent::Error(format!(
+                    "can't play {}: {error}",
+                    item.song.title
+                )));
+                return;
+            }
+        }
+        self.loaded = Some(item.uid);
+        self.preloaded = None;
+        self.status = if play {
+            PlaybackStatus::Playing
+        } else {
+            PlaybackStatus::Paused
+        };
+        self.buffering = play;
+        self.started_item();
+        self.sync_preload();
+        self.publish();
+        self.maybe_auto_dj();
+    }
+
+    /// Bookkeeping for a new current item.
+    fn started_item(&mut self) {
+        let Some(item) = self.queue.current().cloned() else {
+            return;
+        };
+        self.position = Duration::ZERO;
+        self.duration = item.song.duration;
+        self.scrobble
+            .start(item.song.id.clone(), item.song.duration);
+        self.history.push_back(item.song.id.clone());
+        while self.history.len() > self.auto_dj.history.max(1) {
+            self.history.pop_front();
+        }
+        self.send(PlayerEvent::TrackChanged(Some(Box::new(item))));
+    }
+
+    /// Make the engine's preloaded source match what the queue says comes next.
+    fn sync_preload(&mut self) {
+        if self.loaded.is_none() {
+            return;
+        }
+        let next = self
+            .queue
+            .peek_next(true)
+            .and_then(|i| self.queue.get(i))
+            .cloned();
+        let next_uid = next.as_ref().map(|item| item.uid);
+        // Repeat-one preloads the current item again; the engine consumes each preload.
+        if next_uid == self.preloaded && next_uid != self.loaded {
+            return;
+        }
+        let source = match &next {
+            Some(item) => match self.library.stream_source(&item.song, &self.stream) {
+                Ok(source) => Some(source),
+                Err(error) => {
+                    tracing::warn!(%error, "can't preload next track");
+                    None
+                }
+            },
+            None => None,
+        };
+        self.engine_call("preload", |e| e.set_next(source.as_ref()));
+        self.preloaded = source.and(next_uid);
+    }
+
+    fn after_queue_edit(&mut self) {
+        self.queue_changed();
+        self.sync_preload();
+        self.publish();
+        self.maybe_auto_dj();
+    }
+
+    fn queue_changed(&mut self) {
+        self.queue_arc = Arc::new(self.queue.clone());
+    }
+
+    fn play_from_stopped(&mut self) {
+        if self.queue.current().is_none() && self.queue.advance(false).is_none() {
+            return;
+        }
+        self.queue_changed();
+        self.load_current(true);
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.engine_call("pause", |e| e.set_paused(paused));
+        self.status = if paused {
+            PlaybackStatus::Paused
+        } else {
+            PlaybackStatus::Playing
+        };
+        if paused {
+            self.scrobble.paused();
+        }
+        self.publish();
+    }
+
+    fn stop(&mut self) {
+        self.engine_call("stop", |e| e.stop());
+        self.status = PlaybackStatus::Stopped;
+        self.position = Duration::ZERO;
+        self.loaded = None;
+        self.preloaded = None;
+        self.buffering = false;
+        self.publish();
+    }
+
+    fn seek(&mut self, position: Duration) {
+        if self.loaded.is_none() {
+            return;
+        }
+        self.engine_call("seek", |e| e.seek(position));
+        self.position = position;
+        self.scrobble.seeked(position);
+        self.send(PlayerEvent::Position {
+            position,
+            duration: self.duration,
+        });
+    }
+
+    fn maybe_auto_dj(&mut self) {
+        if !self.auto_dj.enabled || self.auto_dj_in_flight {
+            return;
+        }
+        let Some(seed) = self.queue.current().cloned() else {
+            return;
+        };
+        let remaining = self.queue.remaining();
+        if remaining >= self.auto_dj.timing || self.queue.repeat() != Repeat::Off {
+            return;
+        }
+        if self.auto_dj_last_attempt == Some((seed.uid, remaining)) {
+            return;
+        }
+        self.auto_dj_last_attempt = Some((seed.uid, remaining));
+        self.auto_dj_in_flight = true;
+
+        let mut exclude: HashSet<SongId> = self.history.iter().cloned().collect();
+        exclude.extend(self.queue.items().iter().map(|item| item.song.id.clone()));
+        let request = AutoDjRequest {
+            exclude,
+            exclude_albums: self
+                .queue
+                .items()
+                .iter()
+                .filter_map(|item| item.song.album_id.clone())
+                .collect(),
+            previous_artist: self
+                .queue
+                .items()
+                .last()
+                .and_then(|item| item.song.artists.first())
+                .map(|artist| artist.name.clone()),
+            seed: seed.song,
+        };
+        let library = self.library.clone();
+        let similarity = self.similarity.clone();
+        let settings = self.auto_dj.clone();
+        let cached_index = self
+            .artist_index
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < ARTIST_INDEX_TTL)
+            .map(|(_, index)| index.clone());
+        let results = self.auto_dj_tx.clone();
+
+        tokio::spawn(async move {
+            let mut built_index = None;
+            let index = match cached_index {
+                Some(index) => index,
+                // Only the similar-artist tier needs the index; build it lazily.
+                None if similarity.is_some() => {
+                    let artists = library.artists().await.unwrap_or_default();
+                    let index = Arc::new(LibraryArtistIndex::new(&artists));
+                    built_index = Some(index.clone());
+                    index
+                }
+                None => Arc::new(LibraryArtistIndex::default()),
+            };
+            let outcome = auto_dj::collect(
+                library.as_ref(),
+                similarity.as_deref(),
+                &index,
+                &settings,
+                &request,
+            )
+            .await;
+            let _ = results.send(AutoDjResult {
+                seed: seed.uid,
+                outcome,
+                built_index,
+            });
+        });
+    }
+
+    fn report_now_playing(&self) {
+        if !self.scrobble_enabled || self.status != PlaybackStatus::Playing {
+            return;
+        }
+        if let Some(item) = self.queue.current() {
+            self.spawn_scrobble(item.song.id.clone(), false);
+        }
+    }
+
+    fn submit_scrobble(&self, song: SongId) {
+        if self.scrobble_enabled {
+            self.spawn_scrobble(song, true);
+        }
+    }
+
+    fn spawn_scrobble(&self, song: SongId, submission: bool) {
+        let library = self.library.clone();
+        tokio::spawn(async move {
+            if let Err(error) = library.scrobble(&song, submission).await {
+                tracing::debug!(%error, submission, "scrobble failed");
+            }
+        });
+    }
+
+    fn engine_call(
+        &self,
+        what: &str,
+        call: impl FnOnce(&dyn PlaybackEngine) -> audio_engine::Result<()>,
+    ) {
+        if let Err(error) = call(self.engine.as_ref()) {
+            tracing::warn!(what, %error, "engine call failed");
+            self.send(PlayerEvent::Error(error.to_string()));
+        }
+    }
+
+    fn send(&self, event: PlayerEvent) {
+        // No receivers is fine (e.g. before the UI subscribes).
+        let _ = self.events.send(event);
+    }
+
+    fn publish(&self) {
+        let snapshot = Arc::new(PlayerSnapshot {
+            queue: self.queue_arc.clone(),
+            status: self.status,
+            position: self.position,
+            duration: self.duration,
+            volume: self.volume,
+            muted: self.muted,
+            buffering: self.buffering,
+            auto_dj: self.auto_dj.clone(),
+        });
+        self.snapshot.send_replace(snapshot.clone());
+        self.send(PlayerEvent::Changed(snapshot));
+    }
+}

@@ -1,0 +1,200 @@
+//! Cover art and artist images: fetched on demand (when a card scrolls into view), cached on
+//! disk, decoded off the UI thread and kept in a bounded in-memory LRU.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use iced::widget::image::Handle;
+use lru::LruCache;
+use music_core::CoverArtId;
+use tokio::sync::Semaphore;
+use url::Url;
+
+/// Decoded images kept in memory. Thumbnails are ≤ 300 px, so this is roughly 100 MB at most.
+const MEMORY_CAPACITY: usize = 300;
+const DISK_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const CONCURRENT_FETCHES: usize = 6;
+
+/// Thumbnail size requested for cards and lists; detail headers use [`LARGE`].
+pub const THUMB: u32 = 300;
+pub const LARGE: u32 = 600;
+pub const TINY: u32 = 96;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImageSource {
+    /// Library cover art, fetched through the library provider.
+    Cover(CoverArtId),
+    /// A plain URL (artist images from external agents, Lidarr posters).
+    Url(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+    pub source: ImageSource,
+    pub size: u32,
+}
+
+impl ImageKey {
+    pub fn cover(id: &CoverArtId, size: u32) -> Self {
+        Self {
+            source: ImageSource::Cover(id.clone()),
+            size,
+        }
+    }
+
+    pub fn url(url: &str, size: u32) -> Self {
+        Self {
+            source: ImageSource::Url(url.to_owned()),
+            size,
+        }
+    }
+
+    fn cache_file_name(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        self.hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    }
+}
+
+enum Slot {
+    Loading,
+    Ready(Handle),
+    Failed,
+}
+
+pub struct Images {
+    slots: LruCache<ImageKey, Slot>,
+    loader: ImageLoader,
+}
+
+impl Images {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        Self {
+            slots: LruCache::new(NonZeroUsize::new(MEMORY_CAPACITY).expect("non-zero")),
+            loader: ImageLoader {
+                http: reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap_or_default(),
+                cache_dir: Arc::new(cache_dir),
+                permits: Arc::new(Semaphore::new(CONCURRENT_FETCHES)),
+            },
+        }
+    }
+
+    /// The decoded image, if it's ready. Doesn't affect LRU order (views are `&self`).
+    pub fn get(&self, key: &ImageKey) -> Option<&Handle> {
+        match self.slots.peek(key) {
+            Some(Slot::Ready(handle)) => Some(handle),
+            _ => None,
+        }
+    }
+
+    /// Mark an image as wanted. Returns a loader to run if it isn't loaded or loading yet.
+    pub fn request(&mut self, key: &ImageKey) -> Option<ImageLoader> {
+        if self.slots.get(key).is_some() {
+            return None;
+        }
+        self.slots.put(key.clone(), Slot::Loading);
+        Some(self.loader.clone())
+    }
+
+    pub fn loaded(&mut self, key: ImageKey, result: Result<Handle, String>) {
+        match result {
+            Ok(handle) => {
+                self.slots.put(key, Slot::Ready(handle));
+            }
+            Err(error) => {
+                tracing::debug!(?key, %error, "image failed");
+                self.slots.put(key, Slot::Failed);
+            }
+        }
+    }
+
+    /// The cached file for an image, if it has been downloaded (MPRIS wants a local file).
+    pub fn disk_path(&self, key: &ImageKey) -> Option<PathBuf> {
+        let path = self.loader.cache_dir.join(key.cache_file_name());
+        path.exists().then_some(path)
+    }
+
+    /// Forget everything (e.g. after switching servers).
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+}
+
+#[derive(Clone)]
+pub struct ImageLoader {
+    http: reqwest::Client,
+    cache_dir: Arc<PathBuf>,
+    permits: Arc<Semaphore>,
+}
+
+impl ImageLoader {
+    pub async fn load(self, key: ImageKey, url: Url) -> Result<Handle, String> {
+        let path = self.cache_dir.join(key.cache_file_name());
+        let bytes = match read_fresh(&path).await {
+            Some(bytes) => bytes,
+            None => {
+                let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
+                let bytes = self
+                    .http
+                    .get(url)
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(|e| e.to_string())?
+                    .bytes()
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .to_vec();
+                if let Err(error) = write_cache(&path, &bytes).await {
+                    tracing::debug!(%error, "couldn't cache image");
+                }
+                bytes
+            }
+        };
+        let size = key.size;
+        tokio::task::spawn_blocking(move || decode(&bytes, size))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+async fn read_fresh(path: &std::path::Path) -> Option<Vec<u8>> {
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let age = SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    if age > DISK_MAX_AGE {
+        return None;
+    }
+    tokio::fs::read(path).await.ok()
+}
+
+async fn write_cache(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(path, bytes).await
+}
+
+/// Decode and shrink to at most `size` px on the long side.
+fn decode(bytes: &[u8], size: u32) -> Result<Handle, String> {
+    let image = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+    let image = if image.width() > size || image.height() > size {
+        image.resize(size, size, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    Ok(Handle::from_rgba(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+    ))
+}

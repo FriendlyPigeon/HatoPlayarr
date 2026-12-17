@@ -1,0 +1,547 @@
+//! Shared view helpers: cover art, album cards, the virtualized grid, links and states.
+
+use std::ops::Range;
+
+use iced::widget::{
+    Space, button, column, container, hover, image, responsive, row, scrollable, sensor, text,
+};
+use iced::{Alignment, Element, Fill, Length, Size};
+use music_core::{Album, ArtistRef, LibraryItemId};
+
+use crate::app::{Message, PageMessage, Placement};
+use crate::icons::{Icon, icon, tinted};
+use crate::images::{self, ImageKey, Images};
+use crate::router::{PageId, Route};
+use crate::theme;
+
+/// The id of the page's main scrollable, used to restore scroll on Back/Forward.
+pub const MAIN_SCROLL: &str = "main-scroll";
+
+pub const PAGE_PADDING: f32 = 24.0;
+const CARD_MIN_WIDTH: f32 = 168.0;
+const CARD_GAP: f32 = 20.0;
+/// Title + subtitle under each card's cover.
+const CARD_TEXT_HEIGHT: f32 = 46.0;
+/// Rows rendered above and below the visible ones, so fast scrolling doesn't flash empty.
+const OVERSCAN_ROWS: usize = 2;
+
+/// Cover art (or a placeholder) that requests its image when scrolled into view.
+pub fn cover<'a>(images: &'a Images, key: Option<ImageKey>, size: f32) -> Element<'a, Message> {
+    picture(images, key, size, theme::RADIUS, Icon::Album)
+}
+
+/// A round artist photo (or placeholder).
+pub fn portrait<'a>(images: &'a Images, key: Option<ImageKey>, size: f32) -> Element<'a, Message> {
+    picture(images, key, size, size / 2.0, Icon::Artist)
+}
+
+fn picture<'a>(
+    images: &'a Images,
+    key: Option<ImageKey>,
+    size: f32,
+    radius: f32,
+    fallback: Icon,
+) -> Element<'a, Message> {
+    let art: Element<'a, Message> = match key.as_ref().and_then(|key| images.get(key)) {
+        Some(handle) => image(handle.clone())
+            .width(size)
+            .height(size)
+            .content_fit(iced::ContentFit::Cover)
+            .border_radius(radius)
+            .into(),
+        None => container(tinted(
+            fallback,
+            (size / 3.0).clamp(12.0, 64.0),
+            Some(theme::MUTED),
+        ))
+        .center(size)
+        .style(theme::rounded_placeholder(radius))
+        .into(),
+    };
+    match key {
+        Some(key) => sensor(art)
+            .key(key.clone())
+            .anticipate(300.0)
+            .on_show(move |_| Message::ImageWanted(key.clone()))
+            .into(),
+        None => art,
+    }
+}
+
+/// One line of text that never wraps; overflow is clipped.
+pub fn line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Element<'a, Message> {
+    container(text(content).size(size).wrapping(text::Wrapping::None))
+        .width(Fill)
+        .clip(true)
+        .into()
+}
+
+pub fn muted_line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Element<'a, Message> {
+    container(
+        text(content)
+            .size(size)
+            .color(theme::MUTED)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Fill)
+    .clip(true)
+    .into()
+}
+
+pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Element<'a, Message> {
+    let art = cover(
+        images,
+        album
+            .cover_art
+            .as_ref()
+            .map(|id| ImageKey::cover(id, images::THUMB)),
+        size,
+    );
+    let play = button(icon(Icon::Play, 22.0))
+        .padding(10)
+        .style(theme::primary_round)
+        .on_press(Message::PlayAlbum(album.id.clone(), Placement::Now));
+    let overlay = container(play)
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::End)
+        .padding(10);
+    let subtitle = match album.year {
+        Some(year) => format!("{} · {year}", album.artist_line()),
+        None => album.artist_line(),
+    };
+    button(
+        column![
+            hover(art, overlay),
+            column![line(&album.name, 14.0), muted_line(subtitle, 12.0)].spacing(2)
+        ]
+        .spacing(8)
+        .width(size),
+    )
+    .padding(0)
+    .style(theme::flat(false))
+    .on_press(Message::Navigate(Route::Album(album.id.clone())))
+    .into()
+}
+
+fn placeholder_card<'a>(size: f32) -> Element<'a, Message> {
+    column![
+        container(Space::new())
+            .center(size)
+            .style(theme::placeholder),
+        container(Space::new())
+            .width(size * 0.7)
+            .height(12)
+            .style(theme::placeholder),
+    ]
+    .spacing(10)
+    .into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridMetrics {
+    pub columns: usize,
+    pub card: f32,
+    pub row_height: f32,
+}
+
+impl GridMetrics {
+    pub fn for_width(width: f32) -> Self {
+        let inner = (width - 2.0 * PAGE_PADDING).max(CARD_MIN_WIDTH);
+        let columns = ((inner + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP))
+            .floor()
+            .max(1.0) as usize;
+        let card = (inner - CARD_GAP * (columns as f32 - 1.0)) / columns as f32;
+        Self {
+            columns,
+            card,
+            row_height: card + CARD_TEXT_HEIGHT + CARD_GAP,
+        }
+    }
+
+    pub fn rows(&self, count: usize) -> usize {
+        count.div_ceil(self.columns)
+    }
+
+    /// Rows that intersect the viewport, plus overscan.
+    pub fn visible_rows(&self, count: usize, scroll: f32, height: f32) -> Range<usize> {
+        let rows = self.rows(count);
+        // `as usize` saturates, so absurd offsets can't overflow; clamp before adding overscan.
+        let first =
+            (((scroll - PAGE_PADDING).max(0.0) / self.row_height).floor() as usize).min(rows);
+        let last = (((scroll + height) / self.row_height).ceil() as usize).min(rows);
+        first.saturating_sub(OVERSCAN_ROWS)..last.saturating_add(OVERSCAN_ROWS).min(rows)
+    }
+
+    /// Index just past the last item that's on screen (or about to be).
+    pub fn last_visible_item(&self, count: usize, scroll: f32, height: f32) -> usize {
+        (self.visible_rows(count, scroll, height).end * self.columns).min(count)
+    }
+}
+
+/// A grid that only builds the cards on screen: thousands of albums scroll smoothly.
+/// `card(i, size)` returns `None` for items that aren't loaded yet (drawn as placeholders).
+pub fn virtual_grid<'a>(
+    page: PageId,
+    count: usize,
+    scroll: f32,
+    card: impl Fn(usize, f32) -> Option<Element<'a, Message>> + 'a,
+) -> Element<'a, Message> {
+    responsive(move |size: Size| {
+        let metrics = GridMetrics::for_width(size.width);
+        let visible = metrics.visible_rows(count, scroll, size.height);
+        let total_rows = metrics.rows(count);
+
+        let mut rows = column![Space::new().height(visible.start as f32 * metrics.row_height)];
+        for r in visible.clone() {
+            let mut cells = row![].spacing(CARD_GAP);
+            for i in r * metrics.columns..((r + 1) * metrics.columns).min(count) {
+                cells = cells
+                    .push(card(i, metrics.card).unwrap_or_else(|| placeholder_card(metrics.card)));
+            }
+            rows = rows.push(container(cells).height(metrics.row_height));
+        }
+        rows =
+            rows.push(Space::new().height((total_rows - visible.end) as f32 * metrics.row_height));
+
+        scrollable(container(rows).padding(PAGE_PADDING).width(Fill))
+            .id(MAIN_SCROLL)
+            .height(Fill)
+            .style(theme::scrollbar)
+            .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)))
+            .into()
+    })
+    .into()
+}
+
+/// A page body that scrolls as a whole (detail pages).
+pub fn page_scroll<'a>(
+    page: PageId,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    scrollable(container(content).padding(PAGE_PADDING).width(Fill))
+        .id(MAIN_SCROLL)
+        .height(Fill)
+        .style(theme::scrollbar)
+        .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)))
+        .into()
+}
+
+/// "Artist A, Artist B" where each name links to its page.
+pub fn artist_links<'a>(artists: &'a [ArtistRef], size: f32) -> Element<'a, Message> {
+    let mut links = row![].align_y(Alignment::Center);
+    for (i, artist) in artists.iter().enumerate() {
+        if i > 0 {
+            links = links.push(text(", ").size(size).color(theme::MUTED));
+        }
+        let label = text(&artist.name).size(size);
+        links = links.push(match &artist.id {
+            Some(id) => button(label)
+                .padding(0)
+                .style(theme::link)
+                .on_press(Message::Navigate(Route::Artist(id.clone())))
+                .into(),
+            None => Element::from(label.color(theme::MUTED)),
+        });
+    }
+    links.into()
+}
+
+pub fn icon_button<'a>(
+    icon_kind: Icon,
+    size: f32,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    button(icon(icon_kind, size))
+        .padding(6)
+        .style(theme::flat(false))
+        .on_press_maybe(message)
+        .into()
+}
+
+/// Favorite toggle: a filled accent heart when starred.
+pub fn heart_button<'a>(item: LibraryItemId, starred: bool, size: f32) -> Element<'a, Message> {
+    let (kind, color) = if starred {
+        (Icon::Heart, theme::ACCENT)
+    } else {
+        (Icon::HeartOutline, theme::MUTED)
+    };
+    button(tinted(kind, size, Some(color)))
+        .padding(6)
+        .style(theme::flat(false))
+        .on_press(Message::ToggleStar(item, !starred))
+        .into()
+}
+
+pub fn pill_button<'a>(
+    icon_kind: Icon,
+    label: &'a str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    button(
+        row![icon(icon_kind, 16.0), text(label).size(14)]
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .padding([8, 16])
+    .style(theme::pill)
+    .on_press_maybe(message)
+    .into()
+}
+
+pub fn heading<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(title).size(28).font(bold()).into()
+}
+
+pub fn section_title<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(title).size(18).font(bold()).into()
+}
+
+pub fn bold() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Bold,
+        ..iced::Font::DEFAULT
+    }
+}
+
+pub fn loading<'a>() -> Element<'a, Message> {
+    container(text("Loading…").color(theme::MUTED))
+        .center(Fill)
+        .into()
+}
+
+pub fn failed<'a>(page: PageId, error: &'a str) -> Element<'a, Message> {
+    container(
+        column![
+            text("Something went wrong").size(18),
+            text(error).color(theme::MUTED),
+            button(text("Try again"))
+                .style(theme::pill)
+                .padding([8, 16])
+                .on_press(Message::Page(page, PageMessage::Retry)),
+        ]
+        .spacing(12)
+        .align_x(Alignment::Center),
+    )
+    .center(Fill)
+    .into()
+}
+
+pub fn empty<'a>(message: &'a str) -> Element<'a, Message> {
+    container(text(message).color(theme::MUTED))
+        .center(Fill)
+        .into()
+}
+
+/// Artist image for an artist: the library's artist art, else an external image URL.
+pub fn artist_image_key(artist: &music_core::Artist, size: u32) -> Option<ImageKey> {
+    artist
+        .cover_art
+        .as_ref()
+        .map(|id| ImageKey::cover(id, size))
+        .or_else(|| {
+            artist
+                .image_url
+                .as_deref()
+                .map(|url| ImageKey::url(url, size))
+        })
+}
+
+pub fn artist_card<'a>(
+    images: &'a Images,
+    artist: &'a music_core::Artist,
+    size: f32,
+) -> Element<'a, Message> {
+    let subtitle = artist.album_count.map_or(String::new(), |n| {
+        crate::format::count(n, "album", "albums")
+    });
+    button(
+        column![
+            portrait(images, artist_image_key(artist, images::THUMB), size),
+            column![line(&artist.name, 14.0), muted_line(subtitle, 12.0)]
+                .spacing(2)
+                .align_x(Alignment::Center),
+        ]
+        .spacing(8)
+        .width(size)
+        .align_x(Alignment::Center),
+    )
+    .padding(0)
+    .style(theme::flat(false))
+    .on_press(Message::Navigate(Route::Artist(artist.id.clone())))
+    .into()
+}
+
+/// Fixed-size cards that wrap onto new lines (artist page sections, search results).
+pub fn card_wrap<'a>(
+    cards: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row(cards)
+        .spacing(CARD_GAP)
+        .wrap()
+        .vertical_spacing(CARD_GAP)
+        .into()
+}
+
+/// A single row of cards that scrolls sideways (home page carousels).
+pub fn carousel<'a>(cards: impl IntoIterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+    scrollable(row(cards).spacing(CARD_GAP).padding(iced::Padding {
+        bottom: 12.0,
+        ..iced::Padding::ZERO
+    }))
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new().width(6).scroller_width(6),
+    ))
+    .style(theme::scrollbar)
+    .into()
+}
+
+pub const SONG_ROW_HEIGHT: f32 = 56.0;
+
+/// A song in a general list (songs page, search, top songs): cover, title, artists, album.
+pub fn song_row<'a>(
+    images: &'a Images,
+    page: PageId,
+    index: usize,
+    song: &'a music_core::Song,
+    is_playing: bool,
+) -> Element<'a, Message> {
+    let number: Element<'a, Message> = if is_playing {
+        tinted(Icon::Note, 16.0, Some(theme::ACCENT)).into()
+    } else {
+        text(index + 1).size(13).color(theme::MUTED).into()
+    };
+    let album: Element<'a, Message> = match (&song.album, &song.album_id) {
+        (Some(name), Some(id)) => button(muted_line(name, 13.0))
+            .padding(0)
+            .style(theme::muted_link)
+            .on_press(Message::Navigate(Route::Album(id.clone())))
+            .into(),
+        (Some(name), None) => muted_line(name, 13.0),
+        _ => Space::new().into(),
+    };
+    let main = button(
+        row![
+            container(number).width(36).align_x(Alignment::Center),
+            cover(
+                images,
+                song.cover_art
+                    .as_ref()
+                    .map(|id| ImageKey::cover(id, images::TINY)),
+                40.0
+            ),
+            column![
+                line(&song.title, 14.0),
+                muted_line(song.artist_line(), 12.0)
+            ]
+            .spacing(2)
+            .width(Length::FillPortion(3)),
+            container(album).width(Length::FillPortion(2)),
+            text(song.duration.map_or(String::new(), crate::format::clock))
+                .size(13)
+                .color(theme::MUTED)
+                .width(48),
+        ]
+        .spacing(12)
+        .height(Fill)
+        .align_y(Alignment::Center),
+    )
+    .height(SONG_ROW_HEIGHT)
+    .width(Fill)
+    .padding([0, 8])
+    .style(theme::row(is_playing))
+    .on_press(Message::Page(page, PageMessage::PlayFrom(index)));
+
+    row![
+        main,
+        icon_button(
+            Icon::PlayNext,
+            16.0,
+            Some(Message::Page(
+                page,
+                PageMessage::QueueOne(index, Placement::Next)
+            ))
+        ),
+        icon_button(
+            Icon::Add,
+            16.0,
+            Some(Message::Page(
+                page,
+                PageMessage::QueueOne(index, Placement::Last)
+            ))
+        ),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// A windowed list of fixed-height rows inside the page's main scrollable.
+pub fn virtual_list<'a>(
+    page: PageId,
+    count: usize,
+    row_height: f32,
+    scroll: f32,
+    item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
+) -> Element<'a, Message> {
+    responsive(move |size: Size| {
+        let first = (((scroll - PAGE_PADDING).max(0.0) / row_height) as usize)
+            .min(count)
+            .saturating_sub(8);
+        let last = (((scroll + size.height) / row_height).ceil() as usize)
+            .saturating_add(8)
+            .min(count);
+        let first = first.min(last);
+        let mut rows = column![Space::new().height(first as f32 * row_height)];
+        for i in first..last {
+            rows = rows.push(
+                container(item(i).unwrap_or_else(|| {
+                    container(Space::new())
+                        .width(Fill)
+                        .height(row_height - 16.0)
+                        .style(theme::placeholder)
+                        .into()
+                }))
+                .height(row_height)
+                .align_y(Alignment::Center),
+            );
+        }
+        rows = rows.push(Space::new().height((count - last) as f32 * row_height));
+        scrollable(container(rows).padding([0.0, PAGE_PADDING]).width(Fill))
+            .id(MAIN_SCROLL)
+            .height(Fill)
+            .style(theme::scrollbar)
+            .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)))
+            .into()
+    })
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_columns_fill_the_width() {
+        let metrics = GridMetrics::for_width(1000.0);
+        assert_eq!(metrics.columns, 5);
+        let used = metrics.card * 5.0 + CARD_GAP * 4.0 + 2.0 * PAGE_PADDING;
+        assert!((used - 1000.0).abs() < 0.01);
+        // Narrower than one card still gives one column.
+        assert_eq!(GridMetrics::for_width(100.0).columns, 1);
+    }
+
+    #[test]
+    fn visible_rows_are_windowed() {
+        let metrics = GridMetrics::for_width(1000.0);
+        let count = 5000;
+        let top = metrics.visible_rows(count, 0.0, 800.0);
+        assert_eq!(top.start, 0);
+        assert!(top.end < 10);
+        let middle = metrics.visible_rows(count, metrics.row_height * 300.0, 800.0);
+        assert!(middle.start >= 297 && middle.end <= 310, "{middle:?}");
+        let end = metrics.visible_rows(count, f32::MAX / 2.0, 800.0);
+        assert_eq!(end.end, metrics.rows(count));
+    }
+}

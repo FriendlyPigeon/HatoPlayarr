@@ -1,0 +1,268 @@
+//! Colors and widget styles: a dark theme with one accent color, Feishin-like.
+
+use iced::border::Radius;
+use iced::theme::Palette;
+use iced::widget::{button, container, scrollable, slider, text_input};
+use iced::{Border, Color, Shadow, Theme, Vector};
+
+pub const ACCENT: Color = Color::from_rgb(0.42, 0.55, 1.0);
+const BACKGROUND: Color = Color::from_rgb(0.071, 0.075, 0.086);
+const SURFACE: Color = Color::from_rgb(0.102, 0.106, 0.122);
+const SURFACE_RAISED: Color = Color::from_rgb(0.141, 0.149, 0.169);
+const TEXT: Color = Color::from_rgb(0.92, 0.93, 0.95);
+pub const MUTED: Color = Color::from_rgb(0.60, 0.62, 0.67);
+pub const DANGER: Color = Color::from_rgb(0.94, 0.37, 0.37);
+pub const SUCCESS: Color = Color::from_rgb(0.35, 0.78, 0.53);
+pub const WARNING: Color = Color::from_rgb(0.98, 0.72, 0.30);
+
+pub const RADIUS: f32 = 6.0;
+
+pub fn theme() -> Theme {
+    Theme::custom(
+        "Desktop Player",
+        Palette {
+            background: BACKGROUND,
+            text: TEXT,
+            primary: ACCENT,
+            success: SUCCESS,
+            warning: WARNING,
+            danger: DANGER,
+        },
+    )
+}
+
+fn alpha(color: Color, a: f32) -> Color {
+    Color { a, ..color }
+}
+
+pub fn sidebar(_theme: &Theme) -> container::Style {
+    container::Style::default().background(SURFACE)
+}
+
+pub fn player_bar(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: SURFACE_RAISED,
+            width: 1.0,
+            radius: Radius::default(),
+        },
+        ..container::Style::default().background(SURFACE)
+    }
+}
+
+pub fn panel(_theme: &Theme) -> container::Style {
+    container::Style::default().background(SURFACE)
+}
+
+pub fn card(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            radius: RADIUS.into(),
+            ..Border::default()
+        },
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}
+
+pub fn placeholder(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            radius: RADIUS.into(),
+            ..Border::default()
+        },
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}
+
+pub fn toast(error: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        border: Border {
+            radius: RADIUS.into(),
+            width: 1.0,
+            color: if error { DANGER } else { ACCENT },
+        },
+        shadow: Shadow {
+            color: alpha(Color::BLACK, 0.5),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 12.0,
+        },
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}
+
+pub fn badge(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        text_color: Some(color),
+        ..container::Style::default().background(alpha(color, 0.15))
+    }
+}
+
+/// Flat icon/text button that highlights on hover; `active` tints it with the accent.
+pub fn flat(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| {
+        let background = match status {
+            button::Status::Hovered => Some(alpha(TEXT, 0.08).into()),
+            button::Status::Pressed => Some(alpha(TEXT, 0.14).into()),
+            _ => None,
+        };
+        button::Style {
+            background,
+            text_color: if active { ACCENT } else { TEXT },
+            border: Border {
+                radius: RADIUS.into(),
+                ..Border::default()
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Sidebar navigation entry.
+pub fn nav(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = flat(false)(theme, status);
+        if selected {
+            style.background = Some(alpha(ACCENT, 0.16).into());
+            style.text_color = ACCENT;
+        }
+        style
+    }
+}
+
+/// Rows in track lists: transparent, highlighted on hover or when playing.
+pub fn row(playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = flat(false)(theme, status);
+        if playing {
+            style.text_color = ACCENT;
+            if style.background.is_none() {
+                style.background = Some(alpha(ACCENT, 0.08).into());
+            }
+        }
+        style
+    }
+}
+
+/// The big round play button.
+pub fn primary_round(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => Color::from_rgb(0.52, 0.64, 1.0),
+        button::Status::Pressed => Color::from_rgb(0.36, 0.48, 0.92),
+        _ => ACCENT,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: BACKGROUND,
+        border: Border {
+            radius: 100.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn pill(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => alpha(TEXT, 0.16),
+        button::Status::Pressed => alpha(TEXT, 0.22),
+        button::Status::Disabled => alpha(TEXT, 0.04),
+        button::Status::Active => alpha(TEXT, 0.10),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: if status == button::Status::Disabled {
+            MUTED
+        } else {
+            TEXT
+        },
+        border: Border {
+            radius: 100.0.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+pub fn input(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let mut style = text_input::default(theme, status);
+    style.background = SURFACE_RAISED.into();
+    style.border = Border {
+        radius: RADIUS.into(),
+        width: 1.0,
+        color: match status {
+            text_input::Status::Focused { .. } => ACCENT,
+            _ => alpha(TEXT, 0.08),
+        },
+    };
+    style
+}
+
+pub fn seek_slider(theme: &Theme, status: slider::Status) -> slider::Style {
+    let mut style = slider::default(theme, status);
+    style.rail.backgrounds = (ACCENT.into(), alpha(TEXT, 0.15).into());
+    style.rail.width = 4.0;
+    style.handle.shape = slider::HandleShape::Circle {
+        radius: if status == slider::Status::Active {
+            0.0
+        } else {
+            6.0
+        },
+    };
+    style.handle.background = TEXT.into();
+    style
+}
+
+pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style {
+    let mut style = scrollable::default(theme, status);
+    for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+        rail.background = None;
+        rail.border = Border::default();
+        rail.scroller.border = Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        };
+    }
+    style
+}
+
+/// Text that behaves like a hyperlink: plain until hovered.
+pub fn link(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: None,
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => ACCENT,
+            _ => TEXT,
+        },
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Like [`link`] but muted until hovered (secondary lines).
+pub fn muted_link(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => TEXT,
+            _ => MUTED,
+        },
+        ..link(_theme, status)
+    }
+}
+
+pub fn rounded_placeholder(radius: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        border: Border {
+            radius: radius.into(),
+            ..Border::default()
+        },
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}

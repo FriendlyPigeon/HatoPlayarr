@@ -1,0 +1,27 @@
+//! Provider-agnostic domain model and the traits every backend implements.
+//!
+//! Three independent slots make up the app:
+//! - [`LibraryProvider`]: the music you own and can stream (Navidrome today, Jellyfin later).
+//! - [`AcquisitionProvider`]: getting music you don't have yet (Lidarr today, slskd later).
+//! - [`SimilarityProvider`]: "artists like this one" metadata (ListenBrainz today).
+//!
+//! Nothing in this crate does IO. MusicBrainz IDs ([`Mbid`]) are the join key between slots.
+
+pub mod acquisition;
+pub mod error;
+pub mod ids;
+pub mod library;
+pub mod media;
+#[cfg(feature = "memory")]
+pub mod memory;
+pub mod model;
+pub mod similarity;
+pub mod text;
+
+pub use acquisition::*;
+pub use error::{ProviderError, Result};
+pub use ids::*;
+pub use library::*;
+pub use media::*;
+pub use model::*;
+pub use similarity::*;

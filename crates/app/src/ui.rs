@@ -1,0 +1,549 @@
+//! The persistent chrome around routed pages: sidebar, player bar, queue panel and toasts.
+
+use std::time::Duration;
+
+use iced::widget::{
+    Space, button, column, container, responsive, row, scrollable, slider, text, text_input,
+};
+use iced::{Alignment, Element, Fill, Length, Size};
+use music_core::LibraryItemId;
+use player::{Origin, PlaybackStatus, PlayerCommand, Repeat};
+
+use crate::app::{Acquire, App, Message, QueueTab, SEARCH_INPUT, Toast};
+use crate::format;
+use crate::icons::{Icon, icon, tinted};
+use crate::images::{self, ImageKey};
+use crate::router::Route;
+use crate::screens::settings::FormMessage;
+use crate::theme;
+use crate::widgets::{self, artist_links, cover, icon_button};
+
+pub const SIDEBAR_WIDTH: f32 = 220.0;
+pub const QUEUE_WIDTH: f32 = 360.0;
+const QUEUE_ROW_HEIGHT: f32 = 56.0;
+
+pub fn sidebar(app: &App) -> Element<'_, Message> {
+    let section = app.router.current_route().map(Route::section);
+    let nav = |kind: Icon, label: &'static str, route: Route| -> Element<'_, Message> {
+        let selected = section.as_ref() == Some(&route);
+        button(
+            row![
+                tinted(kind, 20.0, selected.then_some(theme::ACCENT)),
+                text(label).size(14)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(theme::nav(selected))
+        .on_press(Message::Navigate(route))
+        .into()
+    };
+
+    let history = row![
+        icon_button(
+            Icon::Back,
+            18.0,
+            app.router.can_go_back().then_some(Message::Back)
+        ),
+        icon_button(
+            Icon::Forward,
+            18.0,
+            app.router.can_go_forward().then_some(Message::Forward)
+        ),
+    ]
+    .spacing(4);
+
+    let mut items = column![history, Space::new().height(8)].spacing(4);
+    if app.library.is_some() {
+        let search = text_input("Search  (Ctrl+K)", &app.search)
+            .id(SEARCH_INPUT)
+            .on_input(Message::SearchInput)
+            .on_submit(Message::SearchSubmit)
+            .style(theme::input)
+            .padding([7, 10]);
+        items = items
+            .push(search)
+            .push(Space::new().height(8))
+            .push(nav(Icon::Home, "Home", Route::Home))
+            .push(nav(Icon::Album, "Albums", Route::Albums))
+            .push(nav(Icon::Artist, "Artists", Route::Artists))
+            .push(nav(Icon::Note, "Songs", Route::Songs));
+    }
+    if app.lidarr.is_some() {
+        items = items.push(nav(Icon::Activity, "Activity", Route::Activity));
+    }
+    items = items.push(Space::new().height(Fill)).push(nav(
+        Icon::Settings,
+        "Settings",
+        Route::Settings,
+    ));
+
+    container(items.padding(12))
+        .width(SIDEBAR_WIDTH)
+        .height(Fill)
+        .style(theme::sidebar)
+        .into()
+}
+
+pub fn player_bar(app: &App) -> Element<'_, Message> {
+    let snapshot = &app.snapshot;
+    let current = snapshot.current();
+    let control = |command: PlayerCommand| Some(Message::Control(command));
+    let has_queue = !snapshot.queue.is_empty();
+
+    // Left: what's playing.
+    let now_playing: Element<'_, Message> = match current {
+        Some(item) => {
+            let song = &item.song;
+            let title = button(widgets::line(&song.title, 14.0))
+                .padding(0)
+                .style(theme::link)
+                .on_press_maybe(
+                    song.album_id
+                        .clone()
+                        .map(|id| Message::Navigate(Route::Album(id))),
+                );
+            row![
+                cover(
+                    &app.images,
+                    song.cover_art
+                        .as_ref()
+                        .map(|id| ImageKey::cover(id, images::TINY)),
+                    56.0
+                ),
+                column![title, artist_links(&song.artists, 12.0)].spacing(4),
+                widgets::heart_button(
+                    LibraryItemId::Song(song.id.clone()),
+                    app.is_starred(&LibraryItemId::Song(song.id.clone()), song.starred),
+                    18.0,
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+        }
+        None => Space::new().into(),
+    };
+
+    // Center: transport and seek bar.
+    let playing = snapshot.status == PlaybackStatus::Playing;
+    let shuffled = snapshot.queue.is_shuffled();
+    let repeat = snapshot.queue.repeat();
+    let transport = row![
+        button(tinted(
+            Icon::Shuffle,
+            18.0,
+            Some(if shuffled {
+                theme::ACCENT
+            } else {
+                theme::MUTED
+            })
+        ))
+        .padding(6)
+        .style(theme::flat(shuffled))
+        .on_press(Message::Control(PlayerCommand::SetShuffle(!shuffled))),
+        icon_button(
+            Icon::Previous,
+            22.0,
+            has_queue.then_some(Message::Control(PlayerCommand::Previous))
+        ),
+        button(icon(if playing { Icon::Pause } else { Icon::Play }, 24.0))
+            .padding(8)
+            .style(theme::primary_round)
+            .on_press_maybe(
+                has_queue
+                    .then(|| control(PlayerCommand::TogglePause))
+                    .flatten()
+            ),
+        icon_button(
+            Icon::Next,
+            22.0,
+            has_queue.then_some(Message::Control(PlayerCommand::Next))
+        ),
+        button(tinted(
+            if repeat == Repeat::One {
+                Icon::RepeatOne
+            } else {
+                Icon::Repeat
+            },
+            18.0,
+            Some(if repeat == Repeat::Off {
+                theme::MUTED
+            } else {
+                theme::ACCENT
+            })
+        ))
+        .padding(6)
+        .style(theme::flat(repeat != Repeat::Off))
+        .on_press(Message::Control(PlayerCommand::SetRepeat(repeat.cycle()))),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let duration = app.duration.map_or(0.0, |d| d.as_secs_f32());
+    let position = app
+        .seek_preview
+        .unwrap_or(app.position.as_secs_f32())
+        .min(duration);
+    let seek = row![
+        text(format::clock(std::time::Duration::from_secs_f32(position)))
+            .size(12)
+            .color(theme::MUTED)
+            .width(48)
+            .align_x(Alignment::End),
+        slider(0.0..=duration.max(0.1), position, Message::SeekPreview)
+            .on_release(Message::SeekCommit)
+            .step(0.5_f32)
+            .style(theme::seek_slider),
+        text(app.duration.map_or("0:00".into(), format::clock))
+            .size(12)
+            .color(theme::MUTED)
+            .width(48),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    // Right: Auto DJ, volume, queue.
+    let auto_dj = snapshot.auto_dj.enabled;
+    let volume = app.volume_preview.unwrap_or(snapshot.volume);
+    let muted = snapshot.muted;
+    let extras = row![
+        button(
+            row![
+                tinted(
+                    Icon::AutoDj,
+                    18.0,
+                    Some(if auto_dj { theme::ACCENT } else { theme::MUTED })
+                ),
+                text("Auto DJ").size(12)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+        )
+        .padding([6, 10])
+        .style(theme::flat(auto_dj))
+        .on_press(Message::Settings(FormMessage::AutoDj(!auto_dj))),
+        button(tinted(
+            if muted || volume == 0.0 {
+                Icon::VolumeOff
+            } else {
+                Icon::Volume
+            },
+            20.0,
+            None
+        ))
+        .padding(6)
+        .style(theme::flat(false))
+        .on_press(Message::Control(PlayerCommand::SetMuted(!muted))),
+        slider(0.0..=1.0, volume, Message::VolumePreview)
+            .on_release(Message::VolumeCommit)
+            .step(0.01_f32)
+            .width(110)
+            .style(theme::seek_slider),
+        button(tinted(
+            Icon::Queue,
+            20.0,
+            Some(if app.queue_open {
+                theme::ACCENT
+            } else {
+                theme::MUTED
+            })
+        ))
+        .padding(6)
+        .style(theme::flat(app.queue_open))
+        .on_press(Message::ToggleQueue),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    container(
+        row![
+            container(now_playing).width(Length::FillPortion(3)),
+            column![transport, seek]
+                .spacing(4)
+                .align_x(Alignment::Center)
+                .width(Length::FillPortion(4))
+                .max_width(680),
+            container(extras)
+                .width(Length::FillPortion(3))
+                .align_x(Alignment::End),
+        ]
+        .spacing(16)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 16])
+    .height(88)
+    .width(Fill)
+    .style(theme::player_bar)
+    .into()
+}
+
+pub fn queue_panel(app: &App) -> Element<'_, Message> {
+    let queue = &app.snapshot.queue;
+    let tab = |label: String, value: QueueTab| {
+        let selected = app.queue_tab == value;
+        button(text(label).size(14))
+            .padding([6, 12])
+            .style(theme::nav(selected))
+            .on_press(Message::QueueTab(value))
+    };
+    let upcoming_dj = queue
+        .items()
+        .iter()
+        .skip(queue.current_index().map_or(0, |i| i + 1))
+        .any(|item| item.origin == Origin::AutoDj);
+
+    let tabs = row![
+        tab("Queue".into(), QueueTab::Queue),
+        tab(
+            format!("Suggestions · {}", app.suggestions.len()),
+            QueueTab::Suggestions
+        ),
+    ]
+    .spacing(4);
+
+    // Second line: what's left, and the clear actions.
+    let remaining: Duration = queue
+        .items()
+        .iter()
+        .skip(queue.current_index().unwrap_or(0))
+        .filter_map(|item| item.song.duration)
+        .sum();
+    let mut header = row![
+        text(format!(
+            "{} · {} left",
+            format::count(queue.len() as u64, "song", "songs"),
+            format::long(remaining)
+        ))
+        .size(12)
+        .color(theme::MUTED),
+        Space::new().width(Fill),
+    ]
+    .spacing(4)
+    .align_y(Alignment::Center);
+    if app.queue_tab == QueueTab::Queue {
+        if upcoming_dj {
+            header = header.push(
+                button(text("Clear Auto DJ").size(12))
+                    .padding([4, 8])
+                    .style(theme::flat(false))
+                    .on_press(Message::Control(PlayerCommand::ClearAutoDj)),
+            );
+        }
+        header = header.push(
+            button(text("Clear").size(12))
+                .padding([4, 8])
+                .style(theme::flat(false))
+                .on_press_maybe(
+                    (!queue.is_empty()).then_some(Message::Control(PlayerCommand::Clear)),
+                ),
+        );
+    }
+
+    let body = match app.queue_tab {
+        QueueTab::Queue if queue.is_empty() => {
+            widgets::empty("Nothing queued. Play an album or song to start.")
+        }
+        QueueTab::Queue => queue_list(app),
+        QueueTab::Suggestions => suggestions(app),
+    };
+
+    let header: Element<'_, Message> = if app.queue_tab == QueueTab::Queue && !queue.is_empty() {
+        column![tabs, header].spacing(8).into()
+    } else {
+        tabs.into()
+    };
+    container(column![container(header).padding([12, 12]), body])
+        .width(QUEUE_WIDTH)
+        .height(Fill)
+        .style(theme::panel)
+        .into()
+}
+
+fn queue_list(app: &App) -> Element<'_, Message> {
+    let queue = &app.snapshot.queue;
+    let current = queue.current_index();
+    let scroll = app.queue_scroll;
+    responsive(move |size: Size| {
+        let count = queue.len();
+        let first = ((scroll / QUEUE_ROW_HEIGHT).floor() as usize).saturating_sub(4);
+        let last = (((scroll + size.height) / QUEUE_ROW_HEIGHT).ceil() as usize + 4).min(count);
+        let first = first.min(last);
+
+        let mut rows = column![Space::new().height(first as f32 * QUEUE_ROW_HEIGHT)];
+        for (index, item) in queue.items()[first..last].iter().enumerate() {
+            let index = first + index;
+            let is_current = Some(index) == current;
+            let played = current.is_some_and(|c| index < c);
+            let song = &item.song;
+
+            let mut details = column![
+                widgets::line(&song.title, 13.0),
+                widgets::muted_line(song.artist_line(), 12.0),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if played {
+                details = column![
+                    widgets::muted_line(&song.title, 13.0),
+                    widgets::muted_line(song.artist_line(), 12.0),
+                ]
+                .spacing(2)
+                .width(Fill);
+            }
+            let mut line = row![
+                cover(
+                    &app.images,
+                    song.cover_art
+                        .as_ref()
+                        .map(|id| ImageKey::cover(id, images::TINY)),
+                    40.0
+                ),
+                details
+            ]
+            .spacing(10)
+            .height(Fill)
+            .align_y(Alignment::Center);
+            if item.origin == Origin::AutoDj {
+                line = line.push(
+                    container(text("DJ").size(10))
+                        .padding([2, 6])
+                        .style(theme::badge(theme::ACCENT)),
+                );
+            }
+            line = line.push(
+                text(song.duration.map_or(String::new(), format::clock))
+                    .size(12)
+                    .color(theme::MUTED),
+            );
+            rows = rows.push(
+                row![
+                    button(line)
+                        .width(Fill)
+                        .height(QUEUE_ROW_HEIGHT)
+                        .padding([0, 8])
+                        .style(theme::row(is_current))
+                        .on_press(Message::Control(PlayerCommand::JumpTo(item.uid))),
+                    icon_button(
+                        Icon::Close,
+                        14.0,
+                        Some(Message::Control(PlayerCommand::Remove(vec![item.uid])))
+                    ),
+                ]
+                .align_y(Alignment::Center),
+            );
+        }
+        rows = rows.push(Space::new().height((count - last) as f32 * QUEUE_ROW_HEIGHT));
+
+        scrollable(container(rows).padding([0, 8]))
+            .height(Fill)
+            .style(theme::scrollbar)
+            .on_scroll(Message::QueueScrolled)
+            .into()
+    })
+    .into()
+}
+
+fn suggestions(app: &App) -> Element<'_, Message> {
+    if app.suggestions.is_empty() {
+        return widgets::empty(
+            "When Auto DJ finds similar artists that aren't in your library, they show up here.",
+        );
+    }
+    let connected = app.lidarr.is_some();
+    let mut list = column![
+        container(
+            text(if connected {
+                "Similar artists Auto DJ found that aren't in your library."
+            } else {
+                "Similar artists Auto DJ found that aren't in your library. Connect Lidarr in \
+                 Settings to add them."
+            })
+            .size(12)
+            .color(theme::MUTED)
+        )
+        .padding([4, 12])
+    ]
+    .spacing(2);
+    for artist in &app.suggestions {
+        let mut entry = row![
+            button(
+                row![
+                    tinted(Icon::Artist, 20.0, Some(theme::MUTED)),
+                    widgets::line(&artist.name, 14.0),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+            )
+            .padding([8, 4])
+            .width(Fill)
+            .style(theme::flat(false))
+            .on_press(Message::Navigate(Route::RemoteArtist(artist.mbid.clone()))),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        if connected {
+            entry = entry.push(if app.pending.contains(&artist.mbid) {
+                Element::from(text("Adding…").size(12).color(theme::MUTED))
+            } else if app.requested.contains(&artist.mbid) {
+                Element::from(text("Added").size(12).color(theme::SUCCESS))
+            } else {
+                widgets::icon_button(
+                    Icon::Add,
+                    18.0,
+                    Some(Message::Acquire(Acquire::AddArtist {
+                        artist: artist.mbid.clone(),
+                        name: artist.name.clone(),
+                    })),
+                )
+            });
+        }
+        list = list.push(container(entry).padding([0, 8]));
+    }
+    scrollable(container(list).padding([0, 8]))
+        .height(Fill)
+        .style(theme::scrollbar)
+        .into()
+}
+
+pub fn toasts(app: &App) -> Element<'_, Message> {
+    let mut stack = column![].spacing(8).align_x(Alignment::End);
+    for toast in &app.toasts {
+        stack = stack.push(toast_view(toast));
+    }
+    container(stack)
+        .width(Fill)
+        .height(Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::End)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 24.0,
+            bottom: 104.0,
+            left: 0.0,
+        })
+        .into()
+}
+
+fn toast_view(toast: &Toast) -> Element<'_, Message> {
+    container(
+        row![
+            text(&toast.text).size(14).width(Fill),
+            icon_button(Icon::Close, 14.0, Some(Message::DismissToast(toast.id))),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 8])
+    .padding(iced::Padding {
+        top: 8.0,
+        right: 8.0,
+        bottom: 8.0,
+        left: 16.0,
+    })
+    .max_width(420)
+    .style(theme::toast(toast.error))
+    .into()
+}

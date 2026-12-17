@@ -1,0 +1,1924 @@
+//! Application state, messages and the top-level update/view.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use audio_engine::PlaybackEngine;
+use discovery::{ImportWatcher, LibraryArtists};
+use iced::widget::image::Handle;
+use iced::widget::operation::{focus, scroll_to};
+use iced::widget::scrollable::{AbsoluteOffset, Viewport};
+use iced::widget::{column, container, row, stack};
+use iced::{Element, Fill, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
+use music_core::{
+    AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistInfo, DownloadItem,
+    ImportedItem, LibraryItemId, LibraryProvider, Mbid, Page as ResultPage, RemoteArtist,
+    RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongSort,
+    StreamOptions,
+};
+use player::{
+    PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
+};
+use rand::seq::SliceRandom;
+use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
+
+use crate::images::{self, ImageKey, ImageSource, Images};
+use crate::media_controls::Mpris;
+use crate::persist::{self, Session};
+use crate::player_bridge;
+use crate::router::{PageId, Route, Router};
+use crate::screens::albums::SortChoice;
+use crate::screens::lidarr::{Ctx, RemoteData, Section};
+use crate::screens::search::RemoteResults;
+use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
+use crate::screens::{
+    Screen, activity, album, albums, artist, artists, home, remote_artist, search, songs,
+};
+use crate::services::{self, Connection, LidarrConnection, describe};
+use crate::settings::{NavidromeSettings, Paths, Settings};
+use crate::theme;
+use crate::ui;
+use crate::widgets::{self, MAIN_SCROLL};
+
+const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_SUGGESTIONS: usize = 50;
+const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
+/// Most songs fetched for "play artist".
+const ARTIST_SONGS: u32 = 300;
+/// How often to look for finished imports (to rescan the library).
+const IMPORT_CHECK: Duration = Duration::from_secs(60);
+/// Lidarr fetches a new artist's albums in the background; look again after this long.
+const ARTIST_REFRESH_DELAY: Duration = Duration::from_secs(6);
+/// Most similar artists fetched for an artist page.
+const SIMILAR_ARTISTS: u32 = 40;
+pub const SEARCH_INPUT: &str = "search-input";
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    Navigate(Route),
+    Back,
+    Forward,
+    Page(PageId, PageMessage),
+    /// Open the album grid with a specific sort ("See all" on Home).
+    OpenAlbums(SortChoice),
+    SearchInput(String),
+    SearchSubmit,
+
+    Connected(Result<Connection, String>),
+    LidarrConnected(Result<LidarrConnection, String>),
+    LibraryArtistsLoaded(Result<Vec<Artist>, String>),
+    Settings(FormMessage),
+
+    /// Request music through the acquisition provider.
+    Acquire(Acquire),
+    /// Re-check acquisition state on the current page (after a request).
+    RefreshAcquisition,
+    OpenUrl(String),
+    ImportTick,
+    ImportsChecked(Result<Vec<ImportedItem>, String>),
+    Rescanned(Result<(), String>),
+    ReloadLibraryArtists,
+    ActivityTick,
+
+    /// Star or unstar (optimistic; reverted if the server refuses).
+    ToggleStar(LibraryItemId, bool),
+    Starred(LibraryItemId, bool, Result<(), String>),
+
+    ImageWanted(ImageKey),
+    ImageLoaded(ImageKey, Result<Handle, String>),
+
+    Player(PlayerEvent),
+    Control(PlayerCommand),
+    /// Fetch an album's songs, then play or queue them.
+    PlayAlbum(AlbumId, Placement),
+    Enqueue(Result<Vec<Song>, String>, Placement),
+    SeekPreview(f32),
+    SeekCommit,
+    VolumePreview(f32),
+    VolumeCommit,
+    MediaKey(MediaControlEvent),
+
+    ToggleQueue,
+    QueueTab(QueueTab),
+    QueueScrolled(Viewport),
+    DismissToast(u64),
+    Keyboard(keyboard::Event),
+    SaveTick,
+    Saved(Result<(), String>),
+    CloseRequested(window::Id),
+}
+
+/// Messages for one routed page, addressed by its id so late responses can't hit the wrong page.
+#[derive(Debug, Clone)]
+pub enum PageMessage {
+    Scrolled(Viewport),
+    Retry,
+    Filter(String),
+    HomeLoaded(AlbumSort, Result<Vec<Album>, String>),
+    AlbumsLoaded {
+        generation: u64,
+        result: Result<ResultPage<Album>, String>,
+    },
+    AlbumsSort(AlbumSort),
+    AlbumLoaded(Result<AlbumDetail, String>),
+    ArtistsLoaded(Result<Vec<Artist>, String>),
+    ArtistLoaded(Result<Artist, String>),
+    ArtistAlbumsLoaded(Result<Vec<Album>, String>),
+    ArtistInfoLoaded(Result<ArtistInfo, String>),
+    TopSongsLoaded(Result<Vec<Song>, String>),
+    ToggleBio,
+    PlayArtist {
+        shuffle: bool,
+    },
+    SongsLoaded {
+        generation: u64,
+        result: Result<ResultPage<Song>, String>,
+    },
+    SongsSort(SongSort),
+    SearchLoaded(Result<SearchResults, String>),
+    /// Play the page's song list starting at this index.
+    PlayFrom(usize),
+    PlayAll {
+        shuffle: bool,
+    },
+    QueueAll(Placement),
+    QueueOne(usize, Placement),
+    RemoteLoaded(Result<RemoteData, String>),
+    SimilarLoaded(Result<Vec<SimilarArtist>, String>),
+    RemoteSearchLoaded(Result<RemoteResults, String>),
+    ActivityLoaded(Result<(Vec<DownloadItem>, Vec<ImportedItem>), String>),
+}
+
+#[derive(Debug, Clone)]
+pub enum Acquire {
+    /// Want an album and search for it (adds it, and its artist, if needed).
+    RequestAlbum {
+        album: Mbid,
+        artist: Mbid,
+        title: String,
+    },
+    /// Add an artist without wanting any of its albums.
+    AddArtist { artist: Mbid, name: String },
+    /// Search indexers for an album that's already wanted.
+    SearchAlbum { album: Mbid, title: String },
+    Done {
+        key: Mbid,
+        outcome: Result<String, String>,
+        artist_added: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Replace the queue and start playing.
+    Now,
+    /// Right after the current song.
+    Next,
+    /// At the end of the queue.
+    Last,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QueueTab {
+    #[default]
+    Queue,
+    Suggestions,
+}
+
+pub struct Toast {
+    pub id: u64,
+    pub text: String,
+    pub error: bool,
+}
+
+pub struct App {
+    paths: Option<Paths>,
+    settings: Settings,
+    form: Form,
+    engine: Option<Arc<dyn PlaybackEngine>>,
+    pub library: Option<Arc<dyn LibraryProvider>>,
+    player: Option<PlayerHandle>,
+    mpris: Option<Mpris>,
+    mpris_cover: Option<ImageKey>,
+
+    pub snapshot: Arc<PlayerSnapshot>,
+    pub position: Duration,
+    pub duration: Option<Duration>,
+    pub seek_preview: Option<f32>,
+    pub volume_preview: Option<f32>,
+    session_dirty: bool,
+    saved_position: Duration,
+
+    pub router: Router,
+    pub images: Images,
+    pub search: String,
+    pub queue_open: bool,
+    pub queue_tab: QueueTab,
+    pub queue_scroll: f32,
+    pub toasts: Vec<Toast>,
+    next_toast: u64,
+    pub suggestions: Vec<SimilarArtist>,
+
+    pub lidarr: Option<LidarrConnection>,
+    similarity: Option<Arc<dyn SimilarityProvider>>,
+    pub library_artists: LibraryArtists,
+    pub pending: HashSet<Mbid>,
+    pub requested: HashSet<Mbid>,
+    imports: ImportWatcher,
+    imports_checking: bool,
+    /// Favorites changed this session, over what the loaded data says.
+    starred: std::collections::HashMap<LibraryItemId, bool>,
+}
+
+impl App {
+    pub fn boot() -> (Self, Task<Message>) {
+        let mut problems = Vec::new();
+        let paths = Paths::new()
+            .inspect_err(|error| problems.push(format!("Settings won't be saved: {error:#}")))
+            .ok();
+        let settings = match &paths {
+            Some(paths) => Settings::load(paths).unwrap_or_else(|error| {
+                problems.push(format!("Couldn't read settings: {error:#}"));
+                Settings::default()
+            }),
+            None => Settings::default(),
+        };
+        let cover_cache = paths.as_ref().map_or_else(
+            || std::env::temp_dir().join("desktop-player-covers"),
+            |paths| paths.cover_cache.clone(),
+        );
+        let engine = services::create_engine(&settings.playback)
+            .inspect_err(|error| problems.push(error.clone()))
+            .ok();
+        // Media keys are a nicety: without a session bus, carry on quietly.
+        let mpris = Mpris::start()
+            .inspect_err(|error| tracing::warn!(%error, "media keys (MPRIS) unavailable"))
+            .ok();
+
+        let mut app = Self {
+            paths,
+            form: Form::from_settings(&settings),
+            settings,
+            engine,
+            library: None,
+            player: None,
+            mpris,
+            mpris_cover: None,
+            snapshot: Arc::default(),
+            position: Duration::ZERO,
+            duration: None,
+            seek_preview: None,
+            volume_preview: None,
+            session_dirty: false,
+            saved_position: Duration::ZERO,
+            router: Router::default(),
+            images: Images::new(cover_cache),
+            search: String::new(),
+            queue_open: false,
+            queue_tab: QueueTab::Queue,
+            queue_scroll: 0.0,
+            toasts: Vec::new(),
+            next_toast: 0,
+            suggestions: Vec::new(),
+            lidarr: None,
+            similarity: None,
+            library_artists: LibraryArtists::default(),
+            pending: HashSet::new(),
+            requested: HashSet::new(),
+            imports: ImportWatcher::new(),
+            imports_checking: false,
+            starred: std::collections::HashMap::new(),
+        };
+        app.similarity = services::similarity(app.settings.discovery.listenbrainz);
+
+        let mut tasks: Vec<_> = problems
+            .into_iter()
+            .map(|problem| app.toast(problem, true))
+            .collect();
+        if app.settings.navidrome.is_configured() {
+            app.form.status = Status::Connecting;
+            tasks.push(Task::perform(
+                services::connect(app.settings.navidrome.clone()),
+                Message::Connected,
+            ));
+        } else {
+            tasks.push(app.navigate(Route::Settings));
+        }
+        if app.settings.lidarr.is_configured() {
+            app.form.lidarr_status = Status::Connecting;
+            tasks.push(Task::perform(
+                services::connect_lidarr(
+                    app.settings.lidarr.url.clone(),
+                    app.settings.lidarr.api_key.clone(),
+                ),
+                Message::LidarrConnected,
+            ));
+        }
+        (app, Task::batch(tasks))
+    }
+
+    pub fn title(&self) -> String {
+        match self.snapshot.current() {
+            Some(item) => format!("{} — {}", item.song.title, item.song.artist_line()),
+            None => "Desktop Player".into(),
+        }
+    }
+
+    pub fn theme(&self) -> Theme {
+        theme::theme()
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![
+            keyboard::listen().map(Message::Keyboard),
+            // Side buttons go back/forward like in a browser, wherever the pointer is.
+            event::listen_with(|event, _status, _window| match event {
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
+                    Some(Message::Back)
+                }
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
+                    Some(Message::Forward)
+                }
+                _ => None,
+            }),
+            window::close_requests().map(Message::CloseRequested),
+        ];
+        if let Some(player) = &self.player {
+            subscriptions.push(player_bridge::events(player).map(Message::Player));
+            subscriptions.push(iced::time::every(SAVE_INTERVAL).map(|_| Message::SaveTick));
+        }
+        if let Some(mpris) = &self.mpris {
+            subscriptions.push(mpris.events().map(Message::MediaKey));
+        }
+        if self.lidarr.is_some() {
+            if self.library.is_some() {
+                subscriptions.push(iced::time::every(IMPORT_CHECK).map(|_| Message::ImportTick));
+            }
+            if matches!(self.router.current_route(), Some(Route::Activity)) {
+                subscriptions
+                    .push(iced::time::every(activity::REFRESH).map(|_| Message::ActivityTick));
+            }
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Navigate(route) => self.navigate(route),
+            Message::Back => {
+                if self.router.back() {
+                    self.restore_scroll()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Forward => {
+                if self.router.forward() {
+                    self.restore_scroll()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Page(id, message) => self.update_page(id, message),
+            Message::OpenAlbums(SortChoice(sort)) => {
+                let open = self.navigate(Route::Albums);
+                let Some(page) = self.router.current_mut() else {
+                    return open;
+                };
+                let Screen::Albums(state) = &mut page.screen else {
+                    return open;
+                };
+                if state.sort == sort {
+                    return open;
+                }
+                state.set_sort(sort);
+                page.scroll = 0.0;
+                let id = page.id;
+                Task::batch([open, self.load_page(id), scroll_to_top()])
+            }
+            Message::SearchInput(text) => {
+                self.search = text;
+                Task::none()
+            }
+            Message::SearchSubmit => {
+                let term = self.search.trim().to_owned();
+                if term.is_empty() {
+                    return Task::none();
+                }
+                self.navigate(Route::Search(term))
+            }
+
+            Message::Connected(result) => self.connected(result),
+            Message::LidarrConnected(result) => self.lidarr_connected(result),
+            Message::LibraryArtistsLoaded(result) => {
+                match result {
+                    Ok(artists) => self.library_artists = LibraryArtists::new(&artists),
+                    Err(error) => tracing::warn!(%error, "couldn't list library artists"),
+                }
+                Task::none()
+            }
+            Message::Settings(message) => self.update_settings(message),
+
+            Message::Acquire(action) => self.acquire(action),
+            Message::RefreshAcquisition => self.refresh_acquisition(),
+            Message::OpenUrl(url) => match services::open_url(&url) {
+                Ok(()) => Task::none(),
+                Err(error) => self.toast(format!("Couldn't open the browser: {error}"), true),
+            },
+            Message::ImportTick => self.check_imports(),
+            Message::ImportsChecked(result) => self.imports_checked(result),
+            Message::Rescanned(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "library rescan failed");
+                    return Task::none();
+                }
+                // Give the scan a moment, then pick up new artists for "in library" checks.
+                Task::perform(tokio::time::sleep(Duration::from_secs(30)), |()| {
+                    Message::ReloadLibraryArtists
+                })
+            }
+            Message::ReloadLibraryArtists => self.load_library_artists(),
+            Message::ActivityTick => match self.router.current() {
+                Some(page) if matches!(page.screen, Screen::Activity(_)) => {
+                    let id = page.id;
+                    self.load_remote(id, true)
+                }
+                _ => Task::none(),
+            },
+
+            Message::ToggleStar(item, starred) => {
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                self.starred.insert(item.clone(), starred);
+                Task::perform(
+                    {
+                        let item = item.clone();
+                        async move {
+                            library
+                                .set_starred(&item, starred)
+                                .await
+                                .map_err(|e| describe(&e))
+                        }
+                    },
+                    move |result| Message::Starred(item, starred, result),
+                )
+            }
+            Message::Starred(item, starred, result) => match result {
+                Ok(()) => Task::none(),
+                Err(error) => {
+                    self.starred.insert(item, !starred);
+                    self.toast(format!("Couldn't update favorites: {error}"), true)
+                }
+            },
+            Message::ImageWanted(key) => self.load_image(key),
+            Message::ImageLoaded(key, result) => {
+                let refresh_mpris = self.mpris_cover.as_ref() == Some(&key);
+                self.images.loaded(key, result);
+                if refresh_mpris {
+                    self.update_mpris();
+                }
+                Task::none()
+            }
+
+            Message::Player(event) => self.player_event(event),
+            Message::Control(command) => {
+                self.send(command);
+                Task::none()
+            }
+            Message::PlayAlbum(id, placement) => {
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                Task::perform(
+                    async move {
+                        library
+                            .album(&id)
+                            .await
+                            .map(|detail| detail.songs)
+                            .map_err(|error| describe(&error))
+                    },
+                    move |result| Message::Enqueue(result, placement),
+                )
+            }
+            Message::Enqueue(result, placement) => match result {
+                Ok(songs) => self.enqueue(songs, placement, 0),
+                Err(error) => self.toast(error, true),
+            },
+            Message::SeekPreview(seconds) => {
+                self.seek_preview = Some(seconds);
+                Task::none()
+            }
+            Message::SeekCommit => {
+                if let Some(seconds) = self.seek_preview.take() {
+                    self.seek_to(Duration::from_secs_f32(seconds.max(0.0)));
+                }
+                Task::none()
+            }
+            Message::VolumePreview(volume) => {
+                self.volume_preview = Some(volume);
+                if self.snapshot.muted && volume > 0.0 {
+                    self.send(PlayerCommand::SetMuted(false));
+                }
+                self.send(PlayerCommand::SetVolume(volume));
+                Task::none()
+            }
+            Message::VolumeCommit => {
+                if let Some(volume) = self.volume_preview.take() {
+                    self.settings.playback.volume = volume;
+                    return self.save_settings();
+                }
+                Task::none()
+            }
+            Message::MediaKey(event) => self.media_key(event),
+
+            Message::ToggleQueue => {
+                self.queue_open = !self.queue_open;
+                Task::none()
+            }
+            Message::QueueTab(tab) => {
+                self.queue_tab = tab;
+                Task::none()
+            }
+            Message::QueueScrolled(viewport) => {
+                self.queue_scroll = viewport.absolute_offset().y;
+                Task::none()
+            }
+            Message::DismissToast(id) => {
+                self.toasts.retain(|toast| toast.id != id);
+                Task::none()
+            }
+            Message::Keyboard(event) => self.keyboard(event),
+            Message::SaveTick => self.save_session(false),
+            Message::Saved(result) => match result {
+                Ok(()) => Task::none(),
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't save the queue");
+                    Task::none()
+                }
+            },
+            Message::CloseRequested(id) => {
+                // Save synchronously: the process is about to exit.
+                if let Some(session) = self.session()
+                    && let Some(paths) = &self.paths
+                    && let Ok(json) = serde_json::to_string(&session)
+                    && let Err(error) = crate::settings::write_file(&paths.queue, &json, false)
+                {
+                    tracing::warn!(%error, "couldn't save the queue on exit");
+                }
+                window::close(id)
+            }
+        }
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let playing = self.snapshot.current().map(|item| &item.song.id);
+        let ctx = self.acquire_ctx();
+        let content: Element<'_, Message> = match self.router.current() {
+            None if self.form.status == Status::Connecting => {
+                widgets::empty("Connecting to your library…")
+            }
+            None => widgets::empty(""),
+            Some(page) => match &page.screen {
+                Screen::Home(state) => home::view(page, state, &self.images),
+                Screen::Albums(state) => albums::view(page, state, &self.images),
+                Screen::Album(state) => {
+                    let starred = state.detail.as_ref().is_some_and(|detail| {
+                        self.is_starred(
+                            &LibraryItemId::Album(detail.album.id.clone()),
+                            detail.album.starred,
+                        )
+                    });
+                    album::view(page, state, &self.images, playing, starred)
+                }
+                Screen::Artists(state) => artists::view(page, state, &self.images),
+                Screen::Artist(state) => {
+                    let tracked = state
+                        .remote
+                        .data()
+                        .and_then(|data| data.artist.as_ref())
+                        .filter(|artist| artist.tracked.is_some());
+                    let web_url = tracked.and_then(|artist| self.web_url(&artist.mbid));
+                    let starred = state.artist.as_ref().is_some_and(|artist| {
+                        self.is_starred(&LibraryItemId::Artist(artist.id.clone()), artist.starred)
+                    });
+                    artist::view(page, state, &ctx, playing, web_url, starred)
+                }
+                Screen::Songs(state) => songs::view(page, state, &self.images, playing),
+                Screen::Search(state) => search::view(page, state, &ctx, playing),
+                Screen::Settings => settings_screen::view(
+                    page.id,
+                    &self.form,
+                    &self.settings,
+                    self.lidarr.as_ref().map(|lidarr| &lidarr.options),
+                ),
+                Screen::RemoteArtist(state) => {
+                    remote_artist::view(page, state, &ctx, self.web_url(&state.mbid))
+                }
+                Screen::Activity(state) => activity::view(page, state, self.lidarr.is_some()),
+            },
+        };
+
+        let mut main = row![
+            ui::sidebar(self),
+            container(content).width(Fill).height(Fill)
+        ];
+        if self.queue_open {
+            main = main.push(ui::queue_panel(self));
+        }
+        let layout = column![main.height(Fill), ui::player_bar(self)];
+        stack![layout, ui::toasts(self)].into()
+    }
+
+    // --- Navigation ---
+
+    fn navigate(&mut self, route: Route) -> Task<Message> {
+        if self.router.current_route() == Some(&route) {
+            return Task::none();
+        }
+        let screen = match &route {
+            Route::Home => Screen::Home(home::State::new()),
+            Route::Albums => Screen::Albums(albums::State::new(AlbumSort::RecentlyAdded)),
+            Route::Album(id) => Screen::Album(album::State::new(id.clone())),
+            Route::Artists => Screen::Artists(artists::State::default()),
+            Route::Artist(id) => Screen::Artist(artist::State::new(id.clone())),
+            Route::Songs => Screen::Songs(songs::State::new(SongSort::RecentlyAdded)),
+            Route::Search(term) => Screen::Search(search::State::new(term.clone())),
+            Route::Settings => Screen::Settings,
+            Route::RemoteArtist(mbid) => {
+                Screen::RemoteArtist(remote_artist::State::new(mbid.clone()))
+            }
+            Route::Activity => Screen::Activity(activity::State::default()),
+        };
+        // Refining a search replaces the results page instead of piling up history.
+        let page = if matches!(route, Route::Search(_))
+            && matches!(self.router.current_route(), Some(Route::Search(_)))
+        {
+            self.router.replace(route, screen)
+        } else {
+            self.router.push(route, screen)
+        };
+        Task::batch([self.load_page(page), scroll_to_top()])
+    }
+
+    fn restore_scroll(&self) -> Task<Message> {
+        let y = self.router.current().map_or(0.0, |page| page.scroll);
+        scroll_to(MAIN_SCROLL, AbsoluteOffset { x: 0.0, y })
+    }
+
+    /// Start whatever loading the page needs next (first load, next page, retry).
+    fn load_page(&mut self, id: PageId) -> Task<Message> {
+        let library = self.load_library_page(id);
+        Task::batch([library, self.load_remote(id, false)])
+    }
+
+    fn load_library_page(&mut self, id: PageId) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        let Some(page) = self.router.page_mut(id) else {
+            return Task::none();
+        };
+        let to_page = move |message: PageMessage| Message::Page(id, message);
+        match &mut page.screen {
+            Screen::Home(state) => Task::batch(
+                state
+                    .sections
+                    .iter()
+                    .filter(|section| section.albums.is_none())
+                    .map(|section| {
+                        let library = library.clone();
+                        let sort = section.sort;
+                        let mut query = music_core::AlbumQuery::new(sort, 0, home::SECTION_SIZE);
+                        query.descending = false;
+                        Task::perform(
+                            async move {
+                                library
+                                    .albums(&query)
+                                    .await
+                                    .map(|page| page.items)
+                                    .map_err(|e| describe(&e))
+                            },
+                            move |result| to_page(PageMessage::HomeLoaded(sort, result)),
+                        )
+                    }),
+            ),
+            Screen::Albums(state) => {
+                if !state.wants_more(page.scroll) {
+                    return Task::none();
+                }
+                state.loading = true;
+                let query = state.next_query();
+                let generation = state.generation;
+                Task::perform(
+                    async move { library.albums(&query).await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::AlbumsLoaded { generation, result }),
+                )
+            }
+            Screen::Album(state) => {
+                if state.detail.is_some() {
+                    return Task::none();
+                }
+                state.error = None;
+                let album = state.id.clone();
+                Task::perform(
+                    async move { library.album(&album).await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::AlbumLoaded(result)),
+                )
+            }
+            Screen::Artists(state) => {
+                if state.artists.is_some() {
+                    return Task::none();
+                }
+                state.error = None;
+                Task::perform(
+                    async move { library.artists().await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::ArtistsLoaded(result)),
+                )
+            }
+            Screen::Artist(state) => {
+                state.error = None;
+                let mut tasks = Vec::new();
+                if state.artist.is_none() {
+                    let (library, artist) = (library.clone(), state.id.clone());
+                    tasks.push(Task::perform(
+                        async move { library.artist(&artist).await.map_err(|e| describe(&e)) },
+                        move |result| to_page(PageMessage::ArtistLoaded(result)),
+                    ));
+                }
+                if state.albums.is_none() {
+                    let (library, artist) = (library.clone(), state.id.clone());
+                    tasks.push(Task::perform(
+                        async move {
+                            library
+                                .artist_albums(&artist)
+                                .await
+                                .map_err(|e| describe(&e))
+                        },
+                        move |result| to_page(PageMessage::ArtistAlbumsLoaded(result)),
+                    ));
+                }
+                if state.info.is_none() {
+                    let artist = state.id.clone();
+                    tasks.push(Task::perform(
+                        async move { library.artist_info(&artist).await.map_err(|e| describe(&e)) },
+                        move |result| to_page(PageMessage::ArtistInfoLoaded(result)),
+                    ));
+                }
+                Task::batch(tasks)
+            }
+            Screen::Songs(state) => {
+                if !state.wants_more(page.scroll) {
+                    return Task::none();
+                }
+                state.loading = true;
+                let query = state.next_query();
+                let generation = state.generation;
+                Task::perform(
+                    async move { library.songs(&query).await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::SongsLoaded { generation, result }),
+                )
+            }
+            Screen::Search(state) => {
+                if state.results.is_some() {
+                    return Task::none();
+                }
+                state.error = None;
+                let term = state.term.clone();
+                let limits = SearchLimits {
+                    artists: 12,
+                    albums: 24,
+                    songs: 30,
+                };
+                Task::perform(
+                    async move {
+                        library
+                            .search(&term, limits)
+                            .await
+                            .map_err(|e| describe(&e))
+                    },
+                    move |result| to_page(PageMessage::SearchLoaded(result)),
+                )
+            }
+            Screen::Settings | Screen::RemoteArtist(_) | Screen::Activity(_) => Task::none(),
+        }
+    }
+
+    fn update_page(&mut self, id: PageId, message: PageMessage) -> Task<Message> {
+        let Some(page) = self.router.page_mut(id) else {
+            return Task::none();
+        };
+        match (message, &mut page.screen) {
+            (PageMessage::Scrolled(viewport), screen) => {
+                page.scroll = viewport.absolute_offset().y;
+                let bounds = viewport.bounds();
+                let size = Some(Size::new(bounds.width, bounds.height));
+                match screen {
+                    Screen::Albums(state) => state.viewport = size,
+                    Screen::Songs(state) => state.viewport = size,
+                    _ => return Task::none(),
+                }
+                self.load_page(id)
+            }
+            (PageMessage::Retry, screen) => {
+                match screen {
+                    Screen::Home(state) => {
+                        for section in &mut state.sections {
+                            if matches!(section.albums, Some(Err(_))) {
+                                section.albums = None;
+                            }
+                        }
+                    }
+                    Screen::Albums(state) => state.error = None,
+                    Screen::Album(state) => state.error = None,
+                    Screen::Artists(state) => state.error = None,
+                    Screen::Artist(state) => state.error = None,
+                    Screen::Songs(state) => state.error = None,
+                    Screen::Search(state) => {
+                        state.error = None;
+                        if matches!(state.remote, Some(Err(_))) {
+                            state.remote = None;
+                            state.remote_started = false;
+                        }
+                    }
+                    Screen::Settings => {}
+                    Screen::RemoteArtist(_) => return self.load_remote(id, true),
+                    Screen::Activity(state) => state.error = None,
+                }
+                if let Screen::Artist(state) = screen
+                    && matches!(state.remote, Section::Failed(_))
+                {
+                    state.remote = Section::Idle;
+                }
+                self.load_page(id)
+            }
+            (PageMessage::Filter(filter), Screen::Artists(state)) => {
+                state.set_filter(filter);
+                page.scroll = 0.0;
+                scroll_to_top()
+            }
+            (PageMessage::HomeLoaded(sort, result), Screen::Home(state)) => {
+                state.loaded(sort, result);
+                Task::none()
+            }
+            (PageMessage::AlbumsLoaded { generation, result }, Screen::Albums(state)) => {
+                state.loaded(generation, result);
+                self.load_page(id)
+            }
+            (PageMessage::AlbumsSort(sort), Screen::Albums(state)) => {
+                state.set_sort(sort);
+                page.scroll = 0.0;
+                Task::batch([self.load_page(id), scroll_to_top()])
+            }
+            (PageMessage::AlbumLoaded(result), Screen::Album(state)) => {
+                match result {
+                    Ok(detail) => state.detail = Some(detail),
+                    Err(error) => state.error = Some(error),
+                }
+                Task::none()
+            }
+            (PageMessage::ArtistsLoaded(result), Screen::Artists(state)) => {
+                state.loaded(result);
+                Task::none()
+            }
+            (PageMessage::ArtistLoaded(result), Screen::Artist(state)) => match result {
+                Ok(artist) => {
+                    state.artist = Some(artist.clone());
+                    let top_songs = match self.library.clone() {
+                        Some(library) if library.capabilities().top_songs => Task::perform(
+                            async move {
+                                library
+                                    .top_songs(&artist, artist::TOP_SONGS)
+                                    .await
+                                    .map_err(|e| describe(&e))
+                            },
+                            move |result| Message::Page(id, PageMessage::TopSongsLoaded(result)),
+                        ),
+                        _ => Task::none(),
+                    };
+                    Task::batch([top_songs, self.load_remote(id, false)])
+                }
+                Err(error) => {
+                    state.error = Some(error);
+                    Task::none()
+                }
+            },
+            (PageMessage::ArtistAlbumsLoaded(result), Screen::Artist(state)) => {
+                // A failed discography still leaves the rest of the page useful.
+                state.albums = Some(result.unwrap_or_default());
+                state.refresh_missing();
+                Task::none()
+            }
+            (PageMessage::RemoteLoaded(result), Screen::Artist(state)) => {
+                state.remote = match result {
+                    Ok(data) => Section::Loaded(data),
+                    Err(error) => Section::Failed(error),
+                };
+                state.refresh_missing();
+                Task::none()
+            }
+            (PageMessage::RemoteLoaded(result), Screen::RemoteArtist(state)) => {
+                // A failed refresh keeps what was already shown.
+                match result {
+                    Ok(data) => state.remote = Section::Loaded(data),
+                    Err(error) if state.remote.data().is_none() => {
+                        state.remote = Section::Failed(error)
+                    }
+                    Err(error) => tracing::warn!(%error, "couldn't refresh the Lidarr artist"),
+                }
+                Task::none()
+            }
+            (PageMessage::SimilarLoaded(result), Screen::Artist(state)) => {
+                state.similar = Some(result.unwrap_or_default());
+                Task::none()
+            }
+            (PageMessage::SimilarLoaded(result), Screen::RemoteArtist(state)) => {
+                state.similar = Some(result.unwrap_or_default());
+                Task::none()
+            }
+            (PageMessage::RemoteSearchLoaded(result), Screen::Search(state)) => {
+                state.remote = Some(result);
+                Task::none()
+            }
+            (PageMessage::ActivityLoaded(result), Screen::Activity(state)) => {
+                state.loading = false;
+                match result {
+                    Ok((downloads, imports)) => {
+                        state.downloads = Some(downloads);
+                        state.imports = Some(imports);
+                        state.error = None;
+                    }
+                    Err(error) => state.error = Some(error),
+                }
+                Task::none()
+            }
+            (PageMessage::ToggleBio, Screen::RemoteArtist(state)) => {
+                state.overview_expanded = !state.overview_expanded;
+                Task::none()
+            }
+            (PageMessage::ArtistInfoLoaded(result), Screen::Artist(state)) => {
+                state.info = Some(result.unwrap_or_default());
+                Task::none()
+            }
+            (PageMessage::TopSongsLoaded(result), Screen::Artist(state)) => {
+                state.top_songs = result.unwrap_or_default();
+                Task::none()
+            }
+            (PageMessage::ToggleBio, Screen::Artist(state)) => {
+                state.bio_expanded = !state.bio_expanded;
+                Task::none()
+            }
+            (PageMessage::PlayArtist { shuffle }, Screen::Artist(state)) => {
+                if !shuffle && !state.top_songs.is_empty() {
+                    let songs = state.top_songs.clone();
+                    return self.enqueue(songs, Placement::Now, 0);
+                }
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                let artist = state.id.clone();
+                Task::perform(
+                    async move {
+                        library
+                            .artist_songs(&artist, ARTIST_SONGS)
+                            .await
+                            .map(|mut songs| {
+                                if shuffle {
+                                    songs.shuffle(&mut rand::rng());
+                                } else {
+                                    // Discography order: oldest album first, then disc and track.
+                                    songs.sort_by(|a, b| {
+                                        (a.year, &a.album, a.disc, a.track)
+                                            .cmp(&(b.year, &b.album, b.disc, b.track))
+                                    });
+                                }
+                                songs
+                            })
+                            .map_err(|e| describe(&e))
+                    },
+                    |result| Message::Enqueue(result, Placement::Now),
+                )
+            }
+            (PageMessage::SongsLoaded { generation, result }, Screen::Songs(state)) => {
+                state.loaded(generation, result);
+                self.load_page(id)
+            }
+            (PageMessage::SongsSort(sort), Screen::Songs(state)) => {
+                state.set_sort(sort);
+                page.scroll = 0.0;
+                Task::batch([self.load_page(id), scroll_to_top()])
+            }
+            (PageMessage::SearchLoaded(result), Screen::Search(state)) => {
+                match result {
+                    Ok(results) => state.results = Some(results),
+                    Err(error) => state.error = Some(error),
+                }
+                Task::none()
+            }
+            (PageMessage::PlayFrom(index), screen) => {
+                let songs = page_songs(screen);
+                self.enqueue(songs, Placement::Now, index)
+            }
+            (PageMessage::PlayAll { shuffle }, screen) => {
+                let mut songs = page_songs(screen);
+                if shuffle {
+                    songs.shuffle(&mut rand::rng());
+                }
+                self.enqueue(songs, Placement::Now, 0)
+            }
+            (PageMessage::QueueAll(placement), screen) => {
+                let songs = page_songs(screen);
+                self.enqueue(songs, placement, 0)
+            }
+            (PageMessage::QueueOne(index, placement), screen) => {
+                let songs = page_songs(screen).into_iter().skip(index).take(1).collect();
+                self.enqueue(songs, placement, 0)
+            }
+            // A response for a page whose screen changed type: ignore.
+            _ => Task::none(),
+        }
+    }
+
+    // --- Connection and settings ---
+
+    fn connected(&mut self, result: Result<Connection, String>) -> Task<Message> {
+        let connection = match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.form.status = Status::Failed(error);
+                return if self.router.current().is_none() {
+                    self.navigate(Route::Settings)
+                } else {
+                    Task::none()
+                };
+            }
+        };
+
+        let previous = self.settings.navidrome.clone();
+        self.settings.navidrome = NavidromeSettings {
+            url: self.form.url.trim().to_owned(),
+            username: self.form.username.trim().to_owned(),
+            password: self.form.password.clone(),
+        };
+        let same_server = self.library.is_some()
+            && previous.url == self.settings.navidrome.url
+            && previous.username == self.settings.navidrome.username;
+        self.form.status = Status::Connected(connection.server.clone());
+        let save = self.save_settings();
+
+        let library = connection.library;
+        self.library = Some(library.clone());
+        match &self.player {
+            Some(player) => {
+                if !same_server {
+                    player.send(PlayerCommand::Clear);
+                }
+                player.send(PlayerCommand::SetLibrary(library));
+            }
+            None => {
+                if let Some(engine) = &self.engine {
+                    let player = player::spawn(
+                        engine.clone(),
+                        library,
+                        self.similarity.clone(),
+                        self.player_config(),
+                    );
+                    // Pick up where the last session left off (paused).
+                    if let Some(session) = self.paths.as_ref().and_then(|p| persist::load(&p.queue))
+                        && session.server == self.server_key()
+                    {
+                        self.saved_position = session.position();
+                        player.send(PlayerCommand::Restore {
+                            position: session.position(),
+                            queue: session.queue,
+                        });
+                    }
+                    self.player = Some(player);
+                }
+            }
+        }
+
+        let artists = self.load_library_artists();
+        if same_server {
+            return Task::batch([save, artists]);
+        }
+        // Every ID from the old server is meaningless now.
+        self.images.clear();
+        self.suggestions.clear();
+        self.library_artists = LibraryArtists::default();
+        let was_on_settings = matches!(self.router.current_route(), Some(Route::Settings));
+        self.router.clear();
+        let open = if was_on_settings && previous.is_configured() {
+            self.navigate(Route::Settings)
+        } else {
+            self.navigate(Route::Home)
+        };
+        Task::batch([save, open, artists])
+    }
+
+    fn update_settings(&mut self, message: FormMessage) -> Task<Message> {
+        let form = &mut self.form;
+        let edited = |status: &mut Status| {
+            if *status != Status::Connecting {
+                *status = Status::Idle;
+            }
+        };
+        match message {
+            FormMessage::Url(url) => {
+                form.url = url;
+                edited(&mut form.status);
+                Task::none()
+            }
+            FormMessage::Username(username) => {
+                form.username = username;
+                edited(&mut form.status);
+                Task::none()
+            }
+            FormMessage::Password(password) => {
+                form.password = password;
+                edited(&mut form.status);
+                Task::none()
+            }
+            FormMessage::Connect => {
+                if form.status == Status::Connecting {
+                    return Task::none();
+                }
+                if let Err(error) = services::parse_server_url(&form.url) {
+                    form.status = Status::Failed(error);
+                    return Task::none();
+                }
+                form.status = Status::Connecting;
+                let navidrome = NavidromeSettings {
+                    url: form.url.clone(),
+                    username: form.username.clone(),
+                    password: form.password.clone(),
+                };
+                Task::perform(services::connect(navidrome), Message::Connected)
+            }
+            FormMessage::ReplayGain(mode) => {
+                self.settings.playback.replay_gain = mode;
+                self.send(PlayerCommand::SetReplayGain(mode.into()));
+                self.save_settings()
+            }
+            FormMessage::Bitrate(bitrate) => {
+                self.settings.playback.max_bitrate_kbps = bitrate.0;
+                self.send(PlayerCommand::SetStreamOptions(self.stream_options()));
+                self.save_settings()
+            }
+            FormMessage::Scrobble(on) => {
+                self.settings.playback.scrobble = on;
+                self.send(PlayerCommand::SetScrobbling(on));
+                self.save_settings()
+            }
+            FormMessage::AutoDj(on) => self.update_auto_dj(|dj| dj.enabled = on),
+            FormMessage::AutoDjStrategy(strategy) => {
+                self.update_auto_dj(|dj| dj.strategy = strategy)
+            }
+            FormMessage::AutoDjMode(mode) => self.update_auto_dj(|dj| dj.mode = mode),
+            FormMessage::AutoDjCount(count) => self.update_auto_dj(|dj| dj.item_count = count),
+            FormMessage::AutoDjOnlySimilar(on) => self.update_auto_dj(|dj| dj.only_similar = on),
+            FormMessage::LidarrUrl(url) => {
+                form.lidarr_url = url;
+                edited(&mut form.lidarr_status);
+                Task::none()
+            }
+            FormMessage::LidarrKey(key) => {
+                form.lidarr_key = key;
+                edited(&mut form.lidarr_status);
+                Task::none()
+            }
+            FormMessage::LidarrConnect => {
+                if form.lidarr_status == Status::Connecting {
+                    return Task::none();
+                }
+                if form.lidarr_url.trim().is_empty() {
+                    // Clearing the address disconnects Lidarr.
+                    form.lidarr_key.clear();
+                    form.lidarr_status = Status::Idle;
+                    self.lidarr = None;
+                    self.settings.lidarr.url.clear();
+                    self.settings.lidarr.api_key.clear();
+                    return self.save_settings();
+                }
+                if let Err(error) = services::parse_server_url(&form.lidarr_url) {
+                    form.lidarr_status = Status::Failed(error);
+                    return Task::none();
+                }
+                form.lidarr_status = Status::Connecting;
+                Task::perform(
+                    services::connect_lidarr(form.lidarr_url.clone(), form.lidarr_key.clone()),
+                    Message::LidarrConnected,
+                )
+            }
+            FormMessage::LidarrRootFolder(path) => {
+                self.settings.lidarr.root_folder = Some(path);
+                self.save_settings()
+            }
+            FormMessage::LidarrQuality(choice) => {
+                self.settings.lidarr.quality_profile_id = Some(choice.0.id);
+                self.save_settings()
+            }
+            FormMessage::LidarrMetadata(choice) => {
+                self.settings.lidarr.metadata_profile_id = Some(choice.0.id);
+                self.save_settings()
+            }
+            FormMessage::LidarrSearchNow(on) => {
+                self.settings.lidarr.search_on_request = on;
+                self.save_settings()
+            }
+            FormMessage::ListenBrainz(on) => {
+                self.settings.discovery.listenbrainz = on;
+                self.similarity = services::similarity(on);
+                self.send(PlayerCommand::SetSimilarity(self.similarity.clone()));
+                self.save_settings()
+            }
+        }
+    }
+
+    fn update_auto_dj(
+        &mut self,
+        change: impl FnOnce(&mut player::AutoDjSettings),
+    ) -> Task<Message> {
+        change(&mut self.settings.auto_dj);
+        self.send(PlayerCommand::SetAutoDj(self.settings.auto_dj.clone()));
+        self.save_settings()
+    }
+
+    fn save_settings(&mut self) -> Task<Message> {
+        let Some(paths) = &self.paths else {
+            return Task::none();
+        };
+        match self.settings.save(paths) {
+            Ok(()) => Task::none(),
+            Err(error) => self.toast(format!("Couldn't save settings: {error:#}"), true),
+        }
+    }
+
+    fn server_key(&self) -> String {
+        persist::server_key(
+            &self.settings.navidrome.url,
+            &self.settings.navidrome.username,
+        )
+    }
+
+    fn stream_options(&self) -> StreamOptions {
+        StreamOptions {
+            max_bitrate_kbps: self.settings.playback.max_bitrate_kbps,
+            ..StreamOptions::default()
+        }
+    }
+
+    fn player_config(&self) -> PlayerConfig {
+        PlayerConfig {
+            stream: self.stream_options(),
+            volume: self.settings.playback.volume,
+            replay_gain: self.settings.playback.replay_gain.into(),
+            scrobble: self.settings.playback.scrobble,
+            auto_dj: self.settings.auto_dj.clone(),
+        }
+    }
+
+    // --- Acquisition (Lidarr) and similarity ---
+
+    /// Whether an item is a favorite, counting changes made this session.
+    pub fn is_starred(&self, item: &LibraryItemId, loaded: bool) -> bool {
+        self.starred.get(item).copied().unwrap_or(loaded)
+    }
+
+    pub fn acquire_ctx(&self) -> Ctx<'_> {
+        Ctx {
+            images: &self.images,
+            connected: self.lidarr.is_some(),
+            pending: &self.pending,
+            requested: &self.requested,
+            library: &self.library_artists,
+        }
+    }
+
+    fn web_url(&self, artist: &Mbid) -> Option<String> {
+        self.lidarr.as_ref()?.provider.web_url_for_artist(artist)
+    }
+
+    fn acquisition(&self) -> Option<Arc<dyn AcquisitionProvider>> {
+        self.lidarr.as_ref().map(|lidarr| lidarr.provider.clone())
+    }
+
+    /// Start the acquisition and similarity loads a page needs. `force` re-fetches loaded data
+    /// (after a request, or on a timer) without blanking what's shown.
+    fn load_remote(&mut self, id: PageId, force: bool) -> Task<Message> {
+        let acquisition = self.acquisition();
+        let similarity = self.similarity.clone();
+        let Some(page) = self.router.page_mut(id) else {
+            return Task::none();
+        };
+        let to_page = move |message: PageMessage| Message::Page(id, message);
+        let mut tasks = Vec::new();
+        let similar_task = |similarity: Arc<dyn SimilarityProvider>, mbid: Mbid| {
+            Task::perform(
+                async move {
+                    similarity
+                        .similar_artists(&mbid, SIMILAR_ARTISTS)
+                        .await
+                        .map_err(|e| describe(&e))
+                },
+                move |result| to_page(PageMessage::SimilarLoaded(result)),
+            )
+        };
+        let wants = |section: &Section| force || matches!(section, Section::Idle);
+        match &mut page.screen {
+            Screen::Artist(state) => {
+                let Some(artist) = state.artist.clone() else {
+                    return Task::none();
+                };
+                if let Some(acquisition) = acquisition
+                    && wants(&state.remote)
+                {
+                    if state.remote.data().is_none() {
+                        state.remote = Section::Loading;
+                    }
+                    let artist = artist.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let remote = discovery::resolve_artist(&artist, acquisition.as_ref())
+                                .await
+                                .map_err(|e| describe(&e))?;
+                            with_discography(acquisition, remote).await
+                        },
+                        move |result| to_page(PageMessage::RemoteLoaded(result)),
+                    ));
+                }
+                if let Some(similarity) = similarity
+                    && state.similar.is_none()
+                    && let Some(mbid) = artist.mbid
+                {
+                    state.similar = Some(Vec::new());
+                    tasks.push(similar_task(similarity, mbid));
+                }
+            }
+            Screen::RemoteArtist(state) => {
+                if let Some(acquisition) = acquisition
+                    && wants(&state.remote)
+                {
+                    if state.remote.data().is_none() {
+                        state.remote = Section::Loading;
+                    }
+                    let mbid = state.mbid.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            let remote =
+                                acquisition.artist(&mbid).await.map_err(|e| describe(&e))?;
+                            with_discography(acquisition, remote).await
+                        },
+                        move |result| to_page(PageMessage::RemoteLoaded(result)),
+                    ));
+                }
+                if let Some(similarity) = similarity
+                    && state.similar.is_none()
+                {
+                    state.similar = Some(Vec::new());
+                    tasks.push(similar_task(similarity, state.mbid.clone()));
+                }
+            }
+            Screen::Search(state) => {
+                if let Some(acquisition) = acquisition
+                    && (force || !state.remote_started)
+                {
+                    state.remote_started = true;
+                    let term = state.term.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            // Lookups hit Lidarr's metadata server and can be slow; run both at once.
+                            let (artists, albums) = tokio::join!(
+                                acquisition.search_artists(&term),
+                                acquisition.search_albums(&term)
+                            );
+                            Ok(RemoteResults {
+                                artists: artists.map_err(|e| describe(&e))?,
+                                albums: albums.map_err(|e| describe(&e))?,
+                            })
+                        },
+                        move |result| to_page(PageMessage::RemoteSearchLoaded(result)),
+                    ));
+                }
+            }
+            Screen::Activity(state) => {
+                if let Some(acquisition) = acquisition
+                    && !state.loading
+                    && (force || state.downloads.is_none())
+                {
+                    state.loading = true;
+                    tasks.push(Task::perform(
+                        async move {
+                            let (downloads, imports) = tokio::join!(
+                                acquisition.activity(),
+                                acquisition.recent_imports(None)
+                            );
+                            Ok((
+                                downloads.map_err(|e| describe(&e))?,
+                                imports.map_err(|e| describe(&e))?,
+                            ))
+                        },
+                        move |result| to_page(PageMessage::ActivityLoaded(result)),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Task::batch(tasks)
+    }
+
+    /// Re-check acquisition state on the current page.
+    fn refresh_acquisition(&mut self) -> Task<Message> {
+        match self.router.current() {
+            Some(page) => {
+                let id = page.id;
+                self.load_remote(id, true)
+            }
+            None => Task::none(),
+        }
+    }
+
+    fn acquire(&mut self, action: Acquire) -> Task<Message> {
+        if let Acquire::Done {
+            key,
+            outcome,
+            artist_added,
+        } = action
+        {
+            self.pending.remove(&key);
+            return match outcome {
+                Ok(message) => {
+                    self.requested.insert(key);
+                    let toast = self.toast(message, false);
+                    let refresh = self.refresh_acquisition();
+                    // A new artist's albums arrive from Lidarr's metadata server a bit later.
+                    let later = if artist_added {
+                        Task::perform(tokio::time::sleep(ARTIST_REFRESH_DELAY), |()| {
+                            Message::RefreshAcquisition
+                        })
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([toast, refresh, later])
+                }
+                Err(error) => self.toast(error, true),
+            };
+        }
+
+        let Some(acquisition) = self.acquisition() else {
+            return self.toast("Connect Lidarr in Settings first", true);
+        };
+        let options = self.settings.lidarr.request_options();
+        let (key, artist_added) = match &action {
+            Acquire::RequestAlbum { album, .. } | Acquire::SearchAlbum { album, .. } => {
+                (album.clone(), false)
+            }
+            Acquire::AddArtist { artist, .. } => (artist.clone(), true),
+            Acquire::Done { .. } => unreachable!("handled above"),
+        };
+        if !self.pending.insert(key.clone()) {
+            return Task::none();
+        }
+        Task::perform(
+            async move {
+                match action {
+                    Acquire::RequestAlbum {
+                        album,
+                        artist,
+                        title,
+                    } => {
+                        let target = RequestTarget::Album {
+                            mbid: album,
+                            artist_mbid: artist,
+                        };
+                        acquisition
+                            .request(&target, &options)
+                            .await
+                            .map(|()| {
+                                if options.search_now {
+                                    format!("Requested “{title}”, searching for it now")
+                                } else {
+                                    format!("Requested “{title}”")
+                                }
+                            })
+                            .map_err(|e| format!("Couldn't request “{title}”: {}", describe(&e)))
+                    }
+                    Acquire::AddArtist { artist, name } => acquisition
+                        .request(&RequestTarget::Artist { mbid: artist }, &options)
+                        .await
+                        .map(|()| format!("Added {name} to Lidarr"))
+                        .map_err(|e| format!("Couldn't add {name}: {}", describe(&e))),
+                    Acquire::SearchAlbum { album, title } => acquisition
+                        .search_album_now(&album)
+                        .await
+                        .map(|()| format!("Searching for “{title}”"))
+                        .map_err(|e| format!("Couldn't search for “{title}”: {}", describe(&e))),
+                    Acquire::Done { .. } => unreachable!("handled above"),
+                }
+            },
+            move |outcome| {
+                Message::Acquire(Acquire::Done {
+                    key,
+                    outcome,
+                    artist_added,
+                })
+            },
+        )
+    }
+
+    fn lidarr_connected(&mut self, result: Result<LidarrConnection, String>) -> Task<Message> {
+        let connection = match result {
+            Ok(connection) => connection,
+            Err(error) => {
+                self.form.lidarr_status = Status::Failed(error.clone());
+                if matches!(self.router.current_route(), Some(Route::Settings)) {
+                    return Task::none();
+                }
+                return self.toast(format!("Lidarr: {error}"), true);
+            }
+        };
+        self.settings.lidarr.url = self.form.lidarr_url.trim().to_owned();
+        self.settings.lidarr.api_key = self.form.lidarr_key.trim().to_owned();
+        // Forget defaults that no longer exist on this server.
+        let options = &connection.options;
+        let lidarr = &mut self.settings.lidarr;
+        if lidarr
+            .root_folder
+            .as_ref()
+            .is_some_and(|root| !options.root_folders.iter().any(|r| &r.path == root))
+        {
+            lidarr.root_folder = None;
+        }
+        if lidarr
+            .quality_profile_id
+            .is_some_and(|id| !options.quality_profiles.iter().any(|p| p.id == id))
+        {
+            lidarr.quality_profile_id = None;
+        }
+        if lidarr
+            .metadata_profile_id
+            .is_some_and(|id| !options.metadata_profiles.iter().any(|p| p.id == id))
+        {
+            lidarr.metadata_profile_id = None;
+        }
+        self.form.lidarr_status = Status::Connected(connection.version.clone());
+        self.lidarr = Some(connection);
+        self.imports = ImportWatcher::new();
+        self.imports_checking = false;
+        let save = self.save_settings();
+        let prime = self.check_imports();
+        let refresh = self.refresh_acquisition();
+        Task::batch([save, prime, refresh])
+    }
+
+    fn load_library_artists(&mut self) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { library.artists().await.map_err(|e| describe(&e)) },
+            Message::LibraryArtistsLoaded,
+        )
+    }
+
+    fn check_imports(&mut self) -> Task<Message> {
+        let Some(acquisition) = self.acquisition() else {
+            return Task::none();
+        };
+        if self.imports_checking {
+            return Task::none();
+        }
+        self.imports_checking = true;
+        let cursor = self.imports.cursor().map(str::to_owned);
+        Task::perform(
+            async move {
+                acquisition
+                    .recent_imports(cursor.as_deref())
+                    .await
+                    .map_err(|e| describe(&e))
+            },
+            Message::ImportsChecked,
+        )
+    }
+
+    fn imports_checked(&mut self, result: Result<Vec<ImportedItem>, String>) -> Task<Message> {
+        self.imports_checking = false;
+        let items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!(%error, "couldn't check Lidarr imports");
+                return Task::none();
+            }
+        };
+        let fresh = self.imports.advance(items);
+        if fresh.is_empty() {
+            return Task::none();
+        }
+        let titles: Vec<String> = fresh
+            .iter()
+            .filter_map(|item| item.album_title.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let summary = match titles.as_slice() {
+            [] => "New music was imported".to_owned(),
+            [one] => format!("Imported “{one}”"),
+            [first, rest @ ..] => format!("Imported “{first}” and {} more", rest.len()),
+        };
+        let toast = self.toast(summary, false);
+        let rescan = match self.library.clone() {
+            Some(library) if library.capabilities().rescan => Task::perform(
+                async move { library.start_rescan().await.map_err(|e| describe(&e)) },
+                Message::Rescanned,
+            ),
+            _ => Task::none(),
+        };
+        Task::batch([toast, rescan, self.refresh_acquisition()])
+    }
+
+    // --- Player ---
+
+    fn send(&self, command: PlayerCommand) {
+        if let Some(player) = &self.player {
+            player.send(command);
+        }
+    }
+
+    fn seek_to(&mut self, position: Duration) {
+        self.position = position;
+        self.send(PlayerCommand::Seek(position));
+    }
+
+    fn enqueue(&mut self, songs: Vec<Song>, placement: Placement, start: usize) -> Task<Message> {
+        if songs.is_empty() {
+            return Task::none();
+        }
+        if self.player.is_none() {
+            return self.toast(
+                "Audio playback isn't available (libmpv failed to start)",
+                true,
+            );
+        }
+        let count = crate::format::count(songs.len() as u64, "song", "songs");
+        match placement {
+            Placement::Now => {
+                self.send(PlayerCommand::PlayNow { songs, start });
+                Task::none()
+            }
+            Placement::Next => {
+                self.send(PlayerCommand::PlayNext(songs));
+                self.toast(format!("Playing next: {count}"), false)
+            }
+            Placement::Last => {
+                self.send(PlayerCommand::AddLast(songs));
+                self.toast(format!("Added {count} to the queue"), false)
+            }
+        }
+    }
+
+    fn player_event(&mut self, event: PlayerEvent) -> Task<Message> {
+        match event {
+            PlayerEvent::Changed(snapshot) => {
+                if !Arc::ptr_eq(&self.snapshot.queue, &snapshot.queue) {
+                    self.session_dirty = true;
+                }
+                let track_changed = self.snapshot.current().map(|item| item.uid)
+                    != snapshot.current().map(|item| item.uid);
+                self.position = snapshot.position;
+                self.duration = snapshot.duration;
+                self.snapshot = snapshot;
+                let cover = if track_changed {
+                    self.track_cover()
+                } else {
+                    Task::none()
+                };
+                self.update_mpris();
+                return cover;
+            }
+            PlayerEvent::Position { position, duration } => {
+                self.position = position;
+                if duration.is_some() {
+                    self.duration = duration;
+                }
+            }
+            PlayerEvent::TrackChanged(_) => {}
+            PlayerEvent::AutoDjAdded { suggestions, .. } => {
+                // Newest batch first; within a batch, most similar first.
+                let mut fresh: Vec<SimilarArtist> = Vec::new();
+                for artist in suggestions {
+                    let known = self
+                        .suggestions
+                        .iter()
+                        .chain(&fresh)
+                        .any(|s| s.mbid == artist.mbid || s.name == artist.name);
+                    if !known {
+                        fresh.push(artist);
+                    }
+                }
+                self.suggestions.splice(0..0, fresh);
+                self.suggestions.truncate(MAX_SUGGESTIONS);
+            }
+            PlayerEvent::Error(error) => return self.toast(error, true),
+        }
+        Task::none()
+    }
+
+    /// Load the current track's cover for MPRIS (it's shown in the player bar anyway).
+    fn track_cover(&mut self) -> Task<Message> {
+        self.mpris_cover = self
+            .snapshot
+            .current()
+            .and_then(|item| item.song.cover_art.as_ref())
+            .map(|id| ImageKey::cover(id, images::THUMB));
+        match self.mpris_cover.clone() {
+            Some(key) => self.load_image(key),
+            None => Task::none(),
+        }
+    }
+
+    fn update_mpris(&mut self) {
+        let Some(mpris) = &mut self.mpris else {
+            return;
+        };
+        let cover = self
+            .mpris_cover
+            .as_ref()
+            .and_then(|key| self.images.disk_path(key));
+        mpris.update(&self.snapshot, self.position, cover.as_deref());
+    }
+
+    fn media_key(&mut self, event: MediaControlEvent) -> Task<Message> {
+        let command = match event {
+            MediaControlEvent::Play => PlayerCommand::Play,
+            MediaControlEvent::Pause => PlayerCommand::Pause,
+            MediaControlEvent::Toggle => PlayerCommand::TogglePause,
+            MediaControlEvent::Next => PlayerCommand::Next,
+            MediaControlEvent::Previous => PlayerCommand::Previous,
+            MediaControlEvent::Stop => PlayerCommand::Stop,
+            MediaControlEvent::Seek(direction) => {
+                self.seek_by(direction, MEDIA_KEY_SEEK);
+                return Task::none();
+            }
+            MediaControlEvent::SeekBy(direction, amount) => {
+                self.seek_by(direction, amount);
+                return Task::none();
+            }
+            MediaControlEvent::SetPosition(MediaPosition(position)) => {
+                self.seek_to(position);
+                return Task::none();
+            }
+            MediaControlEvent::SetVolume(volume) => {
+                PlayerCommand::SetVolume(volume.clamp(0.0, 1.0) as f32)
+            }
+            MediaControlEvent::SetShuffle(on) => PlayerCommand::SetShuffle(on),
+            MediaControlEvent::Raise => return window::latest().and_then(window::gain_focus),
+            MediaControlEvent::Quit => return window::latest().and_then(window::close),
+            _ => return Task::none(),
+        };
+        self.send(command);
+        Task::none()
+    }
+
+    fn seek_by(&mut self, direction: SeekDirection, amount: Duration) {
+        let target = match direction {
+            SeekDirection::Forward => self.position + amount,
+            SeekDirection::Backward => self.position.saturating_sub(amount),
+        };
+        self.seek_to(target);
+    }
+
+    // --- Persistence ---
+
+    fn session(&self) -> Option<Session> {
+        self.player.as_ref()?;
+        Some(Session {
+            server: self.server_key(),
+            queue: (*self.snapshot.queue).clone(),
+            position_ms: self.position.as_millis() as u64,
+        })
+    }
+
+    /// Save the queue when it changed, or the position when it moved noticeably.
+    fn save_session(&mut self, force: bool) -> Task<Message> {
+        let moved = self.position.abs_diff(self.saved_position) >= SAVE_INTERVAL
+            && self.snapshot.status == PlaybackStatus::Playing;
+        if !(force || self.session_dirty || moved) {
+            return Task::none();
+        }
+        let (Some(session), Some(paths)) = (self.session(), &self.paths) else {
+            return Task::none();
+        };
+        self.session_dirty = false;
+        self.saved_position = self.position;
+        Task::perform(persist::save(paths.queue.clone(), session), Message::Saved)
+    }
+
+    // --- Images ---
+
+    fn load_image(&mut self, key: ImageKey) -> Task<Message> {
+        let url = match &key.source {
+            ImageSource::Cover(id) => match &self.library {
+                Some(library) => match library.cover_art_url(id, Some(key.size)) {
+                    Ok(url) => url,
+                    Err(_) => return Task::none(),
+                },
+                None => return Task::none(),
+            },
+            ImageSource::Url(url) => match url::Url::parse(url) {
+                Ok(url) => url,
+                Err(_) => return Task::none(),
+            },
+        };
+        let Some(loader) = self.images.request(&key) else {
+            return Task::none();
+        };
+        Task::perform(loader.load(key.clone(), url), move |result| {
+            Message::ImageLoaded(key.clone(), result)
+        })
+    }
+
+    // --- Keyboard and toasts ---
+
+    fn keyboard(&mut self, event: keyboard::Event) -> Task<Message> {
+        use keyboard::key::Named;
+        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+            return Task::none();
+        };
+        match key.as_ref() {
+            keyboard::Key::Named(Named::Space) if modifiers.is_empty() => {
+                self.send(PlayerCommand::TogglePause);
+            }
+            keyboard::Key::Named(Named::ArrowRight) if modifiers.control() => {
+                self.send(PlayerCommand::Next);
+            }
+            keyboard::Key::Named(Named::ArrowLeft) if modifiers.control() => {
+                self.send(PlayerCommand::Previous);
+            }
+            keyboard::Key::Named(Named::ArrowLeft) if modifiers.alt() => {
+                return self.update(Message::Back);
+            }
+            keyboard::Key::Named(Named::ArrowRight) if modifiers.alt() => {
+                return self.update(Message::Forward);
+            }
+            keyboard::Key::Character("k") if modifiers.command() => return focus(SEARCH_INPUT),
+            keyboard::Key::Character("/") if modifiers.is_empty() => return focus(SEARCH_INPUT),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn toast(&mut self, text: impl Into<String>, error: bool) -> Task<Message> {
+        let text = text.into();
+        if error {
+            tracing::warn!("{text}");
+        }
+        self.next_toast += 1;
+        let id = self.next_toast;
+        self.toasts.push(Toast { id, text, error });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+        Task::perform(tokio::time::sleep(TOAST_TIMEOUT), move |()| {
+            Message::DismissToast(id)
+        })
+    }
+}
+
+fn scroll_to_top() -> Task<Message> {
+    scroll_to(MAIN_SCROLL, AbsoluteOffset { x: 0.0, y: 0.0 })
+}
+
+/// The songs a page lists, in order (for Play / Shuffle / Add to queue).
+fn page_songs(screen: &Screen) -> Vec<Song> {
+    match screen {
+        Screen::Album(state) => state.songs().to_vec(),
+        Screen::Artist(state) => state.top_songs.clone(),
+        Screen::Songs(state) => state.songs.clone(),
+        Screen::Search(state) => state
+            .results
+            .as_ref()
+            .map(|results| results.songs.clone())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// Add the provider's discography when it tracks the artist.
+async fn with_discography(
+    acquisition: Arc<dyn AcquisitionProvider>,
+    artist: Option<RemoteArtist>,
+) -> Result<RemoteData, String> {
+    let discography = match &artist {
+        Some(artist) if artist.tracked.is_some() => acquisition
+            .discography(&artist.mbid)
+            .await
+            .map_err(|e| describe(&e))?,
+        _ => Vec::new(),
+    };
+    Ok(RemoteData {
+        artist,
+        discography,
+    })
+}
