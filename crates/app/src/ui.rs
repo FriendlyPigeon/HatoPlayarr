@@ -13,6 +13,7 @@ use crate::app::{Acquire, App, Message, QueueTab, SEARCH_INPUT, Toast};
 use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
+use crate::lyrics;
 use crate::router::Route;
 use crate::screens::settings::FormMessage;
 use crate::theme;
@@ -209,6 +210,8 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
     let auto_dj = snapshot.auto_dj.enabled;
     let volume = app.volume_preview.unwrap_or(snapshot.volume);
     let muted = snapshot.muted;
+    let lyrics_open = app.queue_open && app.queue_tab == QueueTab::Lyrics;
+    let queue_open = app.queue_open && !lyrics_open;
     let extras = row![
         button(
             row![
@@ -243,16 +246,28 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
             .width(110)
             .style(theme::seek_slider),
         button(tinted(
-            Icon::Queue,
+            Icon::Lyrics,
             20.0,
-            Some(if app.queue_open {
+            Some(if lyrics_open {
                 theme::ACCENT
             } else {
                 theme::MUTED
             })
         ))
         .padding(6)
-        .style(theme::flat(app.queue_open))
+        .style(theme::flat(lyrics_open))
+        .on_press(Message::ShowLyrics),
+        button(tinted(
+            Icon::Queue,
+            20.0,
+            Some(if queue_open {
+                theme::ACCENT
+            } else {
+                theme::MUTED
+            })
+        ))
+        .padding(6)
+        .style(theme::flat(queue_open))
         .on_press(Message::ToggleQueue),
     ]
     .spacing(8)
@@ -301,6 +316,7 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
             format!("Suggestions · {}", app.suggestions.len()),
             QueueTab::Suggestions
         ),
+        tab("Lyrics".into(), QueueTab::Lyrics),
     ]
     .spacing(4);
 
@@ -348,12 +364,19 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
         }
         QueueTab::Queue => queue_list(app),
         QueueTab::Suggestions => suggestions(app),
+        QueueTab::Lyrics => lyrics::view(&app.lyrics),
     };
 
-    let header: Element<'_, Message> = if app.queue_tab == QueueTab::Queue && !queue.is_empty() {
-        column![tabs, header].spacing(8).into()
-    } else {
-        tabs.into()
+    let caption = match app.queue_tab {
+        QueueTab::Queue if !queue.is_empty() => Some(header.into()),
+        QueueTab::Lyrics => {
+            lyrics::caption(&app.lyrics).map(|caption| widgets::muted_line(caption, 12.0))
+        }
+        _ => None,
+    };
+    let header: Element<'_, Message> = match caption {
+        Some(caption) => column![tabs, caption].spacing(8).into(),
+        None => tabs.into(),
     };
     container(column![container(header).padding([12, 12]), body])
         .width(QUEUE_WIDTH)

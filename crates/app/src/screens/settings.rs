@@ -78,6 +78,7 @@ pub enum FormMessage {
     LidarrMetadata(Choice),
     LidarrSearchNow(bool),
     ListenBrainz(bool),
+    LrcLib(bool),
 }
 
 /// A Lidarr profile in a pick list.
@@ -271,6 +272,17 @@ pub fn view<'a>(
                 .into(),
         ),
     );
+    let lyrics = card(
+        "Lyrics",
+        "Synced lyrics come from your server when it has them. Otherwise they can be looked up \
+         on LRCLIB (lrclib.net), sending the song's title, artist, album and length.",
+        setting(
+            "Look up lyrics on LRCLIB",
+            toggler(settings.lyrics.lrclib)
+                .on_toggle(|v| Message::Settings(FormMessage::LrcLib(v)))
+                .into(),
+        ),
+    );
 
     page_scroll(
         page,
@@ -280,7 +292,8 @@ pub fn view<'a>(
             lidarr_card,
             playback_card,
             auto_dj,
-            discovery
+            discovery,
+            lyrics
         ]
         .spacing(20)
         .max_width(720),

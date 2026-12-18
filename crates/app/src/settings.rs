@@ -17,6 +17,7 @@ pub struct Settings {
     pub playback: PlaybackSettings,
     pub auto_dj: AutoDjSettings,
     pub discovery: DiscoverySettings,
+    pub lyrics: LyricsSettings,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -132,6 +133,20 @@ pub struct DiscoverySettings {
 impl Default for DiscoverySettings {
     fn default() -> Self {
         Self { listenbrainz: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LyricsSettings {
+    /// Look lyrics up on LRCLIB when the library has no synced ones (on by default, like
+    /// Feishin's "fetch lyrics").
+    pub lrclib: bool,
+}
+
+impl Default for LyricsSettings {
+    fn default() -> Self {
+        Self { lrclib: true }
     }
 }
 

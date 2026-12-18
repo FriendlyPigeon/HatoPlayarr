@@ -4,6 +4,7 @@ mod app;
 mod format;
 mod icons;
 mod images;
+mod lyrics;
 mod media_controls;
 mod persist;
 mod player_bridge;

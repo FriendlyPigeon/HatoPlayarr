@@ -168,6 +168,22 @@ pub fn primary_round(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A clickable line of synced lyrics: bright while it's sung, dim otherwise (Feishin dims
+/// inactive lines the same way), brighter under the pointer.
+pub fn lyric_line(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme, status| button::Style {
+        background: None,
+        text_color: match (active, status) {
+            (true, _) => TEXT,
+            (false, button::Status::Hovered | button::Status::Pressed) => alpha(TEXT, 0.55),
+            (false, _) => alpha(TEXT, 0.35),
+        },
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
 /// The smaller light round buttons beside a card's play button.
 pub fn light_round(_theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {

@@ -7,8 +7,10 @@ use std::sync::Arc;
 use acquire_lidarr::{LidarrConfig, LidarrProvider};
 use audio_engine::{MpvEngine, MpvOptions, PlaybackEngine};
 use library_subsonic::{NavidromeConfig, NavidromeProvider};
+use lyrics_lrclib::LrcLib;
 use music_core::{
-    AcquisitionOptions, AcquisitionProvider, LibraryProvider, ProviderError, SimilarityProvider,
+    AcquisitionOptions, AcquisitionProvider, LibraryProvider, LyricsProvider, ProviderError,
+    SimilarityProvider,
 };
 use similar_listenbrainz::ListenBrainz;
 use url::Url;
@@ -147,6 +149,23 @@ pub fn similarity(enabled: bool) -> Option<Arc<dyn SimilarityProvider>> {
     {
         Some(url) => ListenBrainz::with_url(url),
         None => ListenBrainz::new(),
+    };
+    Some(Arc::new(provider))
+}
+
+/// Online lyrics for songs the library has none (or no synced ones) for; `None` when turned
+/// off. `DESKTOP_PLAYER_LRCLIB_URL` points at another LRCLIB API root (self-hosted, or a mock in
+/// tests).
+pub fn online_lyrics(enabled: bool) -> Option<Arc<dyn LyricsProvider>> {
+    if !enabled {
+        return None;
+    }
+    let provider = match std::env::var("DESKTOP_PLAYER_LRCLIB_URL")
+        .ok()
+        .and_then(|url| url.parse().ok())
+    {
+        Some(url) => LrcLib::with_url(url),
+        None => LrcLib::new(),
     };
     Some(Arc::new(provider))
 }

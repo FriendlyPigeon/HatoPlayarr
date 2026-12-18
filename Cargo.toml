@@ -14,6 +14,7 @@ music-core = { path = "crates/music-core" }
 library-subsonic = { path = "crates/library-subsonic" }
 acquire-lidarr = { path = "crates/acquire-lidarr" }
 similar-listenbrainz = { path = "crates/similar-listenbrainz" }
+lyrics-lrclib = { path = "crates/lyrics-lrclib" }
 audio-engine = { path = "crates/audio-engine" }
 player = { path = "crates/player" }
 discovery = { path = "crates/discovery" }

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use audio_engine::PlaybackEngine;
 use discovery::{ImportWatcher, LibraryArtists};
@@ -13,9 +13,9 @@ use iced::widget::{column, container, row, stack};
 use iced::{Element, Fill, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
 use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
-    DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, Mbid, Page as ResultPage,
-    RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider,
-    Song, SongSort, StreamOptions,
+    DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid,
+    Page as ResultPage, RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist,
+    SimilarityProvider, Song, SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -24,6 +24,7 @@ use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 
 use crate::images::{self, ImageKey, ImageSource, Images};
+use crate::lyrics;
 use crate::media_controls::Mpris;
 use crate::persist::{self, Session};
 use crate::player_bridge;
@@ -53,6 +54,8 @@ const IMPORT_CHECK: Duration = Duration::from_secs(60);
 const ARTIST_REFRESH_DELAY: Duration = Duration::from_secs(6);
 /// Most similar artists fetched for an artist page.
 const SIMILAR_ARTISTS: u32 = 40;
+/// Position reports come every 250 ms; a lyric line starting sooner than this gets its own wake-up.
+const LYRICS_TICK_WITHIN: Duration = Duration::from_millis(300);
 pub const SEARCH_INPUT: &str = "search-input";
 
 #[derive(Debug, Clone)]
@@ -104,6 +107,9 @@ pub enum Message {
 
     ToggleQueue,
     QueueTab(QueueTab),
+    /// Open the side panel on the lyrics, or close it if they're showing.
+    ShowLyrics,
+    Lyrics(lyrics::Event),
     QueueScrolled(Viewport),
     DismissToast(u64),
     Keyboard(keyboard::Event),
@@ -187,6 +193,7 @@ pub enum QueueTab {
     #[default]
     Queue,
     Suggestions,
+    Lyrics,
 }
 
 pub struct Toast {
@@ -207,6 +214,8 @@ pub struct App {
 
     pub snapshot: Arc<PlayerSnapshot>,
     pub position: Duration,
+    /// When `position` was reported, to tell where playback is in between reports.
+    position_at: Instant,
     pub duration: Option<Duration>,
     pub seek_preview: Option<f32>,
     pub volume_preview: Option<f32>,
@@ -225,6 +234,8 @@ pub struct App {
 
     pub lidarr: Option<LidarrConnection>,
     similarity: Option<Arc<dyn SimilarityProvider>>,
+    online_lyrics: Option<Arc<dyn LyricsProvider>>,
+    pub lyrics: lyrics::State,
     pub library_artists: LibraryArtists,
     pub pending: HashSet<Mbid>,
     pub requested: HashSet<Mbid>,
@@ -270,6 +281,7 @@ impl App {
             mpris_cover: None,
             snapshot: Arc::default(),
             position: Duration::ZERO,
+            position_at: Instant::now(),
             duration: None,
             seek_preview: None,
             volume_preview: None,
@@ -286,6 +298,8 @@ impl App {
             suggestions: Vec::new(),
             lidarr: None,
             similarity: None,
+            online_lyrics: None,
+            lyrics: lyrics::State::new(),
             library_artists: LibraryArtists::default(),
             pending: HashSet::new(),
             requested: HashSet::new(),
@@ -294,6 +308,7 @@ impl App {
             starred: std::collections::HashMap::new(),
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
+        app.online_lyrics = services::online_lyrics(app.settings.lyrics.lrclib);
 
         let mut tasks: Vec<_> = problems
             .into_iter()
@@ -353,6 +368,10 @@ impl App {
         }
         if let Some(mpris) = &self.mpris {
             subscriptions.push(mpris.events().map(Message::MediaKey));
+        }
+        if self.lyrics.animating() {
+            subscriptions
+                .push(window::frames().map(|at| Message::Lyrics(lyrics::Event::Frame(at))));
         }
         if self.lidarr.is_some() {
             if self.library.is_some() {
@@ -538,13 +557,31 @@ impl App {
             Message::MediaKey(event) => self.media_key(event),
 
             Message::ToggleQueue => {
+                if self.lyrics_visible() {
+                    // The queue button shows the queue; it closes the panel only from there.
+                    self.queue_tab = QueueTab::Queue;
+                    return Task::none();
+                }
                 self.queue_open = !self.queue_open;
-                Task::none()
+                self.panel_changed()
             }
             Message::QueueTab(tab) => {
+                if self.queue_tab == tab {
+                    return Task::none();
+                }
                 self.queue_tab = tab;
-                Task::none()
+                self.panel_changed()
             }
+            Message::ShowLyrics => {
+                if self.lyrics_visible() {
+                    self.queue_open = false;
+                    return Task::none();
+                }
+                self.queue_open = true;
+                self.queue_tab = QueueTab::Lyrics;
+                self.panel_changed()
+            }
+            Message::Lyrics(event) => self.lyrics_event(event),
             Message::QueueScrolled(viewport) => {
                 self.queue_scroll = viewport.absolute_offset().y;
                 Task::none()
@@ -1050,6 +1087,10 @@ impl App {
 
         let library = connection.library;
         self.library = Some(library.clone());
+        if !same_server {
+            // Song IDs belong to the server.
+            self.lyrics.clear();
+        }
         match &self.player {
             Some(player) => {
                 if !same_server {
@@ -1213,6 +1254,12 @@ impl App {
                 self.similarity = services::similarity(on);
                 self.send(PlayerCommand::SetSimilarity(self.similarity.clone()));
                 self.save_settings()
+            }
+            FormMessage::LrcLib(on) => {
+                self.settings.lyrics.lrclib = on;
+                self.online_lyrics = services::online_lyrics(on);
+                self.lyrics.clear();
+                Task::batch([self.save_settings(), self.refresh_lyrics()])
             }
         }
     }
@@ -1628,7 +1675,98 @@ impl App {
 
     fn seek_to(&mut self, position: Duration) {
         self.position = position;
+        self.position_at = Instant::now();
         self.send(PlayerCommand::Seek(position));
+    }
+
+    // --- Lyrics ---
+
+    fn lyrics_visible(&self) -> bool {
+        self.queue_open && self.queue_tab == QueueTab::Lyrics
+    }
+
+    /// Where playback is now: the last report plus the time since, while playing.
+    fn playback_position(&self) -> Duration {
+        if self.snapshot.status == PlaybackStatus::Playing {
+            // Reports come every 250 ms; don't run on if they stop.
+            self.position + self.position_at.elapsed().min(Duration::from_millis(500))
+        } else {
+            self.position
+        }
+    }
+
+    /// The side panel opened or switched tabs.
+    fn panel_changed(&mut self) -> Task<Message> {
+        if !self.lyrics_visible() {
+            return Task::none();
+        }
+        self.lyrics.view_created(Instant::now());
+        self.refresh_lyrics()
+    }
+
+    /// While the lyrics show, look up the current song's and follow along.
+    fn refresh_lyrics(&mut self) -> Task<Message> {
+        if !self.lyrics_visible() {
+            return Task::none();
+        }
+        let song = self.snapshot.current().map(|item| item.song.clone());
+        let lookup = if self
+            .lyrics
+            .show(song.as_ref().map(|song| &song.id), Instant::now())
+            && let Some(song) = song
+        {
+            let id = song.id.clone();
+            Task::perform(
+                lyrics::find(self.library.clone(), self.online_lyrics.clone(), song),
+                move |result| Message::Lyrics(lyrics::Event::Loaded(id, result)),
+            )
+        } else {
+            Task::none()
+        };
+        Task::batch([lookup, self.sync_lyrics()])
+    }
+
+    /// Light up the line being sung. If the next line starts before the next position report,
+    /// look again right then, so lines change on time.
+    fn sync_lyrics(&mut self) -> Task<Message> {
+        if !self.lyrics_visible() {
+            return Task::none();
+        }
+        let position = self.playback_position();
+        let follow = self.lyrics.sync(position, Instant::now());
+        let tick = match self.lyrics.next_change(position) {
+            Some(wait)
+                if self.snapshot.status == PlaybackStatus::Playing && wait < LYRICS_TICK_WITHIN =>
+            {
+                Task::perform(tokio::time::sleep(wait + Duration::from_millis(5)), |()| {
+                    Message::Lyrics(lyrics::Event::Tick)
+                })
+            }
+            _ => Task::none(),
+        };
+        Task::batch([follow, tick])
+    }
+
+    fn lyrics_event(&mut self, event: lyrics::Event) -> Task<Message> {
+        let now = Instant::now();
+        match event {
+            lyrics::Event::Loaded(song, result) => {
+                self.lyrics.loaded(song, result, now);
+                self.sync_lyrics()
+            }
+            lyrics::Event::Scrolled(viewport) => {
+                self.lyrics.scrolled(viewport.absolute_offset().y, now);
+                Task::none()
+            }
+            lyrics::Event::Measured(offset) => self.lyrics.measured(offset, now),
+            lyrics::Event::Frame(at) => self.lyrics.frame(at),
+            lyrics::Event::Seek(position) => {
+                self.lyrics.resume();
+                self.seek_to(position);
+                self.sync_lyrics()
+            }
+            lyrics::Event::Tick => self.sync_lyrics(),
+        }
     }
 
     /// Fetch an artist's songs, shuffled or in discography order, then play or queue them.
@@ -1695,21 +1833,24 @@ impl App {
                 let track_changed = self.snapshot.current().map(|item| item.uid)
                     != snapshot.current().map(|item| item.uid);
                 self.position = snapshot.position;
+                self.position_at = Instant::now();
                 self.duration = snapshot.duration;
                 self.snapshot = snapshot;
-                let cover = if track_changed {
-                    self.track_cover()
+                let (cover, lyrics) = if track_changed {
+                    (self.track_cover(), self.refresh_lyrics())
                 } else {
-                    Task::none()
+                    (Task::none(), self.sync_lyrics())
                 };
                 self.update_mpris();
-                return cover;
+                return Task::batch([cover, lyrics]);
             }
             PlayerEvent::Position { position, duration } => {
                 self.position = position;
+                self.position_at = Instant::now();
                 if duration.is_some() {
                     self.duration = duration;
                 }
+                return self.sync_lyrics();
             }
             PlayerEvent::TrackChanged(_) => {}
             PlayerEvent::AutoDjAdded { suggestions, .. } => {
