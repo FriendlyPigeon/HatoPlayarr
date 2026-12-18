@@ -9,13 +9,13 @@ use discovery::{ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
 use iced::widget::operation::{focus, scroll_to};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
-use iced::widget::{column, container, row, stack};
-use iced::{Element, Fill, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
+use iced::widget::{Stack, column, container, row};
+use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
 use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
     DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid,
-    Page as ResultPage, RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist,
-    SimilarityProvider, Song, SongSort, StreamOptions,
+    Page as ResultPage, Playlist, PlaylistDetail, PlaylistId, RemoteArtist, RequestTarget,
+    SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -23,21 +23,27 @@ use player::{
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 
+use crate::dialog::{self, Dialog};
+use crate::icons::Icon;
 use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
 use crate::media_controls::Mpris;
+use crate::menu::{self, Menu, Target};
 use crate::persist::{self, Session};
 use crate::player_bridge;
+use crate::pointer;
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Ctx, RemoteData, Section};
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
-    Screen, activity, album, albums, artist, artists, home, remote_artist, search, songs,
+    Screen, activity, album, albums, artist, artists, home, playlist, playlists, remote_artist,
+    search, songs,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{NavidromeSettings, Paths, Settings};
+use crate::source::{self, Added, SongSource};
 use crate::theme;
 use crate::ui;
 use crate::widgets::{self, MAIN_SCROLL};
@@ -46,8 +52,6 @@ const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_SUGGESTIONS: usize = 50;
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
-/// Most songs fetched for "play artist".
-const ARTIST_SONGS: u32 = 300;
 /// How often to look for finished imports (to rescan the library).
 const IMPORT_CHECK: Duration = Duration::from_secs(60);
 /// Lidarr fetches a new artist's albums in the background; look again after this long.
@@ -89,6 +93,16 @@ pub enum Message {
     ToggleStar(LibraryItemId, bool),
     Starred(LibraryItemId, bool, Result<(), String>),
 
+    Playlist(PlaylistMessage),
+    Dialog(dialog::Event),
+
+    /// A right press somewhere in the window (reported before whatever it opens).
+    PointerAt(Point),
+    OpenMenu(Target),
+    /// An entry was chosen: close the menu and do it.
+    MenuPick(Box<Message>),
+    CloseMenu,
+
     ImageWanted(ImageKey),
     ImageLoaded(ImageKey, Result<Handle, String>),
 
@@ -98,6 +112,8 @@ pub enum Message {
     PlayAlbum(AlbumId, Placement),
     /// Fetch an artist's songs (discography order), then play or queue them.
     PlayArtist(ArtistId, Placement),
+    /// Fetch a playlist's songs, then play or queue them.
+    PlayPlaylist(PlaylistId, Placement),
     Enqueue(Result<Vec<Song>, String>, Placement),
     SeekPreview(f32),
     SeekCommit,
@@ -146,6 +162,7 @@ pub enum PageMessage {
     },
     SongsSort(SongSort),
     SearchLoaded(Result<SearchResults, String>),
+    PlaylistLoaded(Result<PlaylistDetail, String>),
     /// Play the page's song list starting at this index.
     PlayFrom(usize),
     PlayAll {
@@ -157,6 +174,30 @@ pub enum PageMessage {
     SimilarLoaded(Result<Vec<SimilarArtist>, String>),
     RemoteSearchLoaded(Result<RemoteResults, String>),
     ActivityLoaded(Result<(Vec<DownloadItem>, Vec<ImportedItem>), String>),
+}
+
+/// Playlists: loading the list, opening dialogs, and what came of changes.
+#[derive(Debug, Clone)]
+pub enum PlaylistMessage {
+    Loaded(Result<Vec<Playlist>, String>),
+    /// Open "Add to playlist" for these songs; the text names them for the dialog.
+    AddTo(SongSource, String),
+    /// Open "Add to playlist" for everything in the queue.
+    SaveQueue,
+    /// Open "New playlist".
+    New,
+    /// Ask before deleting.
+    ConfirmDelete(Playlist),
+    /// Take the songs at these positions out of a playlist.
+    Remove(PlaylistId, Vec<usize>),
+    Created {
+        result: Result<Playlist, String>,
+        /// Open its page (an empty playlist, made from the Playlists page).
+        open: bool,
+    },
+    Added(Result<Added, String>),
+    Deleted(Playlist, Result<(), String>),
+    Removed(PlaylistId, Result<usize, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +284,13 @@ pub struct App {
     imports_checking: bool,
     /// Favorites changed this session, over what the loaded data says.
     starred: std::collections::HashMap<LibraryItemId, bool>,
+    /// The library's playlists, `None` until first loaded.
+    pub playlists: Option<Vec<Playlist>>,
+    pub playlists_error: Option<String>,
+    pub dialog: Option<Dialog>,
+    /// Where the last right press happened, for placing its menu.
+    pointer: Point,
+    pub menu: Option<Menu>,
 }
 
 impl App {
@@ -306,6 +354,11 @@ impl App {
             imports: ImportWatcher::new(),
             imports_checking: false,
             starred: std::collections::HashMap::new(),
+            playlists: None,
+            playlists_error: None,
+            dialog: None,
+            pointer: Point::ORIGIN,
+            menu: None,
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
         app.online_lyrics = services::online_lyrics(app.settings.lyrics.lrclib);
@@ -386,7 +439,34 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::Navigate(_) | Message::Back | Message::Forward | Message::Dialog(_)
+        ) {
+            // What the menu was about is gone or covered up.
+            self.menu = None;
+        }
         match message {
+            Message::PointerAt(point) => {
+                self.pointer = point;
+                Task::none()
+            }
+            Message::OpenMenu(target) => {
+                let entries = self.menu_entries(&target);
+                self.menu = (!entries.is_empty()).then(|| Menu {
+                    at: self.pointer,
+                    entries,
+                });
+                Task::none()
+            }
+            Message::MenuPick(message) => {
+                self.menu = None;
+                self.update(*message)
+            }
+            Message::CloseMenu => {
+                self.menu = None;
+                Task::none()
+            }
             Message::Navigate(route) => self.navigate(route),
             Message::Back => {
                 if self.router.back() {
@@ -494,6 +574,8 @@ impl App {
                     self.toast(format!("Couldn't update favorites: {error}"), true)
                 }
             },
+            Message::Playlist(message) => self.playlist_message(message),
+            Message::Dialog(event) => self.dialog_event(event),
             Message::ImageWanted(key) => self.load_image(key),
             Message::ImageLoaded(key, result) => {
                 let refresh_mpris = self.mpris_cover.as_ref() == Some(&key);
@@ -510,21 +592,14 @@ impl App {
                 Task::none()
             }
             Message::PlayAlbum(id, placement) => {
-                let Some(library) = self.library.clone() else {
-                    return Task::none();
-                };
-                Task::perform(
-                    async move {
-                        library
-                            .album(&id)
-                            .await
-                            .map(|detail| detail.songs)
-                            .map_err(|error| describe(&error))
-                    },
-                    move |result| Message::Enqueue(result, placement),
-                )
+                self.play_source(SongSource::Album(id), false, placement)
             }
-            Message::PlayArtist(id, placement) => self.play_artist(id, false, placement),
+            Message::PlayArtist(id, placement) => {
+                self.play_source(SongSource::Artist(id), false, placement)
+            }
+            Message::PlayPlaylist(id, placement) => {
+                self.play_source(SongSource::Playlist(id), false, placement)
+            }
             Message::Enqueue(result, placement) => match result {
                 Ok(songs) => self.enqueue(songs, placement, 0),
                 Err(error) => self.toast(error, true),
@@ -647,6 +722,13 @@ impl App {
                     artist::view(page, state, &ctx, playing, web_url, starred)
                 }
                 Screen::Songs(state) => songs::view(page, state, &self.images, playing),
+                Screen::Playlists => playlists::view(
+                    page,
+                    self.playlists.as_deref(),
+                    self.playlists_error.as_deref(),
+                    &self.images,
+                ),
+                Screen::Playlist(state) => playlist::view(page, state, &self.images, playing),
                 Screen::Search(state) => search::view(page, state, &ctx, playing),
                 Screen::Settings => settings_screen::view(
                     page.id,
@@ -669,7 +751,18 @@ impl App {
             main = main.push(ui::queue_panel(self));
         }
         let layout = column![main.height(Fill), ui::player_bar(self)];
-        stack![layout, ui::toasts(self)].into()
+        let mut layers: Vec<Element<'_, Message>> = vec![layout.into()];
+        if let Some(open) = &self.dialog {
+            layers.push(dialog::view(
+                open,
+                self.playlists.as_deref().unwrap_or_default(),
+            ));
+        }
+        if let Some(open) = &self.menu {
+            layers.push(menu::view(open));
+        }
+        layers.push(ui::toasts(self));
+        pointer::track(Stack::with_children(layers), Message::PointerAt)
     }
 
     // --- Navigation ---
@@ -685,6 +778,8 @@ impl App {
             Route::Artists => Screen::Artists(artists::State::default()),
             Route::Artist(id) => Screen::Artist(artist::State::new(id.clone())),
             Route::Songs => Screen::Songs(songs::State::new(SongSort::RecentlyAdded)),
+            Route::Playlists => Screen::Playlists,
+            Route::Playlist(id) => Screen::Playlist(playlist::State::new(id.clone())),
             Route::Search(term) => Screen::Search(search::State::new(term.clone())),
             Route::Settings => Screen::Settings,
             Route::RemoteArtist(mbid) => {
@@ -842,6 +937,21 @@ impl App {
                     move |result| to_page(PageMessage::SearchLoaded(result)),
                 )
             }
+            Screen::Playlists => Task::perform(
+                async move { library.playlists().await.map_err(|e| describe(&e)) },
+                |result| Message::Playlist(PlaylistMessage::Loaded(result)),
+            ),
+            Screen::Playlist(state) => {
+                if state.detail.is_some() {
+                    return Task::none();
+                }
+                state.error = None;
+                let playlist = state.id.clone();
+                Task::perform(
+                    async move { library.playlist(&playlist).await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::PlaylistLoaded(result)),
+                )
+            }
             Screen::Settings | Screen::RemoteArtist(_) | Screen::Activity(_) => Task::none(),
         }
     }
@@ -876,6 +986,8 @@ impl App {
                     Screen::Artists(state) => state.error = None,
                     Screen::Artist(state) => state.error = None,
                     Screen::Songs(state) => state.error = None,
+                    Screen::Playlists => {}
+                    Screen::Playlist(state) => state.error = None,
                     Screen::Search(state) => {
                         state.error = None;
                         if matches!(state.remote, Some(Err(_))) {
@@ -1016,7 +1128,7 @@ impl App {
                     return self.enqueue(songs, Placement::Now, 0);
                 }
                 let artist = state.id.clone();
-                self.play_artist(artist, shuffle, Placement::Now)
+                self.play_source(SongSource::Artist(artist), shuffle, Placement::Now)
             }
             (PageMessage::SongsLoaded { generation, result }, Screen::Songs(state)) => {
                 state.loaded(generation, result);
@@ -1026,6 +1138,18 @@ impl App {
                 state.set_sort(sort);
                 page.scroll = 0.0;
                 Task::batch([self.load_page(id), scroll_to_top()])
+            }
+            (PageMessage::PlaylistLoaded(result), Screen::Playlist(state)) => {
+                match result {
+                    Ok(detail) => {
+                        state.detail = Some(detail);
+                        state.error = None;
+                    }
+                    // A refresh that failed keeps showing what was there.
+                    Err(error) if state.detail.is_none() => state.error = Some(error),
+                    Err(error) => tracing::warn!(%error, "couldn't refresh a playlist"),
+                }
+                Task::none()
             }
             (PageMessage::SearchLoaded(result), Screen::Search(state)) => {
                 match result {
@@ -1123,12 +1247,16 @@ impl App {
 
         let artists = self.load_library_artists();
         if same_server {
-            return Task::batch([save, artists]);
+            let playlists = self.load_playlists();
+            return Task::batch([save, artists, playlists]);
         }
         // Every ID from the old server is meaningless now.
         self.images.clear();
         self.suggestions.clear();
         self.library_artists = LibraryArtists::default();
+        self.playlists = None;
+        self.playlists_error = None;
+        self.dialog = None;
         let was_on_settings = matches!(self.router.current_route(), Some(Route::Settings));
         self.router.clear();
         let open = if was_on_settings && previous.is_configured() {
@@ -1136,7 +1264,8 @@ impl App {
         } else {
             self.navigate(Route::Home)
         };
-        Task::batch([save, open, artists])
+        let playlists = self.load_playlists();
+        Task::batch([save, open, artists, playlists])
     }
 
     fn update_settings(&mut self, message: FormMessage) -> Task<Message> {
@@ -1769,32 +1898,426 @@ impl App {
         }
     }
 
-    /// Fetch an artist's songs, shuffled or in discography order, then play or queue them.
-    fn play_artist(&self, artist: ArtistId, shuffle: bool, placement: Placement) -> Task<Message> {
+    /// Fetch songs (an album's, an artist's in discography order, a playlist's), optionally
+    /// shuffled, then play or queue them.
+    fn play_source(
+        &self,
+        source: SongSource,
+        shuffle: bool,
+        placement: Placement,
+    ) -> Task<Message> {
         let Some(library) = self.library.clone() else {
             return Task::none();
         };
         Task::perform(
             async move {
-                library
-                    .artist_songs(&artist, ARTIST_SONGS)
-                    .await
-                    .map(|mut songs| {
-                        if shuffle {
-                            songs.shuffle(&mut rand::rng());
-                        } else {
-                            // Discography order: oldest album first, then disc and track.
-                            songs.sort_by(|a, b| {
-                                (a.year, &a.album, a.disc, a.track)
-                                    .cmp(&(b.year, &b.album, b.disc, b.track))
-                            });
-                        }
-                        songs
-                    })
-                    .map_err(|e| describe(&e))
+                let mut songs = source.resolve(library).await?;
+                if shuffle {
+                    songs.shuffle(&mut rand::rng());
+                }
+                Ok(songs)
             },
             move |result| Message::Enqueue(result, placement),
         )
+    }
+
+    // --- Right-click menus ---
+
+    /// What the menu for a right-clicked thing offers, given what's loaded and favorited now.
+    fn menu_entries(&self, target: &Target) -> Vec<menu::Entry> {
+        let mut menu = menu::Builder::default();
+        match target {
+            Target::PageSong { page, index } => {
+                let Some(screen) = self.router.page(*page).map(|page| &page.screen) else {
+                    return Vec::new();
+                };
+                let Some(song) = page_song_list(screen).get(*index) else {
+                    return Vec::new();
+                };
+                let to_page = |message| Message::Page(*page, message);
+                menu.item(Icon::Play, "Play", to_page(PageMessage::PlayFrom(*index)))
+                    .item(
+                        Icon::PlayNext,
+                        "Play next",
+                        to_page(PageMessage::QueueOne(*index, Placement::Next)),
+                    )
+                    .item(
+                        Icon::Add,
+                        "Add to queue",
+                        to_page(PageMessage::QueueOne(*index, Placement::Last)),
+                    );
+                self.song_entries(&mut menu, song, Some(screen));
+                if let Some(remove) = playlist_removal(screen, *index) {
+                    menu.group()
+                        .danger(Icon::Close, "Remove from this playlist", remove);
+                }
+            }
+            Target::QueueItem(uid) => {
+                let queue = &self.snapshot.queue;
+                let Some((at, item)) = queue
+                    .position_of(*uid)
+                    .and_then(|at| queue.get(at).map(|item| (at, item)))
+                else {
+                    return Vec::new();
+                };
+                let current = queue.current_index();
+                if current != Some(at) {
+                    menu.item(
+                        Icon::Play,
+                        "Play",
+                        Message::Control(PlayerCommand::JumpTo(*uid)),
+                    );
+                    // `Move` counts positions with the song taken out.
+                    let to = match current {
+                        Some(current) if at < current => current,
+                        Some(current) => current + 1,
+                        None => 0,
+                    };
+                    menu.item(
+                        Icon::PlayNext,
+                        "Play next",
+                        Message::Control(PlayerCommand::Move { uid: *uid, to }),
+                    );
+                }
+                menu.item(
+                    Icon::Close,
+                    "Remove from queue",
+                    Message::Control(PlayerCommand::Remove(vec![*uid])),
+                );
+                self.song_entries(&mut menu, &item.song, None);
+            }
+            Target::Album(album) => {
+                let play = |placement| Message::PlayAlbum(album.id.clone(), placement);
+                Self::play_entries(&mut menu, play);
+                menu.group().item(
+                    Icon::PlaylistAdd,
+                    "Add to playlist…",
+                    Message::Playlist(PlaylistMessage::AddTo(
+                        SongSource::Album(album.id.clone()),
+                        album.name.clone(),
+                    )),
+                );
+                menu.group().artist_links(&album.artists);
+                let item = LibraryItemId::Album(album.id.clone());
+                let starred = self.is_starred(&item, album.starred);
+                menu.group().favorite(item, starred);
+            }
+            Target::Artist(artist) => {
+                let play = |placement| Message::PlayArtist(artist.id.clone(), placement);
+                Self::play_entries(&mut menu, play);
+                menu.group().item(
+                    Icon::PlaylistAdd,
+                    "Add to playlist…",
+                    Message::Playlist(PlaylistMessage::AddTo(
+                        SongSource::Artist(artist.id.clone()),
+                        artist.name.clone(),
+                    )),
+                );
+                let item = LibraryItemId::Artist(artist.id.clone());
+                let starred = self.is_starred(&item, artist.starred);
+                menu.group().favorite(item, starred);
+            }
+            Target::Playlist(playlist) => {
+                let play = |placement| Message::PlayPlaylist(playlist.id.clone(), placement);
+                Self::play_entries(&mut menu, play);
+                menu.group().item(
+                    Icon::PlaylistAdd,
+                    "Add to another playlist…",
+                    Message::Playlist(PlaylistMessage::AddTo(
+                        SongSource::Playlist(playlist.id.clone()),
+                        playlist.name.clone(),
+                    )),
+                );
+                if playlist.editable {
+                    menu.group().danger(
+                        Icon::Delete,
+                        "Delete playlist…",
+                        Message::Playlist(PlaylistMessage::ConfirmDelete(playlist.clone())),
+                    );
+                }
+            }
+        }
+        menu.build()
+    }
+
+    fn play_entries(menu: &mut menu::Builder, play: impl Fn(Placement) -> Message) {
+        menu.item(Icon::Play, "Play", play(Placement::Now))
+            .item(Icon::PlayNext, "Play next", play(Placement::Next))
+            .item(Icon::Add, "Add to queue", play(Placement::Last));
+    }
+
+    /// What every song's menu has: add to a playlist, go to its album and artists, favorite.
+    fn song_entries(&self, menu: &mut menu::Builder, song: &Song, screen: Option<&Screen>) {
+        menu.group().item(
+            Icon::PlaylistAdd,
+            "Add to playlist…",
+            Message::Playlist(PlaylistMessage::AddTo(
+                SongSource::Songs(vec![song.clone()]),
+                song.title.clone(),
+            )),
+        );
+        menu.group();
+        if let Some(album) = &song.album_id {
+            let on_its_page = matches!(screen, Some(Screen::Album(state)) if &state.id == album);
+            if !on_its_page {
+                menu.item(
+                    Icon::Album,
+                    "Go to album",
+                    Message::Navigate(Route::Album(album.clone())),
+                );
+            }
+        }
+        menu.artist_links(&song.artists);
+        let item = LibraryItemId::Song(song.id.clone());
+        let starred = self.is_starred(&item, song.starred);
+        menu.group().favorite(item, starred);
+    }
+
+    // --- Playlists ---
+
+    fn load_playlists(&self) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            async move { library.playlists().await.map_err(|e| describe(&e)) },
+            |result| Message::Playlist(PlaylistMessage::Loaded(result)),
+        )
+    }
+
+    fn playlist_message(&mut self, message: PlaylistMessage) -> Task<Message> {
+        match message {
+            PlaylistMessage::Loaded(result) => {
+                match result {
+                    Ok(playlists) => {
+                        self.playlists = Some(playlists);
+                        self.playlists_error = None;
+                    }
+                    Err(error) => self.playlists_error = Some(error),
+                }
+                Task::none()
+            }
+            PlaylistMessage::AddTo(source, what) => {
+                self.dialog = Some(Dialog::add_to_playlist(source, what));
+                // Others may have changed playlists since they were loaded.
+                self.load_playlists()
+            }
+            PlaylistMessage::SaveQueue => {
+                let queue = &self.snapshot.queue;
+                let songs = queue.items().iter().map(|item| item.song.clone()).collect();
+                let what = format!(
+                    "The queue: {}",
+                    crate::format::count(queue.len() as u64, "song", "songs")
+                );
+                self.playlist_message(PlaylistMessage::AddTo(SongSource::Songs(songs), what))
+            }
+            PlaylistMessage::New => {
+                self.dialog = Some(Dialog::NewPlaylist {
+                    name: String::new(),
+                    busy: false,
+                });
+                focus(dialog::NAME_INPUT)
+            }
+            PlaylistMessage::ConfirmDelete(playlist) => {
+                self.dialog = Some(Dialog::Delete {
+                    playlist,
+                    busy: false,
+                });
+                Task::none()
+            }
+            PlaylistMessage::Remove(id, positions) => {
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                let count = positions.len();
+                let target = id.clone();
+                Task::perform(
+                    async move {
+                        library
+                            .remove_from_playlist(&target, &positions)
+                            .await
+                            .map(|()| count)
+                            .map_err(|e| describe(&e))
+                    },
+                    move |result| Message::Playlist(PlaylistMessage::Removed(id.clone(), result)),
+                )
+            }
+            PlaylistMessage::Created { result, open } => match result {
+                Ok(playlist) => {
+                    self.dialog = None;
+                    let text = match playlist.song_count {
+                        0 => format!("Created {}", playlist.name),
+                        n => format!(
+                            "Created {} with {}",
+                            playlist.name,
+                            crate::format::count(n, "song", "songs")
+                        ),
+                    };
+                    let toast = self.toast(text, false);
+                    let page = if open {
+                        self.navigate(Route::Playlist(playlist.id))
+                    } else {
+                        Task::none()
+                    };
+                    Task::batch([toast, page, self.load_playlists()])
+                }
+                Err(error) => self.dialog_failed(format!("Couldn't create the playlist: {error}")),
+            },
+            PlaylistMessage::Added(result) => match result {
+                Ok(added) => {
+                    self.dialog = None;
+                    let toast = self.toast(added.summary(), false);
+                    Task::batch([toast, self.playlist_changed(&added.playlist)])
+                }
+                Err(error) => self.dialog_failed(format!("Couldn't add to the playlist: {error}")),
+            },
+            PlaylistMessage::Deleted(playlist, result) => match result {
+                Ok(()) => {
+                    self.dialog = None;
+                    let toast = self.toast(format!("Deleted {}", playlist.name), false);
+                    let leave =
+                        if self.router.current_route() == Some(&Route::Playlist(playlist.id)) {
+                            self.navigate(Route::Playlists)
+                        } else {
+                            Task::none()
+                        };
+                    Task::batch([toast, leave, self.load_playlists()])
+                }
+                Err(error) => self.dialog_failed(format!("Couldn't delete the playlist: {error}")),
+            },
+            PlaylistMessage::Removed(id, result) => match result {
+                Ok(count) => {
+                    let toast = self.toast(
+                        format!(
+                            "Removed {} from the playlist",
+                            crate::format::count(count as u64, "song", "songs")
+                        ),
+                        false,
+                    );
+                    Task::batch([toast, self.playlist_changed(&id)])
+                }
+                Err(error) => {
+                    self.toast(format!("Couldn't remove from the playlist: {error}"), true)
+                }
+            },
+        }
+    }
+
+    /// A request from the open dialog failed: let it be tried again.
+    fn dialog_failed(&mut self, error: String) -> Task<Message> {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.set_busy(false);
+        }
+        self.toast(error, true)
+    }
+
+    /// A playlist's songs changed: refresh the list (counts, covers) and its open pages, keeping
+    /// what they show until the new songs arrive.
+    fn playlist_changed(&mut self, id: &PlaylistId) -> Task<Message> {
+        let mut tasks = vec![self.load_playlists()];
+        let Some(library) = self.library.clone() else {
+            return Task::batch(tasks);
+        };
+        for page in self.router.pages_mut() {
+            if let Screen::Playlist(state) = &page.screen
+                && &state.id == id
+            {
+                let (library, id, page) = (library.clone(), id.clone(), page.id);
+                tasks.push(Task::perform(
+                    async move { library.playlist(&id).await.map_err(|e| describe(&e)) },
+                    move |result| Message::Page(page, PageMessage::PlaylistLoaded(result)),
+                ));
+            }
+        }
+        Task::batch(tasks)
+    }
+
+    fn dialog_event(&mut self, event: dialog::Event) -> Task<Message> {
+        let library = self.library.clone();
+        let Some(open) = &mut self.dialog else {
+            return Task::none();
+        };
+        match event {
+            dialog::Event::Close => {
+                self.dialog = None;
+                Task::none()
+            }
+            dialog::Event::Filter(value) => {
+                if let Dialog::AddToPlaylist { filter, .. } = open {
+                    *filter = value;
+                }
+                Task::none()
+            }
+            dialog::Event::Name(value) => {
+                if let Dialog::AddToPlaylist { name, .. } | Dialog::NewPlaylist { name, .. } = open
+                {
+                    *name = value;
+                }
+                Task::none()
+            }
+            dialog::Event::Create => {
+                let Some(library) = library else {
+                    return Task::none();
+                };
+                let (name, source, open_page) = match open {
+                    Dialog::AddToPlaylist {
+                        name, source, busy, ..
+                    } if !*busy => (name.trim().to_owned(), Some(source.clone()), false),
+                    Dialog::NewPlaylist { name, busy } if !*busy => {
+                        (name.trim().to_owned(), None, true)
+                    }
+                    _ => return Task::none(),
+                };
+                if name.is_empty() {
+                    return Task::none();
+                }
+                open.set_busy(true);
+                Task::perform(
+                    source::create_playlist(library, name, source),
+                    move |result| {
+                        Message::Playlist(PlaylistMessage::Created {
+                            result,
+                            open: open_page,
+                        })
+                    },
+                )
+            }
+            dialog::Event::Pick(playlist) => {
+                let (Some(library), Dialog::AddToPlaylist { source, busy, .. }) =
+                    (library, &mut *open)
+                else {
+                    return Task::none();
+                };
+                if *busy {
+                    return Task::none();
+                }
+                *busy = true;
+                Task::perform(
+                    source::add_to_playlist(library, playlist, source.clone()),
+                    |result| Message::Playlist(PlaylistMessage::Added(result)),
+                )
+            }
+            dialog::Event::Confirm => {
+                let (Some(library), Dialog::Delete { playlist, busy }) = (library, &mut *open)
+                else {
+                    return Task::none();
+                };
+                if *busy {
+                    return Task::none();
+                }
+                *busy = true;
+                let playlist = playlist.clone();
+                Task::perform(
+                    {
+                        let id = playlist.id.clone();
+                        async move { library.delete_playlist(&id).await.map_err(|e| describe(&e)) }
+                    },
+                    move |result| {
+                        Message::Playlist(PlaylistMessage::Deleted(playlist.clone(), result))
+                    },
+                )
+            }
+        }
     }
 
     fn enqueue(&mut self, songs: Vec<Song>, placement: Placement, start: usize) -> Task<Message> {
@@ -1996,6 +2519,8 @@ impl App {
             return Task::none();
         };
         match key.as_ref() {
+            keyboard::Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
+            keyboard::Key::Named(Named::Escape) if self.dialog.is_some() => self.dialog = None,
             keyboard::Key::Named(Named::Space) if modifiers.is_empty() => {
                 self.send(PlayerCommand::TogglePause);
             }
@@ -2041,17 +2566,35 @@ fn scroll_to_top() -> Task<Message> {
 
 /// The songs a page lists, in order (for Play / Shuffle / Add to queue).
 fn page_songs(screen: &Screen) -> Vec<Song> {
+    page_song_list(screen).to_vec()
+}
+
+fn page_song_list(screen: &Screen) -> &[Song] {
     match screen {
-        Screen::Album(state) => state.songs().to_vec(),
-        Screen::Artist(state) => state.top_songs.clone(),
-        Screen::Songs(state) => state.songs.clone(),
+        Screen::Album(state) => state.songs(),
+        Screen::Artist(state) => &state.top_songs,
+        Screen::Songs(state) => &state.songs,
+        Screen::Playlist(state) => state.songs(),
         Screen::Search(state) => state
             .results
             .as_ref()
-            .map(|results| results.songs.clone())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+            .map_or(&[], |results| results.songs.as_slice()),
+        _ => &[],
     }
+}
+
+/// "Remove from this playlist" for a song on a playlist page the user may change.
+fn playlist_removal(screen: &Screen, index: usize) -> Option<Message> {
+    let Screen::Playlist(state) = screen else {
+        return None;
+    };
+    let detail = state.detail.as_ref()?;
+    (detail.playlist.editable && index < detail.songs.len()).then(|| {
+        Message::Playlist(PlaylistMessage::Remove(
+            detail.playlist.id.clone(),
+            vec![index],
+        ))
+    })
 }
 
 /// Add the provider's discography when it tracks the artist.
@@ -2070,4 +2613,47 @@ async fn with_discography(
         artist,
         discography,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playlist_page(editable: bool) -> Screen {
+        let library = music_core::memory::MemoryLibrary::generate(1, 1, 3, &["Rock"]);
+        let id = PlaylistId::from("p1");
+        let mut state = playlist::State::new(id.clone());
+        state.detail = Some(PlaylistDetail {
+            playlist: Playlist {
+                id,
+                name: "Mix".into(),
+                comment: None,
+                owner: Some("alice".into()),
+                public: false,
+                song_count: 3,
+                duration: None,
+                cover_art: None,
+                editable,
+            },
+            songs: library.songs,
+        });
+        Screen::Playlist(state)
+    }
+
+    #[test]
+    fn only_editable_playlists_offer_removal() {
+        match playlist_removal(&playlist_page(true), 2) {
+            Some(Message::Playlist(PlaylistMessage::Remove(id, positions))) => {
+                assert_eq!(id.as_str(), "p1");
+                assert_eq!(positions, vec![2]);
+            }
+            other => panic!("expected a removal, got {other:?}"),
+        }
+        assert!(playlist_removal(&playlist_page(false), 2).is_none());
+        assert!(
+            playlist_removal(&playlist_page(true), 3).is_none(),
+            "past the end"
+        );
+        assert!(playlist_removal(&Screen::Settings, 0).is_none());
+    }
 }

@@ -176,8 +176,11 @@ pub fn genre(g: WireGenre) -> Genre {
     }
 }
 
-pub fn playlist(p: WirePlaylist) -> Playlist {
+/// `user` is who is logged in: only their own playlists can be changed.
+pub fn playlist(p: WirePlaylist, user: &str) -> Playlist {
+    let editable = p.readonly != Some(true) && p.owner.as_deref() == Some(user);
     Playlist {
+        editable,
         id: p.id.into(),
         name: p.name,
         comment: non_empty(p.comment),

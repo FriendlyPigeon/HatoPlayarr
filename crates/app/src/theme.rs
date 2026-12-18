@@ -329,3 +329,115 @@ pub fn rounded_placeholder(radius: f32) -> impl Fn(&Theme) -> container::Style {
         ..container::Style::default().background(SURFACE_RAISED)
     }
 }
+
+/// Dims everything behind a dialog.
+pub fn backdrop(_theme: &Theme) -> container::Style {
+    container::Style::default().background(alpha(Color::BLACK, 0.55))
+}
+
+/// A dialog's card: a raised surface floating over the backdrop.
+pub fn dialog(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            radius: (RADIUS * 2.0).into(),
+            width: 1.0,
+            color: alpha(TEXT, 0.08),
+        },
+        shadow: Shadow {
+            color: alpha(Color::BLACK, 0.6),
+            offset: Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        },
+        text_color: Some(TEXT),
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}
+
+/// A pill for an action that destroys something (delete).
+pub fn danger_pill(theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => alpha(DANGER, 0.85),
+        button::Status::Pressed => alpha(DANGER, 0.7),
+        button::Status::Disabled => alpha(DANGER, 0.25),
+        button::Status::Active => DANGER,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: BACKGROUND,
+        ..pill(theme, status)
+    }
+}
+
+/// One choice in a list inside a dialog or menu.
+pub fn list_item(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: match status {
+            button::Status::Hovered => Some(alpha(TEXT, 0.08).into()),
+            button::Status::Pressed => Some(alpha(TEXT, 0.12).into()),
+            _ => None,
+        },
+        text_color: if status == button::Status::Disabled {
+            MUTED
+        } else {
+            TEXT
+        },
+        border: Border {
+            radius: RADIUS.into(),
+            ..Border::default()
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// A pill for the main action in a dialog (Create).
+pub fn primary_pill(theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => alpha(ACCENT, 0.85),
+        button::Status::Pressed => alpha(ACCENT, 0.7),
+        button::Status::Disabled => alpha(ACCENT, 0.25),
+        button::Status::Active => ACCENT,
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: BACKGROUND,
+        ..pill(theme, status)
+    }
+}
+
+/// A right-click menu's card.
+pub fn menu(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            radius: RADIUS.into(),
+            width: 1.0,
+            color: alpha(TEXT, 0.08),
+        },
+        shadow: Shadow {
+            color: alpha(Color::BLACK, 0.55),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        text_color: Some(TEXT),
+        ..container::Style::default().background(SURFACE_RAISED)
+    }
+}
+
+/// An entry in a right-click menu; red when it destroys something.
+pub fn menu_item(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = list_item(theme, status);
+        if danger {
+            style.text_color = DANGER;
+            if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                style.background = Some(alpha(DANGER, 0.14).into());
+            }
+        }
+        style
+    }
+}
+
+/// A thin line between groups of menu entries.
+pub fn separator(_theme: &Theme) -> container::Style {
+    container::Style::default().background(alpha(TEXT, 0.08))
+}

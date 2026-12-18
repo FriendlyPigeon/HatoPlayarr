@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use iced::widget::{
-    Space, button, column, container, hover, image, responsive, row, scrollable, sensor, text,
-    tooltip,
+    Space, button, column, container, hover, image, mouse_area, responsive, row, scrollable,
+    sensor, text, tooltip,
 };
 use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::{Album, ArtistRef, LibraryItemId};
@@ -13,6 +13,7 @@ use music_core::{Album, ArtistRef, LibraryItemId};
 use crate::app::{Message, PageMessage, Placement};
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
+use crate::menu::Target;
 use crate::router::{PageId, Route};
 use crate::theme;
 
@@ -108,7 +109,7 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
         Some(year) => format!("{} · {year}", album.artist_line()),
         None => album.artist_line(),
     };
-    button(
+    let card: Element<'a, Message> = button(
         column![
             hover(art, controls),
             column![line(&album.name, 14.0), muted_line(subtitle, 12.0)].spacing(2)
@@ -119,7 +120,46 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
     .padding(0)
     .style(theme::flat(false))
     .on_press(Message::Navigate(Route::Album(album.id.clone())))
-    .into()
+    .into();
+    with_menu(card, Target::Album(album.clone()))
+}
+
+/// A playlist in a grid: its cover (the server's mosaic), name, size, and owner if not yours.
+pub fn playlist_card<'a>(
+    images: &'a Images,
+    playlist: &'a music_core::Playlist,
+    size: f32,
+) -> Element<'a, Message> {
+    let art = cover(
+        images,
+        playlist
+            .cover_art
+            .as_ref()
+            .map(|id| ImageKey::cover(id, images::THUMB)),
+        size,
+    );
+    let controls = art_controls(size, theme::RADIUS, |placement| {
+        Message::PlayPlaylist(playlist.id.clone(), placement)
+    });
+    let mut subtitle = crate::format::count(playlist.song_count, "song", "songs");
+    if !playlist.editable
+        && let Some(owner) = &playlist.owner
+    {
+        subtitle = format!("{subtitle} · {owner}");
+    }
+    let card: Element<'a, Message> = button(
+        column![
+            hover(art, controls),
+            column![line(&playlist.name, 14.0), muted_line(subtitle, 12.0)].spacing(2)
+        ]
+        .spacing(8)
+        .width(size),
+    )
+    .padding(0)
+    .style(theme::flat(false))
+    .on_press(Message::Navigate(Route::Playlist(playlist.id.clone())))
+    .into();
+    with_menu(card, Target::Playlist(playlist.clone()))
 }
 
 /// Feishin-style controls over a card's art while it's hovered: the art dims and "play next",
@@ -342,6 +382,25 @@ pub fn icon_button<'a>(
         .into()
 }
 
+/// A flat icon button that names itself in a tooltip.
+pub fn icon_tip<'a>(
+    icon_kind: Icon,
+    size: f32,
+    tip: &'a str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    tooltip(
+        icon_button(icon_kind, size, message),
+        container(text(tip).size(12))
+            .padding([4, 8])
+            .style(theme::tooltip),
+        tooltip::Position::Top,
+    )
+    .gap(4)
+    .delay(TOOLTIP_DELAY)
+    .into()
+}
+
 /// Favorite toggle: a filled accent heart when starred.
 pub fn heart_button<'a>(item: LibraryItemId, starred: bool, size: f32) -> Element<'a, Message> {
     let (kind, color) = if starred {
@@ -442,7 +501,7 @@ pub fn artist_card<'a>(
     let controls = art_controls(size, size / 2.0, |placement| {
         Message::PlayArtist(artist.id.clone(), placement)
     });
-    button(
+    let card: Element<'a, Message> = button(
         column![
             hover(art, controls),
             column![line(&artist.name, 14.0), muted_line(subtitle, 12.0)]
@@ -456,7 +515,8 @@ pub fn artist_card<'a>(
     .padding(0)
     .style(theme::flat(false))
     .on_press(Message::Navigate(Route::Artist(artist.id.clone())))
-    .into()
+    .into();
+    with_menu(card, Target::Artist(artist.clone()))
 }
 
 /// Fixed-size cards that wrap onto new lines (artist page sections, search results).
@@ -539,7 +599,7 @@ pub fn song_row<'a>(
     .style(theme::row(is_playing))
     .on_press(Message::Page(page, PageMessage::PlayFrom(index)));
 
-    row![
+    let entry = row![
         main,
         icon_button(
             Icon::PlayNext,
@@ -559,8 +619,18 @@ pub fn song_row<'a>(
         ),
     ]
     .spacing(2)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    with_menu(entry, Target::PageSong { page, index })
+}
+
+/// Right-clicking `content` opens the menu for `target`.
+pub fn with_menu<'a>(
+    content: impl Into<Element<'a, Message>>,
+    target: Target,
+) -> Element<'a, Message> {
+    mouse_area(content)
+        .on_right_press(Message::OpenMenu(target))
+        .into()
 }
 
 /// A windowed list of fixed-height rows inside the page's main scrollable.
@@ -571,16 +641,36 @@ pub fn virtual_list<'a>(
     scroll: f32,
     item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
 ) -> Element<'a, Message> {
+    virtual_list_with_header(page, || None, 0.0, count, row_height, scroll, item)
+}
+
+/// [`virtual_list`] under a header that scrolls away with the rows. The header is given exactly
+/// `header_height`, so where each row sits stays known.
+pub fn virtual_list_with_header<'a>(
+    page: PageId,
+    header: impl Fn() -> Option<Element<'a, Message>> + 'a,
+    header_height: f32,
+    count: usize,
+    row_height: f32,
+    scroll: f32,
+    item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
+) -> Element<'a, Message> {
     responsive(move |size: Size| {
-        let scroll = reachable_scroll(scroll, count as f32 * row_height, size.height);
-        let first = (((scroll - PAGE_PADDING).max(0.0) / row_height) as usize)
-            .min(count)
-            .saturating_sub(8);
-        let last = (((scroll + size.height) / row_height).ceil() as usize)
+        let content_height = header_height + count as f32 * row_height;
+        let scroll = reachable_scroll(scroll, content_height, size.height);
+        // How far the viewport's top and bottom reach into the rows.
+        let top = (scroll - header_height).max(0.0);
+        let bottom = (scroll + size.height - header_height).max(0.0);
+        let first = ((top / row_height) as usize).min(count).saturating_sub(8);
+        let last = ((bottom / row_height).ceil() as usize)
             .saturating_add(8)
             .min(count);
         let first = first.min(last);
-        let mut rows = column![Space::new().height(first as f32 * row_height)];
+        let mut rows = column![];
+        if let Some(header) = header() {
+            rows = rows.push(container(header).height(header_height));
+        }
+        rows = rows.push(Space::new().height(first as f32 * row_height));
         for i in first..last {
             rows = rows.push(
                 container(item(i).unwrap_or_else(|| {

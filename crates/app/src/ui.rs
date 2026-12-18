@@ -9,11 +9,12 @@ use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::LibraryItemId;
 use player::{Origin, PlaybackStatus, PlayerCommand, Repeat};
 
-use crate::app::{Acquire, App, Message, QueueTab, SEARCH_INPUT, Toast};
+use crate::app::{Acquire, App, Message, PlaylistMessage, QueueTab, SEARCH_INPUT, Toast};
 use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
 use crate::lyrics;
+use crate::menu::Target;
 use crate::router::Route;
 use crate::screens::settings::FormMessage;
 use crate::theme;
@@ -75,16 +76,47 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
     if app.lidarr.is_some() {
         items = items.push(nav(Icon::Activity, "Activity", Route::Activity));
     }
-    items = items.push(Space::new().height(Fill)).push(nav(
-        Icon::Settings,
-        "Settings",
-        Route::Settings,
-    ));
+    if app.library.is_some() {
+        items = items
+            .push(nav(Icon::Playlist, "Playlists", Route::Playlists))
+            .push(sidebar_playlists(app));
+    } else {
+        items = items.push(Space::new().height(Fill));
+    }
+    items = items.push(nav(Icon::Settings, "Settings", Route::Settings));
 
     container(items.padding(12))
         .width(SIDEBAR_WIDTH)
         .height(Fill)
         .style(theme::sidebar)
+        .into()
+}
+
+/// The playlists by name under "Playlists", filling the sidebar's free space (scrolls if long).
+fn sidebar_playlists(app: &App) -> Element<'_, Message> {
+    let current = app.router.current_route();
+    let mut names = column![].spacing(2);
+    for playlist in app.playlists.iter().flatten() {
+        let route = Route::Playlist(playlist.id.clone());
+        let selected = current == Some(&route);
+        names = names.push(widgets::with_menu(
+            button(widgets::line(&playlist.name, 13.0))
+                .width(Fill)
+                // Indented to line up with the nav labels, past their icons.
+                .padding(iced::Padding {
+                    top: 6.0,
+                    right: 12.0,
+                    bottom: 6.0,
+                    left: 44.0,
+                })
+                .style(theme::nav(selected))
+                .on_press(Message::Navigate(route)),
+            Target::Playlist(playlist.clone()),
+        ));
+    }
+    scrollable(names)
+        .height(Fill)
+        .style(theme::scrollbar)
         .into()
 }
 
@@ -106,7 +138,7 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
                         .clone()
                         .map(|id| Message::Navigate(Route::Album(id))),
                 );
-            row![
+            let row = row![
                 cover(
                     &app.images,
                     song.cover_art
@@ -122,8 +154,8 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
                 ),
             ]
             .spacing(12)
-            .align_y(Alignment::Center)
-            .into()
+            .align_y(Alignment::Center);
+            widgets::with_menu(row, Target::QueueItem(item.uid))
         }
         None => Space::new().into(),
     };
@@ -349,6 +381,14 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
             );
         }
         header = header.push(
+            button(text("Save as playlist").size(12))
+                .padding([4, 8])
+                .style(theme::flat(false))
+                .on_press_maybe(
+                    (!queue.is_empty()).then_some(Message::Playlist(PlaylistMessage::SaveQueue)),
+                ),
+        );
+        header = header.push(
             button(text("Clear").size(12))
                 .padding([4, 8])
                 .style(theme::flat(false))
@@ -443,7 +483,7 @@ fn queue_list(app: &App) -> Element<'_, Message> {
                     .size(12)
                     .color(theme::MUTED),
             );
-            rows = rows.push(
+            rows = rows.push(widgets::with_menu(
                 row![
                     button(line)
                         .width(Fill)
@@ -458,7 +498,8 @@ fn queue_list(app: &App) -> Element<'_, Message> {
                     ),
                 ]
                 .align_y(Alignment::Center),
-            );
+                Target::QueueItem(item.uid),
+            ));
         }
         rows = rows.push(Space::new().height((count - last) as f32 * QUEUE_ROW_HEIGHT));
 

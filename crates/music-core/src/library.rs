@@ -174,6 +174,10 @@ pub trait LibraryProvider: Send + Sync + 'static {
     async fn add_to_playlist(&self, _id: &PlaylistId, _songs: &[SongId]) -> Result<()> {
         Err(ProviderError::Unsupported("playlists"))
     }
+    /// Take out the songs at these positions (0-based, as in [`PlaylistDetail::songs`]).
+    async fn remove_from_playlist(&self, _id: &PlaylistId, _positions: &[usize]) -> Result<()> {
+        Err(ProviderError::Unsupported("playlists"))
+    }
     async fn delete_playlist(&self, _id: &PlaylistId) -> Result<()> {
         Err(ProviderError::Unsupported("playlists"))
     }

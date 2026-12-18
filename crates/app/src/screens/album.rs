@@ -4,11 +4,13 @@ use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
 use music_core::{AlbumDetail, AlbumId, LibraryItemId, Song, SongId};
 
-use crate::app::{Message, PageMessage, Placement};
+use crate::app::{Message, PageMessage, Placement, PlaylistMessage};
 use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
+use crate::menu::Target;
 use crate::router::Page;
+use crate::source::SongSource;
 use crate::theme;
 use crate::widgets::{self, artist_links, cover, page_scroll};
 
@@ -91,6 +93,15 @@ pub fn view<'a>(
             action(PageMessage::QueueAll(Placement::Last))
         ),
         widgets::heart_button(LibraryItemId::Album(detail.album.id.clone()), starred, 22.0),
+        widgets::icon_tip(
+            Icon::PlaylistAdd,
+            20.0,
+            "Add to playlist",
+            Some(Message::Playlist(PlaylistMessage::AddTo(
+                SongSource::Album(album.id.clone()),
+                album.name.clone(),
+            )))
+        ),
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -203,7 +214,7 @@ pub fn track_row<'a>(
     .style(theme::row(is_playing))
     .on_press(Message::Page(page, PageMessage::PlayFrom(index)));
 
-    row![
+    let entry = row![
         main,
         widgets::icon_button(
             Icon::PlayNext,
@@ -223,6 +234,6 @@ pub fn track_row<'a>(
         ),
     ]
     .spacing(2)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    widgets::with_menu(entry, Target::PageSong { page, index })
 }

@@ -22,6 +22,10 @@ use crate::types::{
     SearchResult3, SongList, Starred2, WirePlaylist,
 };
 
+/// Songs per `updatePlaylist` call. Each adds ~35 bytes to the URL; 100 stays well under the 8 KiB
+/// many proxies allow.
+const PLAYLIST_BATCH: usize = 100;
+
 #[derive(Debug, Clone)]
 pub struct NavidromeConfig {
     /// Server root, e.g. `https://music.example.com` (a path prefix is fine).
@@ -37,6 +41,8 @@ pub struct NavidromeConfig {
 pub struct NavidromeProvider {
     subsonic: SubsonicClient,
     native: NativeClient,
+    /// Who is logged in, to tell which playlists are theirs.
+    username: String,
     /// Server version from the last ping, e.g. (0, 58, 0).
     version: RwLock<Option<(u32, u32, u32)>>,
 }
@@ -62,7 +68,8 @@ impl NavidromeProvider {
                 config.password.clone(),
                 config.client_name,
             ),
-            native: NativeClient::new(http, config.url, config.username, config.password),
+            native: NativeClient::new(http, config.url, config.username.clone(), config.password),
+            username: config.username,
             version: RwLock::new(None),
         })
     }
@@ -79,6 +86,13 @@ impl NavidromeProvider {
     /// Whether the logged-in user is a Navidrome admin (needed for rescans).
     pub async fn is_admin(&self) -> Result<bool> {
         self.native.is_admin().await
+    }
+
+    /// One `updatePlaylist` call: at most [`PLAYLIST_BATCH`] songs, to keep the URL short.
+    async fn add_batch(&self, id: &PlaylistId, songs: &[SongId]) -> Result<()> {
+        let mut params: Params = vec![("playlistId", id.to_string())];
+        params.extend(songs.iter().map(|s| ("songIdToAdd", s.to_string())));
+        self.subsonic.call("updatePlaylist", &params).await
     }
 
     /// The native song filter for "songs by this artist" was renamed in Navidrome 0.56.
@@ -471,7 +485,13 @@ impl LibraryProvider for NavidromeProvider {
 
     async fn playlists(&self) -> Result<Vec<Playlist>> {
         let list: Playlists = self.subsonic.get("getPlaylists", &[], "playlists").await?;
-        Ok(list.playlist.into_iter().map(convert::playlist).collect())
+        let mut playlists: Vec<Playlist> = list
+            .playlist
+            .into_iter()
+            .map(|p| convert::playlist(p, &self.username))
+            .collect();
+        playlists.sort_by_cached_key(|p| p.name.to_lowercase());
+        Ok(playlists)
     }
 
     async fn playlist(&self, id: &PlaylistId) -> Result<PlaylistDetail> {
@@ -481,24 +501,46 @@ impl LibraryProvider for NavidromeProvider {
             .await?;
         let songs = songs(std::mem::take(&mut wire.entry));
         Ok(PlaylistDetail {
-            playlist: convert::playlist(wire),
+            playlist: convert::playlist(wire, &self.username),
             songs,
         })
     }
 
     async fn create_playlist(&self, name: &str, songs: &[SongId]) -> Result<Playlist> {
+        let mut batches = songs.chunks(PLAYLIST_BATCH);
         let mut params: Params = vec![("name", name.to_owned())];
-        params.extend(songs.iter().map(|s| ("songId", s.to_string())));
+        if let Some(first) = batches.next() {
+            params.extend(first.iter().map(|s| ("songId", s.to_string())));
+        }
         let wire: WirePlaylist = self
             .subsonic
             .get("createPlaylist", &params, "playlist")
             .await?;
-        Ok(convert::playlist(wire))
+        let mut playlist = convert::playlist(wire, &self.username);
+        for batch in batches {
+            self.add_batch(&playlist.id, batch).await?;
+            playlist.song_count += batch.len() as u32;
+        }
+        Ok(playlist)
     }
 
     async fn add_to_playlist(&self, id: &PlaylistId, songs: &[SongId]) -> Result<()> {
+        for batch in songs.chunks(PLAYLIST_BATCH) {
+            self.add_batch(id, batch).await?;
+        }
+        Ok(())
+    }
+
+    async fn remove_from_playlist(&self, id: &PlaylistId, positions: &[usize]) -> Result<()> {
+        if positions.is_empty() {
+            return Ok(());
+        }
         let mut params: Params = vec![("playlistId", id.to_string())];
-        params.extend(songs.iter().map(|s| ("songIdToAdd", s.to_string())));
+        params.extend(
+            positions
+                .iter()
+                .map(|i| ("songIndexToRemove", i.to_string())),
+        );
         self.subsonic.call("updatePlaylist", &params).await
     }
 

@@ -7,6 +7,8 @@ pub mod artist;
 pub mod artists;
 pub mod home;
 pub mod lidarr;
+pub mod playlist;
+pub mod playlists;
 pub mod remote_artist;
 pub mod search;
 pub mod settings;
@@ -21,6 +23,9 @@ pub enum Screen {
     Artists(artists::State),
     Artist(artist::State),
     Songs(songs::State),
+    /// Lists the app's playlists, kept fresh on the app itself.
+    Playlists,
+    Playlist(playlist::State),
     Search(search::State),
     Settings,
     RemoteArtist(remote_artist::State),

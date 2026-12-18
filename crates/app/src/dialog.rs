@@ -1,0 +1,253 @@
+//! Modal dialogs over the whole window: adding songs to a playlist, naming a new playlist, and
+//! confirming a delete. The app keeps at most one open.
+
+use iced::widget::{
+    Space, button, column, container, mouse_area, opaque, row, scrollable, text, text_input,
+};
+use iced::{Alignment, Element, Fill};
+use music_core::{Playlist, PlaylistId};
+
+use crate::app::Message;
+use crate::format;
+use crate::icons::{Icon, tinted};
+use crate::source::SongSource;
+use crate::theme;
+use crate::widgets;
+
+/// The name field, focused when "New playlist" opens.
+pub const NAME_INPUT: &str = "dialog-name";
+const WIDTH: f32 = 440.0;
+const LIST_HEIGHT: f32 = 320.0;
+/// From this many playlists on, a filter box helps find one.
+const FILTER_FROM: usize = 8;
+
+pub enum Dialog {
+    AddToPlaylist {
+        source: SongSource,
+        /// Names what's being added ("In Rainbows", "the queue").
+        what: String,
+        filter: String,
+        name: String,
+        busy: bool,
+    },
+    NewPlaylist {
+        name: String,
+        busy: bool,
+    },
+    Delete {
+        playlist: Playlist,
+        busy: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Event {
+    Close,
+    Filter(String),
+    Name(String),
+    /// Create a playlist with the typed name (holding the dialog's songs, if it has any).
+    Create,
+    /// Add the dialog's songs to this playlist.
+    Pick(PlaylistId),
+    /// Go ahead with the delete.
+    Confirm,
+}
+
+impl Dialog {
+    pub fn add_to_playlist(source: SongSource, what: String) -> Self {
+        Dialog::AddToPlaylist {
+            source,
+            what,
+            filter: String::new(),
+            name: String::new(),
+            busy: false,
+        }
+    }
+
+    /// Mark that a request is running (or done), so buttons don't fire twice.
+    pub fn set_busy(&mut self, value: bool) {
+        match self {
+            Dialog::AddToPlaylist { busy, .. }
+            | Dialog::NewPlaylist { busy, .. }
+            | Dialog::Delete { busy, .. } => *busy = value,
+        }
+    }
+}
+
+fn send(event: Event) -> Message {
+    Message::Dialog(event)
+}
+
+pub fn view<'a>(dialog: &'a Dialog, playlists: &'a [Playlist]) -> Element<'a, Message> {
+    let content = match dialog {
+        Dialog::AddToPlaylist {
+            what,
+            filter,
+            name,
+            busy,
+            ..
+        } => add_to_playlist(what, filter, name, *busy, playlists),
+        Dialog::NewPlaylist { name, busy } => new_playlist(name, *busy),
+        Dialog::Delete { playlist, busy } => delete(playlist, *busy),
+    };
+    let card = opaque(
+        container(content)
+            .width(WIDTH)
+            .padding(20)
+            .style(theme::dialog),
+    );
+    opaque(
+        mouse_area(container(card).center(Fill).style(theme::backdrop))
+            .on_press(send(Event::Close)),
+    )
+}
+
+fn title_bar(title: impl text::IntoFragment<'static>) -> Element<'static, Message> {
+    row![
+        text(title).size(20).font(widgets::bold()).width(Fill),
+        widgets::icon_button(Icon::Close, 16.0, Some(send(Event::Close))),
+    ]
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn name_input<'a>(placeholder: &'a str, name: &'a str, busy: bool) -> Element<'a, Message> {
+    let mut input = text_input(placeholder, name)
+        .id(NAME_INPUT)
+        .style(theme::input)
+        .padding([8, 10]);
+    if !busy {
+        input = input
+            .on_input(|name| send(Event::Name(name)))
+            .on_submit(send(Event::Create));
+    }
+    input.into()
+}
+
+fn create_button<'a>(name: &str, busy: bool) -> Element<'a, Message> {
+    button(text("Create").size(14))
+        .padding([8, 16])
+        .style(theme::primary_pill)
+        .on_press_maybe((!busy && !name.trim().is_empty()).then(|| send(Event::Create)))
+        .into()
+}
+
+fn add_to_playlist<'a>(
+    what: &'a str,
+    filter: &'a str,
+    name: &'a str,
+    busy: bool,
+    playlists: &'a [Playlist],
+) -> Element<'a, Message> {
+    let yours: Vec<&Playlist> = playlists.iter().filter(|p| p.editable).collect();
+    let needle = filter.trim().to_lowercase();
+    let shown: Vec<&Playlist> = yours
+        .iter()
+        .copied()
+        .filter(|p| needle.is_empty() || p.name.to_lowercase().contains(&needle))
+        .collect();
+
+    let mut list = column![].spacing(2);
+    for playlist in &shown {
+        list = list.push(
+            button(
+                row![
+                    tinted(Icon::Playlist, 18.0, Some(theme::MUTED)),
+                    widgets::line(&playlist.name, 14.0),
+                    Space::new().width(Fill),
+                    text(format::count(playlist.song_count, "song", "songs"))
+                        .size(12)
+                        .color(theme::MUTED),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .width(Fill)
+            .padding([8, 10])
+            .style(theme::list_item)
+            .on_press_maybe((!busy).then(|| send(Event::Pick(playlist.id.clone())))),
+        );
+    }
+    let list: Element<'a, Message> = if yours.is_empty() {
+        text("You have no playlists yet: name one above.")
+            .size(13)
+            .color(theme::MUTED)
+            .into()
+    } else if shown.is_empty() {
+        text("No playlist matches.")
+            .size(13)
+            .color(theme::MUTED)
+            .into()
+    } else {
+        container(scrollable(list).style(theme::scrollbar))
+            .max_height(LIST_HEIGHT)
+            .into()
+    };
+
+    let status = if busy {
+        "Adding…".to_owned()
+    } else {
+        what.to_owned()
+    };
+    let mut body = column![
+        title_bar("Add to playlist"),
+        widgets::muted_line(status, 13.0),
+        row![
+            name_input("New playlist name", name, busy),
+            create_button(name, busy)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12);
+    if yours.len() >= FILTER_FROM {
+        body = body.push(
+            text_input("Filter your playlists", filter)
+                .on_input(|filter| send(Event::Filter(filter)))
+                .style(theme::input)
+                .padding([8, 10]),
+        );
+    }
+    body.push(list).into()
+}
+
+fn new_playlist(name: &str, busy: bool) -> Element<'_, Message> {
+    column![
+        title_bar("New playlist"),
+        name_input("Name", name, busy),
+        row![
+            Space::new().width(Fill),
+            button(text("Cancel").size(14))
+                .padding([8, 16])
+                .style(theme::pill)
+                .on_press(send(Event::Close)),
+            create_button(name, busy),
+        ]
+        .spacing(8),
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn delete(playlist: &Playlist, busy: bool) -> Element<'_, Message> {
+    column![
+        title_bar(format!("Delete “{}”?", playlist.name)),
+        text("The playlist is removed from your server. Its songs stay in your library.")
+            .size(14)
+            .color(theme::MUTED),
+        row![
+            Space::new().width(Fill),
+            button(text("Cancel").size(14))
+                .padding([8, 16])
+                .style(theme::pill)
+                .on_press(send(Event::Close)),
+            button(text("Delete").size(14))
+                .padding([8, 16])
+                .style(theme::danger_pill)
+                .on_press_maybe((!busy).then(|| send(Event::Confirm))),
+        ]
+        .spacing(8),
+    ]
+    .spacing(16)
+    .into()
+}

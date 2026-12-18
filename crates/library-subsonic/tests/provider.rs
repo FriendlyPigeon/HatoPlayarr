@@ -286,3 +286,150 @@ fn stream_url_is_signed() {
     assert!(query.contains_key("t") && query.contains_key("s"));
     assert_eq!(source.duration_hint, Some(Duration::from_secs(10)));
 }
+
+fn subsonic_ok(key: &str, value: serde_json::Value) -> ResponseTemplate {
+    let mut body = serde_json::json!({ "status": "ok", "version": "1.16.1" });
+    if !key.is_empty() {
+        body[key] = value;
+    }
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({ "subsonic-response": body }))
+}
+
+#[tokio::test]
+async fn only_own_regular_playlists_are_editable() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getPlaylists"))
+        .respond_with(subsonic_ok(
+            "playlists",
+            serde_json::json!({ "playlist": [
+                { "id": "p1", "name": "road trip", "owner": "alice", "songCount": 3 },
+                { "id": "p2", "name": "Bob's mix", "owner": "bob", "public": true },
+                { "id": "p3", "name": "Recently added", "owner": "alice", "readonly": true },
+            ]}),
+        ))
+        .mount(&server)
+        .await;
+
+    let playlists = provider(&server).playlists().await.unwrap();
+
+    let names: Vec<(&str, bool)> = playlists
+        .iter()
+        .map(|p| (p.name.as_str(), p.editable))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("Bob's mix", false),
+            ("Recently added", false),
+            ("road trip", true)
+        ],
+        "sorted by name ignoring case; only alice's non-smart playlist is editable"
+    );
+}
+
+fn song_ids(n: usize) -> Vec<music_core::SongId> {
+    (0..n).map(|i| format!("s{i}").into()).collect()
+}
+
+/// How many `songIdToAdd` each `updatePlaylist` request carried, in order.
+async fn added_batches(server: &MockServer) -> Vec<usize> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/rest/updatePlaylist")
+        .map(|r| {
+            r.url
+                .query_pairs()
+                .filter(|(key, _)| key == "songIdToAdd")
+                .count()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn large_additions_go_in_batches() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/updatePlaylist"))
+        .and(query_param("playlistId", "p1"))
+        .respond_with(subsonic_ok("", serde_json::Value::Null))
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .add_to_playlist(&"p1".into(), &song_ids(250))
+        .await
+        .unwrap();
+
+    assert_eq!(added_batches(&server).await, vec![100, 100, 50]);
+}
+
+#[tokio::test]
+async fn create_sends_the_first_batch_then_adds_the_rest() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/createPlaylist"))
+        .and(query_param("name", "Everything"))
+        .respond_with(subsonic_ok(
+            "playlist",
+            serde_json::json!({ "id": "p9", "name": "Everything", "owner": "alice", "songCount": 100 }),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rest/updatePlaylist"))
+        .and(query_param("playlistId", "p9"))
+        .respond_with(subsonic_ok("", serde_json::Value::Null))
+        .mount(&server)
+        .await;
+
+    let playlist = provider(&server)
+        .create_playlist("Everything", &song_ids(130))
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let created = requests
+        .iter()
+        .find(|r| r.url.path() == "/rest/createPlaylist")
+        .unwrap();
+    assert_eq!(
+        created
+            .url
+            .query_pairs()
+            .filter(|(key, _)| key == "songId")
+            .count(),
+        100
+    );
+    assert_eq!(added_batches(&server).await, vec![30]);
+    assert_eq!(playlist.song_count, 130);
+    assert!(playlist.editable);
+}
+
+#[tokio::test]
+async fn removal_sends_positions() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/updatePlaylist"))
+        .and(query_param("playlistId", "p1"))
+        .respond_with(subsonic_ok("", serde_json::Value::Null))
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .remove_from_playlist(&"p1".into(), &[4, 0])
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let removed: Vec<String> = requests[0]
+        .url
+        .query_pairs()
+        .filter(|(key, _)| key == "songIndexToRemove")
+        .map(|(_, value)| value.into_owned())
+        .collect();
+    assert_eq!(removed, vec!["4", "0"]);
+}

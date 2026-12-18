@@ -168,6 +168,8 @@ pub struct WirePlaylist {
     /// Seconds.
     pub duration: Option<u64>,
     pub cover_art: Option<String>,
+    /// Set on playlists the server generates (Navidrome smart playlists).
+    pub readonly: Option<bool>,
     /// Only present on `getPlaylist`.
     pub entry: Vec<Child>,
 }

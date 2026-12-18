@@ -1,7 +1,7 @@
 //! Browser-style navigation. Every visited page keeps its state (loaded data, scroll position),
 //! so Back/Forward are instant and don't refetch.
 
-use music_core::{AlbumId, ArtistId, Mbid};
+use music_core::{AlbumId, ArtistId, Mbid, PlaylistId};
 
 use crate::screens::Screen;
 
@@ -17,6 +17,8 @@ pub enum Route {
     Artists,
     Artist(ArtistId),
     Songs,
+    Playlists,
+    Playlist(PlaylistId),
     Search(String),
     Settings,
     /// An artist that isn't in the library, by MBID (acquisition provider page).
@@ -30,6 +32,7 @@ impl Route {
         match self {
             Route::Album(_) => Route::Albums,
             Route::Artist(_) => Route::Artists,
+            Route::Playlist(_) => Route::Playlists,
             other => other.clone(),
         }
     }
@@ -123,8 +126,16 @@ impl Router {
         moved
     }
 
+    pub fn page(&self, id: PageId) -> Option<&Page> {
+        self.pages.iter().find(|page| page.id == id)
+    }
+
     pub fn page_mut(&mut self, id: PageId) -> Option<&mut Page> {
         self.pages.iter_mut().find(|page| page.id == id)
+    }
+
+    pub fn pages_mut(&mut self) -> impl Iterator<Item = &mut Page> {
+        self.pages.iter_mut()
     }
 
     /// Forget all history (e.g. after switching servers, when every ID is invalid).

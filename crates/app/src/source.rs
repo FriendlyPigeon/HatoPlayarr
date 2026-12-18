@@ -1,0 +1,177 @@
+//! Where a batch of songs comes from, for playing, queueing or adding to a playlist: songs at
+//! hand, or an album, artist or playlist to fetch first.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use music_core::{AlbumId, ArtistId, LibraryProvider, Playlist, PlaylistId, Song, SongId};
+
+use crate::services::describe;
+
+/// How many of an artist's songs "play artist" fetches.
+pub const ARTIST_SONGS: u32 = 300;
+
+#[derive(Debug, Clone)]
+pub enum SongSource {
+    Songs(Vec<Song>),
+    Album(AlbumId),
+    Artist(ArtistId),
+    Playlist(PlaylistId),
+}
+
+impl SongSource {
+    pub async fn resolve(self, library: Arc<dyn LibraryProvider>) -> Result<Vec<Song>, String> {
+        let songs = match self {
+            SongSource::Songs(songs) => return Ok(songs),
+            SongSource::Album(id) => library.album(&id).await.map(|detail| detail.songs),
+            SongSource::Artist(id) => artist_songs(library.as_ref(), &id).await,
+            SongSource::Playlist(id) => library.playlist(&id).await.map(|detail| detail.songs),
+        };
+        songs.map_err(|e| describe(&e))
+    }
+}
+
+/// An artist's songs in discography order: oldest album first, then disc and track.
+pub async fn artist_songs(
+    library: &dyn LibraryProvider,
+    artist: &ArtistId,
+) -> music_core::Result<Vec<Song>> {
+    let mut songs = library.artist_songs(artist, ARTIST_SONGS).await?;
+    songs.sort_by(|a, b| {
+        (a.year, &a.album, a.disc, a.track).cmp(&(b.year, &b.album, b.disc, b.track))
+    });
+    Ok(songs)
+}
+
+/// What adding to a playlist did.
+#[derive(Debug, Clone)]
+pub struct Added {
+    pub playlist: PlaylistId,
+    pub name: String,
+    pub added: usize,
+    /// Songs that were in the playlist already, so weren't added again.
+    pub already: usize,
+}
+
+impl Added {
+    pub fn summary(&self) -> String {
+        let name = &self.name;
+        match (self.added, self.already) {
+            (0, 0) => format!("Nothing to add to {name}"),
+            (0, _) => format!("Already in {name}"),
+            (added, 0) => format!("Added {} to {name}", count(added)),
+            (added, already) => {
+                format!("Added {} to {name} ({already} already there)", count(added))
+            }
+        }
+    }
+}
+
+fn count(n: usize) -> String {
+    crate::format::count(n as u64, "song", "songs")
+}
+
+/// Add songs to a playlist, skipping any it already has (and repeats among them).
+pub async fn add_to_playlist(
+    library: Arc<dyn LibraryProvider>,
+    playlist: PlaylistId,
+    source: SongSource,
+) -> Result<Added, String> {
+    let songs = source.resolve(library.clone()).await?;
+    let current = library
+        .playlist(&playlist)
+        .await
+        .map_err(|e| describe(&e))?;
+    let (new, already) = new_songs(&current.songs, &songs);
+    if !new.is_empty() {
+        library
+            .add_to_playlist(&playlist, &new)
+            .await
+            .map_err(|e| describe(&e))?;
+    }
+    Ok(Added {
+        playlist,
+        name: current.playlist.name,
+        added: new.len(),
+        already,
+    })
+}
+
+/// Create a playlist, with songs if there are any.
+pub async fn create_playlist(
+    library: Arc<dyn LibraryProvider>,
+    name: String,
+    source: Option<SongSource>,
+) -> Result<Playlist, String> {
+    let songs = match source {
+        Some(source) => source.resolve(library.clone()).await?,
+        None => Vec::new(),
+    };
+    let (ids, _) = new_songs(&[], &songs);
+    library
+        .create_playlist(&name, &ids)
+        .await
+        .map_err(|e| describe(&e))
+}
+
+/// The songs to add, each once and in order, leaving out what the playlist has; and how many
+/// different songs it had already.
+pub fn new_songs(existing: &[Song], adding: &[Song]) -> (Vec<SongId>, usize) {
+    let existing: HashSet<&SongId> = existing.iter().map(|song| &song.id).collect();
+    let mut seen = HashSet::new();
+    let mut new = Vec::new();
+    let mut already = 0;
+    for song in adding {
+        if !seen.insert(&song.id) {
+            continue;
+        }
+        if existing.contains(&song.id) {
+            already += 1;
+        } else {
+            new.push(song.id.clone());
+        }
+    }
+    (new, already)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn songs(ids: &[&str]) -> Vec<Song> {
+        let library = music_core::memory::MemoryLibrary::generate(1, 1, ids.len(), &["Rock"]);
+        library
+            .songs
+            .into_iter()
+            .zip(ids)
+            .map(|(mut song, id)| {
+                song.id = (*id).into();
+                song
+            })
+            .collect()
+    }
+
+    #[test]
+    fn skips_songs_already_there_and_repeats() {
+        let (new, already) = new_songs(&songs(&["a", "b"]), &songs(&["b", "c", "c", "a", "d"]));
+        let new: Vec<&str> = new.iter().map(|id| id.as_str()).collect();
+        assert_eq!(new, vec!["c", "d"]);
+        assert_eq!(already, 2);
+    }
+
+    #[test]
+    fn summaries() {
+        let added = |added, already| Added {
+            playlist: "p".into(),
+            name: "Road Trip".into(),
+            added,
+            already,
+        };
+        assert_eq!(added(12, 0).summary(), "Added 12 songs to Road Trip");
+        assert_eq!(
+            added(1, 2).summary(),
+            "Added 1 song to Road Trip (2 already there)"
+        );
+        assert_eq!(added(0, 3).summary(), "Already in Road Trip");
+    }
+}

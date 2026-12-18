@@ -33,6 +33,9 @@ pub enum Icon {
     Refresh,
     Open,
     Lyrics,
+    Playlist,
+    PlaylistAdd,
+    Delete,
 }
 
 impl Icon {
@@ -101,6 +104,13 @@ impl Icon {
             }
             Icon::Lyrics => {
                 "M12 14c1.66 0 2.99-1.34 2.99-3L15 5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.3-3c0 3-2.54 5.1-5.3 5.1S6.7 14 6.7 11H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c3.28-.48 6-3.3 6-6.72h-1.7z"
+            }
+            Icon::Playlist => "M19 9H2v2h17V9zm0-4H2v2h17V5zM2 15h13v-2H2v2zm15-2v6l5-3-5-3z",
+            Icon::PlaylistAdd => {
+                "M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"
+            }
+            Icon::Delete => {
+                "M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"
             }
         }
     }

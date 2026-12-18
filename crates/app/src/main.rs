@@ -1,17 +1,21 @@
 //! Desktop music player: Navidrome for the library, Lidarr for getting new music.
 
 mod app;
+mod dialog;
 mod format;
 mod icons;
 mod images;
 mod lyrics;
 mod media_controls;
+mod menu;
 mod persist;
 mod player_bridge;
+mod pointer;
 mod router;
 mod screens;
 mod services;
 mod settings;
+mod source;
 mod theme;
 mod ui;
 mod widgets;
