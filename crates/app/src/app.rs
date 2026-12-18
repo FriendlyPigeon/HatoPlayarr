@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use audio_engine::PlaybackEngine;
 use discovery::{ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
-use iced::widget::operation::{focus, scroll_to};
+use iced::widget::operation::{focus, scroll_by, scroll_to};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{Stack, column, container, row};
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
@@ -15,7 +15,8 @@ use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
     DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid,
     Page as ResultPage, Playlist, PlaylistDetail, PlaylistId, RemoteArtist, RequestTarget,
-    SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongSort, StreamOptions,
+    SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongId, SongSort,
+    StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -32,6 +33,7 @@ use crate::menu::{self, Menu, Target};
 use crate::persist::{self, Session};
 use crate::player_bridge;
 use crate::pointer;
+use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Ctx, RemoteData, Section};
@@ -98,6 +100,12 @@ pub enum Message {
 
     /// A right press somewhere in the window (reported before whatever it opens).
     PointerAt(Point),
+    /// A drag in the queue or a playlist.
+    Reorder(reorder::Event),
+    /// Auto-scroll the list being dragged in by one frame's worth.
+    DragFrame,
+    /// The left button was let go anywhere (ends a drag whose list went away).
+    DragReleased,
     OpenMenu(Target),
     /// An entry was chosen: close the menu and do it.
     MenuPick(Box<Message>),
@@ -198,6 +206,12 @@ pub enum PlaylistMessage {
     Added(Result<Added, String>),
     Deleted(Playlist, Result<(), String>),
     Removed(PlaylistId, Result<usize, String>),
+    /// A dragged song was saved at its new place (or not).
+    Moved {
+        page: PageId,
+        playlist: PlaylistId,
+        result: Result<(), String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +305,8 @@ pub struct App {
     /// Where the last right press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
+    /// A song being dragged to a new place in the queue or a playlist.
+    pub drag: Option<Drag>,
 }
 
 impl App {
@@ -359,6 +375,7 @@ impl App {
             dialog: None,
             pointer: Point::ORIGIN,
             menu: None,
+            drag: None,
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
         app.online_lyrics = services::online_lyrics(app.settings.lyrics.lrclib);
@@ -426,6 +443,9 @@ impl App {
             subscriptions
                 .push(window::frames().map(|at| Message::Lyrics(lyrics::Event::Frame(at))));
         }
+        if self.drag.as_ref().is_some_and(|drag| drag.speed != 0.0) {
+            subscriptions.push(window::frames().map(|_| Message::DragFrame));
+        }
         if self.lidarr.is_some() {
             if self.library.is_some() {
                 subscriptions.push(iced::time::every(IMPORT_CHECK).map(|_| Message::ImportTick));
@@ -446,6 +466,12 @@ impl App {
             // What the menu was about is gone or covered up.
             self.menu = None;
         }
+        if matches!(
+            message,
+            Message::Navigate(_) | Message::Back | Message::Forward
+        ) {
+            self.drag = None;
+        }
         match message {
             Message::PointerAt(point) => {
                 self.pointer = point;
@@ -465,6 +491,27 @@ impl App {
             }
             Message::CloseMenu => {
                 self.menu = None;
+                Task::none()
+            }
+            Message::Reorder(event) => self.reorder_event(event),
+            Message::DragFrame => match &self.drag {
+                Some(drag) if drag.speed != 0.0 => {
+                    let list = match drag.list {
+                        ListId::Queue => ui::QUEUE_SCROLL,
+                        ListId::Page(_) => MAIN_SCROLL,
+                    };
+                    scroll_by(
+                        list,
+                        AbsoluteOffset {
+                            x: 0.0,
+                            y: drag.speed,
+                        },
+                    )
+                }
+                _ => Task::none(),
+            },
+            Message::DragReleased => {
+                self.drag = None;
                 Task::none()
             }
             Message::Navigate(route) => self.navigate(route),
@@ -728,7 +775,10 @@ impl App {
                     self.playlists_error.as_deref(),
                     &self.images,
                 ),
-                Screen::Playlist(state) => playlist::view(page, state, &self.images, playing),
+                Screen::Playlist(state) => {
+                    let reorder = self.playlist_reorder(page.id, state);
+                    playlist::view(page, state, &self.images, playing, reorder)
+                }
                 Screen::Search(state) => search::view(page, state, &ctx, playing),
                 Screen::Settings => settings_screen::view(
                     page.id,
@@ -761,8 +811,15 @@ impl App {
         if let Some(open) = &self.menu {
             layers.push(menu::view(open));
         }
+        if let Some(drag) = &self.drag {
+            layers.push(reorder::label(drag));
+        }
         layers.push(ui::toasts(self));
-        pointer::track(Stack::with_children(layers), Message::PointerAt)
+        pointer::track(
+            Stack::with_children(layers),
+            Message::PointerAt,
+            self.drag.is_some().then_some(Message::DragReleased),
+        )
     }
 
     // --- Navigation ---
@@ -2073,6 +2130,141 @@ impl App {
         menu.group().favorite(item, starred);
     }
 
+    // --- Drag to reorder ---
+
+    fn reorder_event(&mut self, event: reorder::Event) -> Task<Message> {
+        match event {
+            reorder::Event::Start { list, index, at } => {
+                self.menu = None;
+                self.drag = self.draggable(list, index).map(|(key, label)| Drag {
+                    list,
+                    key,
+                    label,
+                    at,
+                    speed: 0.0,
+                });
+                Task::none()
+            }
+            reorder::Event::Move { at, speed } => {
+                if let Some(drag) = &mut self.drag {
+                    drag.at = at;
+                    drag.speed = speed;
+                }
+                Task::none()
+            }
+            reorder::Event::Drop { list, from, slot } => {
+                let Some(drag) = self.drag.take().filter(|drag| drag.list == list) else {
+                    return Task::none();
+                };
+                let Some(slot) = slot else {
+                    return Task::none();
+                };
+                match drag.key {
+                    Key::Queue(uid) => {
+                        // Songs may have come and gone during the drag; go by where it is now.
+                        let to = self
+                            .snapshot
+                            .queue
+                            .position_of(uid)
+                            .and_then(|from| reorder::destination(from, slot));
+                        if let Some(to) = to {
+                            self.send(PlayerCommand::Move { uid, to });
+                        }
+                        Task::none()
+                    }
+                    Key::Song(song) => match list {
+                        ListId::Page(page) => self.move_playlist_song(page, &song, from, slot),
+                        ListId::Queue => Task::none(),
+                    },
+                }
+            }
+        }
+    }
+
+    /// What a drag starting on row `index` of `list` moves, if that row can move now.
+    fn draggable(&self, list: ListId, index: usize) -> Option<(Key, String)> {
+        match list {
+            ListId::Queue => {
+                let item = self.snapshot.queue.get(index)?;
+                Some((Key::Queue(item.uid), item.song.title.clone()))
+            }
+            ListId::Page(page) => {
+                let Screen::Playlist(state) = &self.router.page(page)?.screen else {
+                    return None;
+                };
+                self.playlist_reorder(page, state)?
+                    .enabled
+                    .then(|| state.songs().get(index))
+                    .flatten()
+                    .map(|song| (Key::Song(song.id.clone()), song.title.clone()))
+            }
+        }
+    }
+
+    /// Whether a playlist page's songs can be dragged: the user's own regular playlist, on a
+    /// server that can reorder. `enabled` is false while the last move is being saved.
+    fn playlist_reorder(&self, page: PageId, state: &playlist::State) -> Option<reorder::Options> {
+        let editable = state
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.playlist.editable);
+        let supported = self
+            .library
+            .as_ref()
+            .is_some_and(|library| library.capabilities().reorder_playlists);
+        let list = ListId::Page(page);
+        (editable && supported).then(|| reorder::Options {
+            list,
+            enabled: !state.moving,
+            dragging: self.drag.as_ref().is_some_and(|drag| drag.list == list),
+        })
+    }
+
+    /// Show the move at once, then save it; a failure puts the server's order back.
+    fn move_playlist_song(
+        &mut self,
+        page: PageId,
+        song: &SongId,
+        from: usize,
+        slot: usize,
+    ) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        let Some(Screen::Playlist(state)) = self.router.page_mut(page).map(|page| &mut page.screen)
+        else {
+            return Task::none();
+        };
+        let Some(detail) = state.detail.as_mut().filter(|_| !state.moving) else {
+            return Task::none();
+        };
+        if detail.songs.get(from).map(|s| &s.id) != Some(song) {
+            return Task::none();
+        }
+        let Some(to) = reorder::destination(from, slot) else {
+            return Task::none();
+        };
+        reorder::move_item(&mut detail.songs, from, to);
+        state.moving = true;
+        let playlist = detail.playlist.id.clone();
+        let id = playlist.clone();
+        Task::perform(
+            async move {
+                library
+                    .move_in_playlist(&id, from, to)
+                    .await
+                    .map_err(|e| describe(&e))
+            },
+            move |result| {
+                Message::Playlist(PlaylistMessage::Moved {
+                    page,
+                    playlist: playlist.clone(),
+                    result,
+                })
+            },
+        )
+    }
+
     // --- Playlists ---
 
     fn load_playlists(&self) -> Task<Message> {
@@ -2200,6 +2392,25 @@ impl App {
                     self.toast(format!("Couldn't remove from the playlist: {error}"), true)
                 }
             },
+            PlaylistMessage::Moved {
+                page,
+                playlist,
+                result,
+            } => {
+                if let Some(Screen::Playlist(state)) =
+                    self.router.page_mut(page).map(|page| &mut page.screen)
+                {
+                    state.moving = false;
+                }
+                match result {
+                    // This page already shows the new order; others of the same playlist don't.
+                    Ok(()) => self.refresh_playlist(&playlist, Some(page)),
+                    Err(error) => {
+                        let toast = self.toast(format!("Couldn't move the song: {error}"), true);
+                        Task::batch([toast, self.playlist_changed(&playlist)])
+                    }
+                }
+            }
         }
     }
 
@@ -2214,6 +2425,11 @@ impl App {
     /// A playlist's songs changed: refresh the list (counts, covers) and its open pages, keeping
     /// what they show until the new songs arrive.
     fn playlist_changed(&mut self, id: &PlaylistId) -> Task<Message> {
+        self.refresh_playlist(id, None)
+    }
+
+    /// Reload the playlist list and the pages showing playlist `id`, except `except`.
+    fn refresh_playlist(&mut self, id: &PlaylistId, except: Option<PageId>) -> Task<Message> {
         let mut tasks = vec![self.load_playlists()];
         let Some(library) = self.library.clone() else {
             return Task::batch(tasks);
@@ -2221,6 +2437,7 @@ impl App {
         for page in self.router.pages_mut() {
             if let Screen::Playlist(state) = &page.screen
                 && &state.id == id
+                && Some(page.id) != except
             {
                 let (library, id, page) = (library.clone(), id.clone(), page.id);
                 tasks.push(Task::perform(
@@ -2519,6 +2736,7 @@ impl App {
             return Task::none();
         };
         match key.as_ref() {
+            keyboard::Key::Named(Named::Escape) if self.drag.is_some() => self.drag = None,
             keyboard::Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
             keyboard::Key::Named(Named::Escape) if self.dialog.is_some() => self.dialog = None,
             keyboard::Key::Named(Named::Space) if modifiers.is_empty() => {

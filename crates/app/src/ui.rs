@@ -15,6 +15,7 @@ use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
 use crate::lyrics;
 use crate::menu::Target;
+use crate::reorder::{self, ListId};
 use crate::router::Route;
 use crate::screens::settings::FormMessage;
 use crate::theme;
@@ -23,6 +24,10 @@ use crate::widgets::{self, artist_links, cover, icon_button};
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const QUEUE_WIDTH: f32 = 360.0;
 const QUEUE_ROW_HEIGHT: f32 = 56.0;
+/// Padding either side of the queue's rows.
+const QUEUE_INSET: f32 = 8.0;
+/// The queue list's scrollable, for auto-scrolling during a drag.
+pub const QUEUE_SCROLL: &str = "queue";
 
 pub fn sidebar(app: &App) -> Element<'_, Message> {
     let section = app.router.current_route().map(Route::section);
@@ -429,6 +434,10 @@ fn queue_list(app: &App) -> Element<'_, Message> {
     let queue = &app.snapshot.queue;
     let current = queue.current_index();
     let scroll = app.queue_scroll;
+    let dragging = app
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.list == ListId::Queue);
     responsive(move |size: Size| {
         let count = queue.len();
         let scroll =
@@ -503,11 +512,26 @@ fn queue_list(app: &App) -> Element<'_, Message> {
         }
         rows = rows.push(Space::new().height((count - last) as f32 * QUEUE_ROW_HEIGHT));
 
-        scrollable(container(rows).padding([0, 8]))
+        let list = scrollable(container(rows).padding([0.0, QUEUE_INSET]))
+            .id(QUEUE_SCROLL)
             .height(Fill)
             .style(theme::scrollbar)
-            .on_scroll(Message::QueueScrolled)
-            .into()
+            .on_scroll(Message::QueueScrolled);
+        reorder::zone(
+            list,
+            reorder::Options {
+                list: ListId::Queue,
+                enabled: true,
+                dragging,
+            },
+            reorder::Geometry {
+                scroll,
+                header: 0.0,
+                row_height: QUEUE_ROW_HEIGHT,
+                count,
+                inset: QUEUE_INSET,
+            },
+        )
     })
     .into()
 }

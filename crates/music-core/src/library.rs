@@ -27,6 +27,8 @@ pub struct LibraryCapabilities {
     pub rescan: bool,
     /// Album lists report a total count.
     pub album_totals: bool,
+    /// [`LibraryProvider::move_in_playlist`] works.
+    pub reorder_playlists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -177,6 +179,11 @@ pub trait LibraryProvider: Send + Sync + 'static {
     /// Take out the songs at these positions (0-based, as in [`PlaylistDetail::songs`]).
     async fn remove_from_playlist(&self, _id: &PlaylistId, _positions: &[usize]) -> Result<()> {
         Err(ProviderError::Unsupported("playlists"))
+    }
+    /// Move the song at `from` so it ends up at `to` (both 0-based; `to` counts the list
+    /// with the song taken out, so moving to the end is `len - 1`).
+    async fn move_in_playlist(&self, _id: &PlaylistId, _from: usize, _to: usize) -> Result<()> {
+        Err(ProviderError::Unsupported("reordering playlists"))
     }
     async fn delete_playlist(&self, _id: &PlaylistId) -> Result<()> {
         Err(ProviderError::Unsupported("playlists"))

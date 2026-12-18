@@ -433,3 +433,46 @@ async fn removal_sends_positions() {
         .collect();
     assert_eq!(removed, vec!["4", "0"]);
 }
+
+#[tokio::test]
+async fn moves_use_navidromes_one_based_positions() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    Mock::given(method("PUT"))
+        .and(path("/api/playlist/p1/tracks/3"))
+        .and(header("x-nd-authorization", "Bearer jwt-1"))
+        .and(wiremock::matchers::body_json(
+            serde_json::json!({ "insert_before": "1" }),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 3 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .move_in_playlist(&"p1".into(), 2, 0)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn refused_moves_report_navidromes_reason() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    Mock::given(method("PUT"))
+        .and(path("/api/playlist/smart/tracks/1"))
+        .respond_with(
+            ResponseTemplate::new(409).set_body_string("playlist tracks are not editable\n"),
+        )
+        .mount(&server)
+        .await;
+
+    let error = provider(&server)
+        .move_in_playlist(&"smart".into(), 0, 1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, ProviderError::Server { code: 409, message } if message == "playlist tracks are not editable"),
+        "{error:?}"
+    );
+}

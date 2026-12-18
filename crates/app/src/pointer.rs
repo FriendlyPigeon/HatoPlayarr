@@ -4,6 +4,8 @@
 //! can't tell where on screen it was clicked. This wraps the whole window instead: on a right
 //! press it reports the position *before* passing the press on, so the report arrives ahead of
 //! whatever the press opens (iced handles messages in the order they're published).
+//!
+//! It can also report every left release, as a fallback that ends a drag whose list went away.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
@@ -11,29 +13,34 @@ use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
 /// Wrap `content`; every right press anywhere in it publishes `on_press(position)` first.
+/// With `on_release`, every left release publishes it too, after `content` has seen the release.
 pub fn track<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
     on_press: fn(Point) -> Message,
+    on_release: Option<Message>,
 ) -> Element<'a, Message, Theme, Renderer>
 where
-    Message: 'a,
+    Message: Clone + 'a,
     Theme: 'a,
     Renderer: renderer::Renderer + 'a,
 {
-    Element::new(RightPresses {
+    Element::new(Tracker {
         content: content.into(),
         on_press,
+        on_release,
     })
 }
 
-struct RightPresses<'a, Message, Theme, Renderer> {
+struct Tracker<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_press: fn(Point) -> Message,
+    on_release: Option<Message>,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for RightPresses<'_, Message, Theme, Renderer>
+    for Tracker<'_, Message, Theme, Renderer>
 where
+    Message: Clone,
     Renderer: renderer::Renderer,
 {
     fn children(&self) -> Vec<Tree> {
@@ -97,6 +104,11 @@ where
             shell,
             viewport,
         );
+        if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event
+            && let Some(message) = &self.on_release
+        {
+            shell.publish(message.clone());
+        }
     }
 
     fn mouse_interaction(

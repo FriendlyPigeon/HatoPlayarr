@@ -232,6 +232,7 @@ impl LibraryProvider for NavidromeProvider {
             play_queue_sync: true,
             rescan: true,
             album_totals: true,
+            reorder_playlists: true,
         }
     }
 
@@ -542,6 +543,15 @@ impl LibraryProvider for NavidromeProvider {
                 .map(|i| ("songIndexToRemove", i.to_string())),
         );
         self.subsonic.call("updatePlaylist", &params).await
+    }
+
+    async fn move_in_playlist(&self, id: &PlaylistId, from: usize, to: usize) -> Result<()> {
+        // Subsonic can only append and remove; Navidrome's own API moves in place. Positions
+        // there are 1-based, and `insert_before` is the new position with the song taken out.
+        let body = serde_json::json!({ "insert_before": (to + 1).to_string() });
+        self.native
+            .put_json(&format!("playlist/{id}/tracks/{}", from + 1), &body)
+            .await
     }
 
     async fn delete_playlist(&self, id: &PlaylistId) -> Result<()> {

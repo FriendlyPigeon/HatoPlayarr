@@ -114,16 +114,42 @@ impl NativeClient {
         resource: &str,
         query: &[(&str, String)],
     ) -> Result<(T, Option<u32>)> {
+        let response = self
+            .send(resource, |http, url| http.get(url).query(query))
+            .await?;
+        let total = response
+            .headers()
+            .get("x-total-count")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let items = response
+            .json()
+            .await
+            .map_err(|e| ProviderError::Decode(format!("native {resource}: {e}")))?;
+        Ok((items, total))
+    }
+
+    /// PUT a JSON body to `/api/<resource>`, ignoring the response body.
+    pub async fn put_json(&self, resource: &str, body: &serde_json::Value) -> Result<()> {
+        self.send(resource, |http, url| http.put(url).json(body))
+            .await
+            .map(drop)
+    }
+
+    /// Send a request to `/api/<resource>` with the session token, logging in again once if
+    /// the token was rejected. Fails on any unsuccessful status.
+    async fn send(
+        &self,
+        resource: &str,
+        build: impl Fn(&reqwest::Client, Url) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let url = self.url(&format!("api/{resource}"))?;
         let mut retried = false;
         loop {
             let session = self.session().await?;
             tracing::debug!(resource, "navidrome native request");
-            let response = self
-                .http
-                .get(url.clone())
+            let response = build(&self.http, url.clone())
                 .header(AUTH_HEADER, format!("Bearer {}", session.token))
-                .query(query)
                 .send()
                 .await
                 .map_err(network_error)?;
@@ -137,24 +163,23 @@ impl NativeClient {
                 retried = true;
                 continue;
             }
-            if !response.status().is_success() {
+            let status = response.status();
+            if !status.is_success() {
+                // Navidrome explains refusals in a short plain-text body.
+                let reason = response.text().await.unwrap_or_default();
+                let reason = reason.trim();
                 return Err(ProviderError::Server {
-                    code: i64::from(response.status().as_u16()),
-                    message: format!("native API {resource} failed"),
+                    code: i64::from(status.as_u16()),
+                    message: if reason.is_empty() || reason.len() > 200 {
+                        format!("native API {resource} failed")
+                    } else {
+                        reason.to_owned()
+                    },
                 });
             }
 
             self.refresh_token(&response, session).await;
-            let total = response
-                .headers()
-                .get("x-total-count")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse().ok());
-            let items = response
-                .json()
-                .await
-                .map_err(|e| ProviderError::Decode(format!("native {resource}: {e}")))?;
-            return Ok((items, total));
+            return Ok(response);
         }
     }
 

@@ -11,6 +11,7 @@ mod menu;
 mod persist;
 mod player_bridge;
 mod pointer;
+mod reorder;
 mod router;
 mod screens;
 mod services;

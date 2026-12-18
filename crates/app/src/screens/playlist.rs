@@ -9,6 +9,7 @@ use crate::app::{Message, PageMessage, Placement, PlaylistMessage};
 use crate::format;
 use crate::icons::{Icon, icon};
 use crate::images::{self, ImageKey, Images};
+use crate::reorder;
 use crate::router::Page;
 use crate::source::SongSource;
 use crate::theme;
@@ -25,6 +26,8 @@ pub struct State {
     pub id: PlaylistId,
     pub detail: Option<PlaylistDetail>,
     pub error: Option<String>,
+    /// A drag-and-drop move is being saved; the next waits for it, so they land in order.
+    pub moving: bool,
 }
 
 impl State {
@@ -33,6 +36,7 @@ impl State {
             id,
             detail: None,
             error: None,
+            moving: false,
         }
     }
 
@@ -46,6 +50,7 @@ pub fn view<'a>(
     state: &'a State,
     images: &'a Images,
     playing: Option<&'a SongId>,
+    reorder: Option<reorder::Options>,
 ) -> Element<'a, Message> {
     let Some(detail) = &state.detail else {
         return match &state.error {
@@ -67,8 +72,7 @@ pub fn view<'a>(
     }
     virtual_list_with_header(
         id,
-        move || Some(header(id, detail, images)),
-        HEADER_HEIGHT,
+        (HEADER_HEIGHT, move || Some(header(id, detail, images))),
         detail.songs.len(),
         SONG_ROW_HEIGHT,
         page.scroll,
@@ -78,6 +82,7 @@ pub fn view<'a>(
                 .get(i)
                 .map(|song| song_row(images, id, i, song, playing == Some(&song.id)))
         },
+        reorder,
     )
 }
 

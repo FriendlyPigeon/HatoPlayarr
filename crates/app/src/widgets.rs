@@ -14,6 +14,7 @@ use crate::app::{Message, PageMessage, Placement};
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
+use crate::reorder;
 use crate::router::{PageId, Route};
 use crate::theme;
 
@@ -641,19 +642,19 @@ pub fn virtual_list<'a>(
     scroll: f32,
     item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
 ) -> Element<'a, Message> {
-    virtual_list_with_header(page, || None, 0.0, count, row_height, scroll, item)
+    virtual_list_with_header(page, (0.0, || None), count, row_height, scroll, item, None)
 }
 
-/// [`virtual_list`] under a header that scrolls away with the rows. The header is given exactly
-/// `header_height`, so where each row sits stays known.
+/// [`virtual_list`] under a header that scrolls away with the rows. The header (built by the
+/// function) is given exactly its height, so where each row sits stays known.
 pub fn virtual_list_with_header<'a>(
     page: PageId,
-    header: impl Fn() -> Option<Element<'a, Message>> + 'a,
-    header_height: f32,
+    (header_height, header): (f32, impl Fn() -> Option<Element<'a, Message>> + 'a),
     count: usize,
     row_height: f32,
     scroll: f32,
     item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
+    reorder: Option<reorder::Options>,
 ) -> Element<'a, Message> {
     responsive(move |size: Size| {
         let content_height = header_height + count as f32 * row_height;
@@ -685,12 +686,25 @@ pub fn virtual_list_with_header<'a>(
             );
         }
         rows = rows.push(Space::new().height((count - last) as f32 * row_height));
-        scrollable(container(rows).padding([0.0, PAGE_PADDING]).width(Fill))
+        let list = scrollable(container(rows).padding([0.0, PAGE_PADDING]).width(Fill))
             .id(MAIN_SCROLL)
             .height(Fill)
             .style(theme::scrollbar)
-            .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)))
-            .into()
+            .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)));
+        match reorder {
+            Some(options) => reorder::zone(
+                list,
+                options,
+                reorder::Geometry {
+                    scroll,
+                    header: header_height,
+                    row_height,
+                    count,
+                    inset: PAGE_PADDING,
+                },
+            ),
+            None => list.into(),
+        }
     })
     .into()
 }
