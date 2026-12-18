@@ -239,6 +239,8 @@ impl GridMetrics {
     /// Rows that intersect the viewport, plus overscan.
     pub fn visible_rows(&self, count: usize, scroll: f32, height: f32) -> Range<usize> {
         let rows = self.rows(count);
+        let content = rows as f32 * self.row_height + 2.0 * PAGE_PADDING;
+        let scroll = reachable_scroll(scroll, content, height);
         // `as usize` saturates, so absurd offsets can't overflow; clamp before adding overscan.
         let first =
             (((scroll - PAGE_PADDING).max(0.0) / self.row_height).floor() as usize).min(rows);
@@ -250,6 +252,14 @@ impl GridMetrics {
     pub fn last_visible_item(&self, count: usize, scroll: f32, height: f32) -> usize {
         (self.visible_rows(count, scroll, height).end * self.columns).min(count)
     }
+}
+
+/// The offset to window a virtualized list by: the last one its scrollable reported, clamped to
+/// how far the content can actually scroll. A scrollable reports nothing while its content fits,
+/// so after the content shrinks (a shorter queue, a taller window) the last report can point past
+/// the end, and windowing by it would draw only the empty space above the rows.
+pub fn reachable_scroll(scroll: f32, content_height: f32, viewport_height: f32) -> f32 {
+    scroll.clamp(0.0, (content_height - viewport_height).max(0.0))
 }
 
 /// A grid that only builds the cards on screen: thousands of albums scroll smoothly.
@@ -562,6 +572,7 @@ pub fn virtual_list<'a>(
     item: impl Fn(usize) -> Option<Element<'a, Message>> + 'a,
 ) -> Element<'a, Message> {
     responsive(move |size: Size| {
+        let scroll = reachable_scroll(scroll, count as f32 * row_height, size.height);
         let first = (((scroll - PAGE_PADDING).max(0.0) / row_height) as usize)
             .min(count)
             .saturating_sub(8);
@@ -619,5 +630,16 @@ mod tests {
         assert!(middle.start >= 297 && middle.end <= 310, "{middle:?}");
         let end = metrics.visible_rows(count, f32::MAX / 2.0, 800.0);
         assert_eq!(end.end, metrics.rows(count));
+    }
+
+    #[test]
+    fn stale_scroll_past_the_content_still_shows_rows() {
+        // Scrolled far down, then the content shrank to fit: no new offset gets reported.
+        let metrics = GridMetrics::for_width(1000.0);
+        assert_eq!(metrics.visible_rows(20, 5000.0, 1200.0), 0..4);
+        // Still taller than the window: window from the furthest reachable offset.
+        assert_eq!(reachable_scroll(5000.0, 30.0 * 56.0, 800.0), 880.0);
+        assert_eq!(reachable_scroll(5000.0, 5.0 * 56.0, 800.0), 0.0);
+        assert_eq!(reachable_scroll(300.0, 30.0 * 56.0, 800.0), 300.0);
     }
 }

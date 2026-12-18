@@ -368,6 +368,8 @@ fn queue_list(app: &App) -> Element<'_, Message> {
     let scroll = app.queue_scroll;
     responsive(move |size: Size| {
         let count = queue.len();
+        let scroll =
+            widgets::reachable_scroll(scroll, count as f32 * QUEUE_ROW_HEIGHT, size.height);
         let first = ((scroll / QUEUE_ROW_HEIGHT).floor() as usize).saturating_sub(4);
         let last = (((scroll + size.height) / QUEUE_ROW_HEIGHT).ceil() as usize + 4).min(count);
         let first = first.min(last);
