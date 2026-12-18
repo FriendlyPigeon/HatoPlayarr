@@ -88,13 +88,7 @@ async fn main() -> Result<()> {
                     item.song.title,
                     item.song.artist_line()
                 ),
-                PlayerEvent::AutoDjAdded { count, suggestions } => {
-                    println!("Auto DJ added {count} songs");
-                    if !suggestions.is_empty() {
-                        let names: Vec<_> = suggestions.iter().map(|a| a.name.as_str()).collect();
-                        println!("  not in library: {}", names.join(", "));
-                    }
-                }
+                PlayerEvent::AutoDjAdded { count } => println!("Auto DJ added {count} songs"),
                 PlayerEvent::Error(error) => eprintln!("error: {error}"),
                 _ => {}
             }

@@ -1,6 +1,6 @@
 //! Application state, messages and the top-level update/view.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use iced::widget::operation::{focus, scroll_by, scroll_to};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{Stack, column, container, row};
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
+use music_core::text::normalize_name;
 use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
     DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid,
@@ -46,12 +47,12 @@ use crate::screens::{
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{NavidromeSettings, Paths, Settings};
 use crate::source::{self, Added, SongSource};
+use crate::suggestions::{self, Suggestions};
 use crate::theme;
 use crate::ui;
 use crate::widgets::{self, MAIN_SCROLL};
 
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_SUGGESTIONS: usize = 50;
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
 /// How often to look for finished imports (to rescan the library).
@@ -78,6 +79,13 @@ pub enum Message {
     Connected(Result<Connection, String>),
     LidarrConnected(Result<LidarrConnection, String>),
     LibraryArtistsLoaded(Result<Vec<Artist>, String>),
+    /// Similar artists for the Suggestions tab, for the artist with this MBID.
+    SuggestionsLoaded(Mbid, Result<Vec<SimilarArtist>, String>),
+    /// Lidarr's search for an artist's MusicBrainz ID by (normalized) name finished.
+    ArtistMbidFound {
+        name: String,
+        result: Result<Option<Mbid>, String>,
+    },
     Settings(FormMessage),
 
     /// Request music through the acquisition provider.
@@ -285,7 +293,11 @@ pub struct App {
     pub queue_scroll: f32,
     pub toasts: Vec<Toast>,
     next_toast: u64,
-    pub suggestions: Vec<SimilarArtist>,
+    /// Artists similar to the playing one that aren't in the library (the queue panel's tab).
+    pub suggestions: Option<Suggestions>,
+    /// MusicBrainz IDs Lidarr found by artist name (normalized) for artists the library has none
+    /// for; `None` when it found no single match.
+    artist_mbids: HashMap<String, Option<Mbid>>,
 
     pub lidarr: Option<LidarrConnection>,
     similarity: Option<Arc<dyn SimilarityProvider>>,
@@ -359,7 +371,8 @@ impl App {
             queue_scroll: 0.0,
             toasts: Vec::new(),
             next_toast: 0,
-            suggestions: Vec::new(),
+            suggestions: None,
+            artist_mbids: HashMap::new(),
             lidarr: None,
             similarity: None,
             online_lyrics: None,
@@ -565,8 +578,43 @@ impl App {
                     Ok(artists) => self.library_artists = LibraryArtists::new(&artists),
                     Err(error) => tracing::warn!(%error, "couldn't list library artists"),
                 }
+                // The playing artist may only now have a MusicBrainz ID to look up.
+                self.refresh_suggestions(false)
+            }
+            Message::SuggestionsLoaded(mbid, result) => {
+                if let Some(open) = &mut self.suggestions
+                    && open.mbid.as_ref() == Some(&mbid)
+                {
+                    open.status = match result {
+                        Ok(similar) => suggestions::Status::Loaded(similar),
+                        Err(error) => suggestions::Status::Failed(error),
+                    };
+                }
                 Task::none()
             }
+            Message::ArtistMbidFound { name, result } => match result {
+                Ok(mbid) => {
+                    self.artist_mbids.insert(name.clone(), mbid);
+                    let still_playing = self
+                        .suggestions
+                        .as_ref()
+                        .is_some_and(|open| normalize_name(&open.artist) == name);
+                    if still_playing {
+                        self.refresh_suggestions(true)
+                    } else {
+                        Task::none()
+                    }
+                }
+                Err(error) => {
+                    // Not remembered, so the next song by them tries again.
+                    if let Some(open) = &mut self.suggestions
+                        && normalize_name(&open.artist) == name
+                    {
+                        open.status = suggestions::Status::Failed(error);
+                    }
+                    Task::none()
+                }
+            },
             Message::Settings(message) => self.update_settings(message),
 
             Message::Acquire(action) => self.acquire(action),
@@ -1121,12 +1169,33 @@ impl App {
                 Task::none()
             }
             (PageMessage::RemoteLoaded(result), Screen::Artist(state)) => {
+                // With no MusicBrainz ID from the library, Lidarr's match (found by name) is the
+                // artist to show similar artists for.
+                let library_name = state
+                    .artist
+                    .as_ref()
+                    .filter(|artist| artist.mbid.is_none())
+                    .map(|artist| normalize_name(&artist.name));
+                let found = match (&result, library_name) {
+                    (Ok(data), Some(name)) => {
+                        let mbid = data.artist.as_ref().map(|artist| artist.mbid.clone());
+                        self.artist_mbids.insert(name, mbid.clone());
+                        mbid.and_then(suggestions::usable)
+                    }
+                    _ => None,
+                };
                 state.remote = match result {
                     Ok(data) => Section::Loaded(data),
                     Err(error) => Section::Failed(error),
                 };
                 state.refresh_missing();
-                Task::none()
+                match (found, self.similarity.clone()) {
+                    (Some(mbid), Some(similarity)) if state.similar.is_none() => {
+                        state.similar = Some(Vec::new());
+                        similar_for_page(similarity, mbid, id)
+                    }
+                    _ => Task::none(),
+                }
             }
             (PageMessage::RemoteLoaded(result), Screen::RemoteArtist(state)) => {
                 // A failed refresh keeps what was already shown.
@@ -1309,7 +1378,7 @@ impl App {
         }
         // Every ID from the old server is meaningless now.
         self.images.clear();
-        self.suggestions.clear();
+        self.suggestions = None;
         self.library_artists = LibraryArtists::default();
         self.playlists = None;
         self.playlists_error = None;
@@ -1439,7 +1508,7 @@ impl App {
                 self.settings.discovery.listenbrainz = on;
                 self.similarity = services::similarity(on);
                 self.send(PlayerCommand::SetSimilarity(self.similarity.clone()));
-                self.save_settings()
+                Task::batch([self.save_settings(), self.refresh_suggestions(true)])
             }
             FormMessage::LrcLib(on) => {
                 self.settings.lyrics.lrclib = on;
@@ -1528,17 +1597,7 @@ impl App {
         };
         let to_page = move |message: PageMessage| Message::Page(id, message);
         let mut tasks = Vec::new();
-        let similar_task = |similarity: Arc<dyn SimilarityProvider>, mbid: Mbid| {
-            Task::perform(
-                async move {
-                    similarity
-                        .similar_artists(&mbid, SIMILAR_ARTISTS)
-                        .await
-                        .map_err(|e| describe(&e))
-                },
-                move |result| to_page(PageMessage::SimilarLoaded(result)),
-            )
-        };
+        let similar_task = |similarity, mbid| similar_for_page(similarity, mbid, id);
         let wants = |section: &Section| force || matches!(section, Section::Idle);
         match &mut page.screen {
             Screen::Artist(state) => {
@@ -1783,7 +1842,9 @@ impl App {
         let save = self.save_settings();
         let prime = self.check_imports();
         let refresh = self.refresh_acquisition();
-        Task::batch([save, prime, refresh])
+        // Lidarr can now find MusicBrainz IDs the library lacks.
+        let suggestions = self.refresh_suggestions(true);
+        Task::batch([save, prime, refresh, suggestions])
     }
 
     fn load_library_artists(&mut self) -> Task<Message> {
@@ -1883,11 +1944,88 @@ impl App {
 
     /// The side panel opened or switched tabs.
     fn panel_changed(&mut self) -> Task<Message> {
+        let suggestions = self.refresh_suggestions(false);
         if !self.lyrics_visible() {
-            return Task::none();
+            return suggestions;
         }
         self.lyrics.view_created(Instant::now());
-        self.refresh_lyrics()
+        Task::batch([suggestions, self.refresh_lyrics()])
+    }
+
+    /// While the queue panel is open, look up artists similar to the one playing, unless they
+    /// are already there for that artist. `force` looks again anyway (the setting changed).
+    fn refresh_suggestions(&mut self, force: bool) -> Task<Message> {
+        if !self.queue_open {
+            return Task::none();
+        }
+        let seed = self
+            .snapshot
+            .current()
+            .and_then(|item| suggestions::seed(&item.song, &self.library_artists));
+        let Some((artist, library_mbid)) = seed else {
+            self.suggestions = None;
+            return Task::none();
+        };
+        // Without an ID from the library, one Lidarr found by the artist's name.
+        let key = normalize_name(&artist);
+        let searched = self.artist_mbids.get(&key);
+        let mbid = library_mbid.or_else(|| searched.cloned().flatten());
+        let unchanged = self.suggestions.as_ref().is_some_and(|open| {
+            open.artist == artist
+                && open.mbid == mbid
+                && !matches!(open.status, suggestions::Status::Failed(_))
+        });
+        if unchanged && !force {
+            return Task::none();
+        }
+
+        enum Next {
+            Similar(Arc<dyn SimilarityProvider>, Mbid),
+            FindMbid(Arc<dyn AcquisitionProvider>),
+            Show(suggestions::Status),
+        }
+        let next = match (self.similarity.clone(), mbid.clone(), self.acquisition()) {
+            (None, ..) => Next::Show(suggestions::Status::Off),
+            (Some(similarity), Some(mbid), _) => Next::Similar(similarity, mbid),
+            (Some(_), None, Some(acquisition)) if searched.is_none() => Next::FindMbid(acquisition),
+            (Some(_), None, acquisition) => Next::Show(suggestions::Status::NoMbid {
+                searched: acquisition.is_some(),
+            }),
+        };
+        let status = match &next {
+            Next::Show(status) => status.clone(),
+            Next::Similar(..) | Next::FindMbid(_) => suggestions::Status::Loading,
+        };
+        self.suggestions = Some(Suggestions {
+            artist: artist.clone(),
+            mbid,
+            status,
+        });
+        match next {
+            Next::Show(_) => Task::none(),
+            Next::Similar(similarity, mbid) => Task::perform(
+                {
+                    let mbid = mbid.clone();
+                    async move {
+                        similarity
+                            .similar_artists(&mbid, SIMILAR_ARTISTS)
+                            .await
+                            .map_err(|e| describe(&e))
+                    }
+                },
+                move |result| Message::SuggestionsLoaded(mbid.clone(), result),
+            ),
+            Next::FindMbid(acquisition) => Task::perform(
+                async move {
+                    let found = discovery::find_artist_mbid(&artist, acquisition.as_ref()).await;
+                    let result = found
+                        .map(|mbid| mbid.and_then(suggestions::usable))
+                        .map_err(|e| describe(&e));
+                    (key, result)
+                },
+                |(name, result)| Message::ArtistMbidFound { name, result },
+            ),
+        }
     }
 
     /// While the lyrics show, look up the current song's and follow along.
@@ -2576,13 +2714,17 @@ impl App {
                 self.position_at = Instant::now();
                 self.duration = snapshot.duration;
                 self.snapshot = snapshot;
-                let (cover, lyrics) = if track_changed {
-                    (self.track_cover(), self.refresh_lyrics())
+                let (cover, lyrics, suggestions) = if track_changed {
+                    (
+                        self.track_cover(),
+                        self.refresh_lyrics(),
+                        self.refresh_suggestions(false),
+                    )
                 } else {
-                    (Task::none(), self.sync_lyrics())
+                    (Task::none(), self.sync_lyrics(), Task::none())
                 };
                 self.update_mpris();
-                return Task::batch([cover, lyrics]);
+                return Task::batch([cover, lyrics, suggestions]);
             }
             PlayerEvent::Position { position, duration } => {
                 self.position = position;
@@ -2593,22 +2735,7 @@ impl App {
                 return self.sync_lyrics();
             }
             PlayerEvent::TrackChanged(_) => {}
-            PlayerEvent::AutoDjAdded { suggestions, .. } => {
-                // Newest batch first; within a batch, most similar first.
-                let mut fresh: Vec<SimilarArtist> = Vec::new();
-                for artist in suggestions {
-                    let known = self
-                        .suggestions
-                        .iter()
-                        .chain(&fresh)
-                        .any(|s| s.mbid == artist.mbid || s.name == artist.name);
-                    if !known {
-                        fresh.push(artist);
-                    }
-                }
-                self.suggestions.splice(0..0, fresh);
-                self.suggestions.truncate(MAX_SUGGESTIONS);
-            }
+            PlayerEvent::AutoDjAdded { .. } => {}
             PlayerEvent::Error(error) => return self.toast(error, true),
         }
         Task::none()
@@ -2831,6 +2958,23 @@ async fn with_discography(
         artist,
         discography,
     })
+}
+
+/// Similar artists for an artist page.
+fn similar_for_page(
+    similarity: Arc<dyn SimilarityProvider>,
+    mbid: Mbid,
+    page: PageId,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            similarity
+                .similar_artists(&mbid, SIMILAR_ARTISTS)
+                .await
+                .map_err(|e| describe(&e))
+        },
+        move |result| Message::Page(page, PageMessage::SimilarLoaded(result)),
+    )
 }
 
 #[cfg(test)]

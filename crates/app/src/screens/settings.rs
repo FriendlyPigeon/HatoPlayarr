@@ -219,8 +219,8 @@ pub fn view<'a>(
     let auto_dj = card(
         "Auto DJ",
         "Keeps the music going: when the queue is about to run out, adds songs from your \
-         library that fit what's playing. Similar artists you don't have yet show up as \
-         suggestions instead; nothing is ever downloaded automatically.",
+         library that fit what's playing. It only picks from your library; nothing is ever \
+         downloaded automatically.",
         column![
             setting(
                 "Enabled",
@@ -263,8 +263,9 @@ pub fn view<'a>(
     let lidarr_card = lidarr_card(form, settings, lidarr);
     let discovery = card(
         "Discovery",
-        "Similar artists come from ListenBrainz (listenbrainz.org). Used for Auto DJ and the \
-         \"similar artists you don't have\" suggestions; only artist IDs are sent.",
+        "Similar artists come from ListenBrainz (listenbrainz.org). Used for Auto DJ, artist \
+         pages and the queue panel's Suggestions (artists similar to what's playing that you \
+         don't have); only artist IDs are sent.",
         setting(
             "Use ListenBrainz for similar artists",
             toggler(settings.discovery.listenbrainz)

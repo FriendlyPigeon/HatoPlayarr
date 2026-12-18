@@ -6,11 +6,11 @@
 //! only an exact normalized name match counts.
 
 use std::borrow::Borrow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use music_core::text::normalize_name;
 use music_core::{
-    AcquisitionProvider, Album, Artist, ImportedItem, LibraryProvider, Mbid, RemoteAlbum,
+    AcquisitionProvider, Album, Artist, ArtistId, ImportedItem, LibraryProvider, Mbid, RemoteAlbum,
     RemoteArtist, Result, SimilarArtist, SimilarityProvider,
 };
 
@@ -91,7 +91,7 @@ pub fn group_by_release_type<T: Borrow<RemoteAlbum>>(
 }
 
 /// The acquisition provider's view of a library artist. Uses the MBID when there is one;
-/// otherwise searches by name and accepts only an exact normalized match.
+/// otherwise searches by name and takes the match [`pick_by_name`] allows.
 pub async fn resolve_artist(
     artist: &Artist,
     acquisition: &dyn AcquisitionProvider,
@@ -99,28 +99,48 @@ pub async fn resolve_artist(
     if let Some(mbid) = &artist.mbid {
         return acquisition.artist(mbid).await;
     }
-    let wanted = normalize_name(&artist.name);
-    if wanted.is_empty() {
+    if normalize_name(&artist.name).is_empty() {
         return Ok(None);
     }
-    let mut matches = acquisition
-        .search_artists(&artist.name)
-        .await?
-        .into_iter()
-        .filter(|candidate| normalize_name(&candidate.name) == wanted);
-    let first = matches.next();
-    // Two artists with the same name: ambiguous, so don't guess.
-    if matches.next().is_some() {
-        return Ok(None);
-    }
-    Ok(first)
+    let found = acquisition.search_artists(&artist.name).await?;
+    Ok(pick_by_name(found, &artist.name))
 }
 
-/// Names and MBIDs of library artists, for "is this artist in my library?" checks.
+/// The MusicBrainz ID of the artist called `name`, for when the library has none: the
+/// acquisition provider's search covers all of MusicBrainz, not only the artists it manages.
+pub async fn find_artist_mbid(
+    name: &str,
+    acquisition: &dyn AcquisitionProvider,
+) -> Result<Option<Mbid>> {
+    if normalize_name(name).is_empty() {
+        return Ok(None);
+    }
+    let found = acquisition.search_artists(name).await?;
+    Ok(pick_by_name(found, name).map(|artist| artist.mbid))
+}
+
+/// The search result that is the artist called `name`: the only exact (normalized) name match,
+/// or, when several artists share the name, the only one the provider manages. Anything else is
+/// ambiguous, so it's `None` rather than a guess.
+pub fn pick_by_name(found: Vec<RemoteArtist>, name: &str) -> Option<RemoteArtist> {
+    let wanted = normalize_name(name);
+    let mut named: Vec<RemoteArtist> = found
+        .into_iter()
+        .filter(|candidate| !wanted.is_empty() && normalize_name(&candidate.name) == wanted)
+        .collect();
+    if named.len() > 1 {
+        named.retain(|candidate| candidate.tracked.is_some());
+    }
+    if named.len() == 1 { named.pop() } else { None }
+}
+
+/// Names and MBIDs of library artists, for "is this artist in my library?" checks, and the
+/// MBIDs of library artist IDs.
 #[derive(Debug, Default, Clone)]
 pub struct LibraryArtists {
     mbids: HashSet<Mbid>,
     names: HashSet<String>,
+    mbid_by_id: HashMap<ArtistId, Mbid>,
 }
 
 impl LibraryArtists {
@@ -128,7 +148,16 @@ impl LibraryArtists {
         Self {
             mbids: artists.iter().filter_map(|a| a.mbid.clone()).collect(),
             names: artists.iter().map(|a| normalize_name(&a.name)).collect(),
+            mbid_by_id: artists
+                .iter()
+                .filter_map(|a| Some((a.id.clone(), a.mbid.clone()?)))
+                .collect(),
         }
+    }
+
+    /// The MusicBrainz ID of a library artist, if it has one.
+    pub fn mbid_of(&self, id: &ArtistId) -> Option<&Mbid> {
+        self.mbid_by_id.get(id)
     }
 
     pub fn contains(&self, mbid: &Mbid, name: &str) -> bool {
@@ -222,7 +251,48 @@ impl ImportWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use music_core::{AlbumAcquisitionState, AlbumId, ArtistId};
+    use music_core::{AlbumAcquisitionState, AlbumId, ArtistId, TrackedArtist};
+
+    fn found(name: &str, mbid: &str, managed: bool) -> RemoteArtist {
+        RemoteArtist {
+            mbid: Mbid::new(mbid),
+            name: name.into(),
+            disambiguation: None,
+            overview: None,
+            image_url: None,
+            tracked: managed.then(|| TrackedArtist {
+                provider_id: "7".into(),
+                monitored: true,
+                album_count: None,
+                track_file_count: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn names_pick_one_artist_or_none() {
+        let pick = |list: Vec<RemoteArtist>, name: &str| {
+            pick_by_name(list, name).map(|artist| artist.mbid.as_str().to_owned())
+        };
+        // Case and punctuation don't matter; partial matches don't count.
+        let list = vec![
+            found("Arm's Length", "a", false),
+            found("Arms Race", "b", false),
+        ];
+        assert_eq!(pick(list, "arm’s length").as_deref(), Some("a"));
+        assert_eq!(
+            pick(vec![found("Arms Race", "b", false)], "Arm's Length"),
+            None
+        );
+
+        // Two artists share the name: the one Lidarr manages, or none.
+        let twins =
+            |managed: bool| vec![found("Mirage", "x", false), found("Mirage", "y", managed)];
+        assert_eq!(pick(twins(true), "Mirage").as_deref(), Some("y"));
+        assert_eq!(pick(twins(false), "Mirage"), None);
+
+        assert_eq!(pick(vec![found("", "z", false)], ""), None);
+    }
 
     fn library_album(name: &str, year: Option<i32>, mbid: Option<&str>) -> Album {
         Album {

@@ -2,15 +2,14 @@
 //!
 //! A port of Feishin's Auto DJ tiers, plus one new tier: artists similar to the current one
 //! (from a [`SimilarityProvider`] such as ListenBrainz) that are also in the library. That tier
-//! needs no Last.fm key. Similar artists *not* in the library come back as suggestions for the
-//! UI; Auto DJ never requests music itself.
+//! needs no Last.fm key. Auto DJ only ever picks from the library; it never requests music.
 
 use std::collections::{HashMap, HashSet};
 
 use music_core::text::normalize_name;
 use music_core::{
-    AlbumId, Artist, ArtistId, LibraryProvider, Mbid, RandomSongsQuery, SimilarArtist,
-    SimilarityProvider, Song, SongId,
+    AlbumId, Artist, ArtistId, LibraryProvider, Mbid, RandomSongsQuery, SimilarityProvider, Song,
+    SongId,
 };
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -138,13 +137,10 @@ pub struct AutoDjRequest {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AutoDjOutcome {
     pub songs: Vec<Song>,
-    /// Similar artists that aren't in the library, most similar first.
-    pub suggestions: Vec<SimilarArtist>,
     /// How many songs each tier contributed, for logging.
     pub tiers: Vec<(&'static str, usize)>,
 }
 
-const SUGGESTION_LIMIT: usize = 12;
 /// Similar artists considered per run, and how many of those to sample songs from.
 const SIMILAR_ARTIST_POOL: usize = 15;
 const SIMILAR_ARTISTS_SAMPLED: usize = 5;
@@ -231,7 +227,6 @@ async fn collect_songs(
     wanted: usize,
 ) -> AutoDjOutcome {
     let seed = &request.seed;
-    let mut suggestions = Vec::new();
     let mut picker = Picker {
         wanted,
         selected: Vec::new(),
@@ -255,7 +250,7 @@ async fn collect_songs(
         ) {
             picker.offer("random", songs, wanted);
         }
-        return finish(picker, suggestions);
+        return finish(picker);
     }
 
     let mut tried_similar = false;
@@ -270,12 +265,11 @@ async fn collect_songs(
             picker.offer("similar songs", songs, wanted);
         }
         if settings.only_similar && !picker.is_empty() {
-            return finish(picker, suggestions);
+            return finish(picker);
         }
     }
 
-    // 2. Similar artists from outside the library: the ones we own feed the queue, the
-    //    ones we don't become suggestions.
+    // 2. Artists similar to the seed's (from outside the library) that the library has.
     if picker.remaining() > 0
         && let Some(similarity) = similarity
         && let Some(seed_mbid) = seed_artist_mbid(seed, artists)
@@ -287,14 +281,10 @@ async fn collect_songs(
         )
         .unwrap_or_default();
 
-        let mut owned = Vec::new();
-        for artist in similar {
-            match artists.find(&artist.mbid, &artist.name) {
-                Some(id) => owned.push(id.clone()),
-                None if suggestions.len() < SUGGESTION_LIMIT => suggestions.push(artist),
-                None => {}
-            }
-        }
+        let mut owned: Vec<ArtistId> = similar
+            .iter()
+            .filter_map(|artist| artists.find(&artist.mbid, &artist.name).cloned())
+            .collect();
         owned.truncate(SIMILAR_ARTIST_POOL);
         owned.shuffle(&mut rand::rng());
 
@@ -307,7 +297,7 @@ async fn collect_songs(
         let max = picker.remaining();
         picker.offer("similar artists", pool, max);
         if settings.only_similar && !picker.is_empty() {
-            return finish(picker, suggestions);
+            return finish(picker);
         }
     }
 
@@ -329,7 +319,7 @@ async fn collect_songs(
             picker.offer("genre", songs, max);
         }
         if settings.only_similar && !picker.is_empty() {
-            return finish(picker, suggestions);
+            return finish(picker);
         }
     }
 
@@ -342,7 +332,7 @@ async fn collect_songs(
             picker.offer("artist", songs, max);
         }
         if settings.only_similar && !picker.is_empty() {
-            return finish(picker, suggestions);
+            return finish(picker);
         }
     }
 
@@ -354,13 +344,12 @@ async fn collect_songs(
         picker.offer("random", songs, max);
     }
 
-    finish(picker, suggestions)
+    finish(picker)
 }
 
-fn finish(picker: Picker<'_>, suggestions: Vec<SimilarArtist>) -> AutoDjOutcome {
+fn finish(picker: Picker<'_>) -> AutoDjOutcome {
     AutoDjOutcome {
         songs: picker.selected,
-        suggestions,
         tiers: picker.tiers,
     }
 }
@@ -403,7 +392,6 @@ async fn collect_albums(
     }
     AutoDjOutcome {
         songs,
-        suggestions: candidates.suggestions,
         tiers: vec![("albums", album_ids.len())],
     }
 }
@@ -440,6 +428,7 @@ pub fn spread_artists(songs: &mut Vec<Song>, previous_artist: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use music_core::SimilarArtist;
     use music_core::memory::MemoryLibrary;
 
     struct FixedSimilarity(Vec<SimilarArtist>);
@@ -512,7 +501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn similar_artists_in_library_feed_queue_and_others_become_suggestions() {
+    async fn similar_artists_in_library_feed_the_queue() {
         let library = MemoryLibrary::generate(4, 2, 5, &["Rock"]);
         let index = LibraryArtistIndex::new(&library.artists);
         let similarity = FixedSimilarity(vec![
@@ -541,12 +530,6 @@ mod tests {
             "only similar artists: {:?}",
             outcome.songs.iter().map(artist_of).collect::<Vec<_>>()
         );
-        let suggested: Vec<_> = outcome
-            .suggestions
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect();
-        assert_eq!(suggested, ["Not In Library"]);
     }
 
     #[tokio::test]

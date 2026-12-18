@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode};
-use music_core::{LibraryProvider, SimilarArtist, SimilarityProvider, Song, SongId, StreamOptions};
+use music_core::{LibraryProvider, SimilarityProvider, Song, SongId, StreamOptions};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
@@ -58,10 +58,9 @@ pub enum PlayerEvent {
     },
     /// A different item became current (for scrobbling displays, MPRIS, notifications).
     TrackChanged(Option<Box<QueueItem>>),
-    /// Auto DJ added songs and found similar artists that aren't in the library.
+    /// Auto DJ added this many songs.
     AutoDjAdded {
         count: usize,
-        suggestions: Vec<SimilarArtist>,
     },
     Error(String),
 }
@@ -571,7 +570,7 @@ impl Controller {
         if let Some(index) = built_index {
             self.artist_index = Some((Instant::now(), index));
         }
-        tracing::info!(tiers = ?outcome.tiers, suggestions = outcome.suggestions.len(), "auto dj");
+        tracing::info!(tiers = ?outcome.tiers, "auto dj");
         // The user may have turned it off or cleared the queue meanwhile.
         if !self.auto_dj.enabled || self.queue.position_of(seed).is_none() {
             return;
@@ -581,10 +580,7 @@ impl Controller {
             self.queue.add_last(outcome.songs, Origin::AutoDj);
             self.after_queue_edit();
         }
-        self.send(PlayerEvent::AutoDjAdded {
-            count,
-            suggestions: outcome.suggestions,
-        });
+        self.send(PlayerEvent::AutoDjAdded { count });
     }
 
     /// Load the current queue item into the engine.

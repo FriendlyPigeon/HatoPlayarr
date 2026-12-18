@@ -17,6 +17,7 @@ mod screens;
 mod services;
 mod settings;
 mod source;
+mod suggestions;
 mod theme;
 mod ui;
 mod widgets;

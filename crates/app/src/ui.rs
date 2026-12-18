@@ -18,6 +18,7 @@ use crate::menu::Target;
 use crate::reorder::{self, ListId};
 use crate::router::Route;
 use crate::screens::settings::FormMessage;
+use crate::suggestions::Status;
 use crate::theme;
 use crate::widgets::{self, artist_links, cover, icon_button};
 
@@ -349,10 +350,7 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
 
     let tabs = row![
         tab("Queue".into(), QueueTab::Queue),
-        tab(
-            format!("Suggestions · {}", app.suggestions.len()),
-            QueueTab::Suggestions
-        ),
+        tab(suggestions_label(app), QueueTab::Suggestions),
         tab("Lyrics".into(), QueueTab::Lyrics),
     ]
     .spacing(4);
@@ -537,27 +535,55 @@ fn queue_list(app: &App) -> Element<'_, Message> {
 }
 
 fn suggestions(app: &App) -> Element<'_, Message> {
-    if app.suggestions.is_empty() {
-        return widgets::empty(
-            "When Auto DJ finds similar artists that aren't in your library, they show up here.",
-        );
+    let Some(open) = &app.suggestions else {
+        return widgets::empty("Play something to see similar artists you don't have yet.");
+    };
+    let artist = &open.artist;
+    let note = match &open.status {
+        Status::Off => Some(format!(
+            "Turn on ListenBrainz in Settings to see artists similar to {artist} that you don't \
+             have yet."
+        )),
+        Status::NoMbid { searched: true } => Some(format!(
+            "Couldn't identify {artist} on MusicBrainz: your library has no ID for them, and \
+             Lidarr's search found no single artist with that name."
+        )),
+        Status::NoMbid { searched: false } => Some(format!(
+            "{artist} has no MusicBrainz ID in your library, so similar artists can't be looked \
+             up. With Lidarr connected in Settings, the app can find it by name."
+        )),
+        Status::Loading => Some(format!("Looking up artists similar to {artist}…")),
+        Status::Failed(error) => Some(format!(
+            "Couldn't look up artists similar to {artist}: {error}"
+        )),
+        Status::Loaded(similar) if similar.is_empty() => Some(format!(
+            "ListenBrainz doesn't know any artists similar to {artist}."
+        )),
+        Status::Loaded(_) => None,
+    };
+    let missing: Vec<_> = open.missing(&app.library_artists).collect();
+    let note = note.or_else(|| {
+        missing.is_empty().then(|| {
+            format!("You already have every artist ListenBrainz lists as similar to {artist}.")
+        })
+    });
+    if let Some(note) = note {
+        return container(text(note).color(theme::MUTED).center())
+            .padding(24)
+            .center(Fill)
+            .into();
     }
     let connected = app.lidarr.is_some();
-    let mut list = column![
-        container(
-            text(if connected {
-                "Similar artists Auto DJ found that aren't in your library."
-            } else {
-                "Similar artists Auto DJ found that aren't in your library. Connect Lidarr in \
-                 Settings to add them."
-            })
-            .size(12)
-            .color(theme::MUTED)
+    let caption = if connected {
+        format!("Similar to {artist} and not in your library.")
+    } else {
+        format!(
+            "Similar to {artist} and not in your library. Connect Lidarr in Settings to add them."
         )
-        .padding([4, 12])
-    ]
-    .spacing(2);
-    for artist in &app.suggestions {
+    };
+    let mut list =
+        column![container(text(caption).size(12).color(theme::MUTED)).padding([4, 12])].spacing(2);
+    for artist in missing {
         let mut entry = row![
             button(
                 row![
@@ -636,4 +662,17 @@ fn toast_view(toast: &Toast) -> Element<'_, Message> {
     .max_width(420)
     .style(theme::toast(toast.error))
     .into()
+}
+
+/// "Suggestions", with how many there are once they're in.
+fn suggestions_label(app: &App) -> String {
+    let count = app
+        .suggestions
+        .as_ref()
+        .map_or(0, |open| open.missing(&app.library_artists).count());
+    if count == 0 {
+        "Suggestions".into()
+    } else {
+        format!("Suggestions · {count}")
+    }
 }
