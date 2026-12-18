@@ -263,11 +263,11 @@ pub fn view<'a>(
     let lidarr_card = lidarr_card(form, settings, lidarr);
     let discovery = card(
         "Discovery",
-        "Similar artists come from ListenBrainz (listenbrainz.org). Used for Auto DJ, artist \
-         pages and the queue panel's Suggestions (artists similar to what's playing that you \
-         don't have); only artist IDs are sent.",
+        "Similar artists, genres and discographies come from ListenBrainz (listenbrainz.org). \
+         Used for Auto DJ, artist pages and the queue panel's Suggestions (artists similar to \
+         what's playing that you don't have); only artist IDs are sent.",
         setting(
-            "Use ListenBrainz for similar artists",
+            "Use ListenBrainz for similar artists and artist details",
             toggler(settings.discovery.listenbrainz)
                 .on_toggle(|v| Message::Settings(FormMessage::ListenBrainz(v)))
                 .into(),

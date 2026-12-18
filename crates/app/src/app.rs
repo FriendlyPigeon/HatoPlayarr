@@ -14,10 +14,10 @@ use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboar
 use music_core::text::normalize_name;
 use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
-    DownloadItem, ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid,
-    Page as ResultPage, Playlist, PlaylistDetail, PlaylistId, RemoteArtist, RequestTarget,
-    SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongId, SongSort,
-    StreamOptions,
+    ArtistProfile, ArtistProfileProvider, DownloadItem, ImportedItem, LibraryItemId,
+    LibraryProvider, LyricsProvider, Mbid, Page as ResultPage, Playlist, PlaylistDetail,
+    PlaylistId, RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist,
+    SimilarityProvider, Song, SongId, SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -38,6 +38,7 @@ use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Ctx, RemoteData, Section};
+use crate::screens::remote_artist::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
@@ -188,6 +189,9 @@ pub enum PageMessage {
     QueueOne(usize, Placement),
     RemoteLoaded(Result<RemoteData, String>),
     SimilarLoaded(Result<Vec<SimilarArtist>, String>),
+    ProfileLoaded(Result<Option<ArtistProfile>, String>),
+    /// Show or hide singles, live releases, compilations and other releases.
+    ToggleReleases,
     RemoteSearchLoaded(Result<RemoteResults, String>),
     ActivityLoaded(Result<(Vec<DownloadItem>, Vec<ImportedItem>), String>),
 }
@@ -301,6 +305,8 @@ pub struct App {
 
     pub lidarr: Option<LidarrConnection>,
     similarity: Option<Arc<dyn SimilarityProvider>>,
+    /// Genres, links and releases for artist pages.
+    profiles: Option<Arc<dyn ArtistProfileProvider>>,
     online_lyrics: Option<Arc<dyn LyricsProvider>>,
     pub lyrics: lyrics::State,
     pub library_artists: LibraryArtists,
@@ -375,6 +381,7 @@ impl App {
             artist_mbids: HashMap::new(),
             lidarr: None,
             similarity: None,
+            profiles: None,
             online_lyrics: None,
             lyrics: lyrics::State::new(),
             library_artists: LibraryArtists::default(),
@@ -391,6 +398,7 @@ impl App {
             drag: None,
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
+        app.profiles = services::artist_profiles(app.settings.discovery.listenbrainz);
         app.online_lyrics = services::online_lyrics(app.settings.lyrics.lrclib);
 
         let mut tasks: Vec<_> = problems
@@ -530,14 +538,14 @@ impl App {
             Message::Navigate(route) => self.navigate(route),
             Message::Back => {
                 if self.router.back() {
-                    self.restore_scroll()
+                    Task::batch([self.restore_scroll(), self.load_current()])
                 } else {
                     Task::none()
                 }
             }
             Message::Forward => {
                 if self.router.forward() {
-                    self.restore_scroll()
+                    Task::batch([self.restore_scroll(), self.load_current()])
                 } else {
                     Task::none()
                 }
@@ -834,9 +842,13 @@ impl App {
                     &self.settings,
                     self.lidarr.as_ref().map(|lidarr| &lidarr.options),
                 ),
-                Screen::RemoteArtist(state) => {
-                    remote_artist::view(page, state, &ctx, self.web_url(&state.mbid))
-                }
+                Screen::RemoteArtist(state) => remote_artist::view(
+                    page,
+                    state,
+                    &ctx,
+                    self.web_url(&state.mbid),
+                    self.profiles.is_some(),
+                ),
                 Screen::Activity(state) => activity::view(page, state, self.lidarr.is_some()),
             },
         };
@@ -1216,6 +1228,17 @@ impl App {
                 state.similar = Some(result.unwrap_or_default());
                 Task::none()
             }
+            (PageMessage::ProfileLoaded(result), Screen::RemoteArtist(state)) => {
+                state.profile = match result {
+                    Ok(profile) => Profile::Loaded(profile),
+                    Err(error) => Profile::Failed(error),
+                };
+                Task::none()
+            }
+            (PageMessage::ToggleReleases, Screen::RemoteArtist(state)) => {
+                state.all_releases = !state.all_releases;
+                Task::none()
+            }
             (PageMessage::RemoteSearchLoaded(result), Screen::Search(state)) => {
                 state.remote = Some(result);
                 Task::none()
@@ -1507,6 +1530,7 @@ impl App {
             FormMessage::ListenBrainz(on) => {
                 self.settings.discovery.listenbrainz = on;
                 self.similarity = services::similarity(on);
+                self.profiles = services::artist_profiles(on);
                 self.send(PlayerCommand::SetSimilarity(self.similarity.clone()));
                 Task::batch([self.save_settings(), self.refresh_suggestions(true)])
             }
@@ -1592,6 +1616,7 @@ impl App {
     fn load_remote(&mut self, id: PageId, force: bool) -> Task<Message> {
         let acquisition = self.acquisition();
         let similarity = self.similarity.clone();
+        let profiles = self.profiles.clone();
         let Some(page) = self.router.page_mut(id) else {
             return Task::none();
         };
@@ -1652,6 +1677,25 @@ impl App {
                     state.similar = Some(Vec::new());
                     tasks.push(similar_task(similarity, state.mbid.clone()));
                 }
+                if let Some(profiles) = profiles
+                    && match state.profile {
+                        Profile::Idle => true,
+                        Profile::Failed(_) => force,
+                        Profile::Loading | Profile::Loaded(_) => false,
+                    }
+                {
+                    state.profile = Profile::Loading;
+                    let mbid = state.mbid.clone();
+                    tasks.push(Task::perform(
+                        async move {
+                            profiles
+                                .artist_profile(&mbid)
+                                .await
+                                .map_err(|e| describe(&e))
+                        },
+                        move |result| to_page(PageMessage::ProfileLoaded(result)),
+                    ));
+                }
             }
             Screen::Search(state) => {
                 if let Some(acquisition) = acquisition
@@ -1699,6 +1743,17 @@ impl App {
             _ => {}
         }
         Task::batch(tasks)
+    }
+
+    /// Start loads the current page never got (say, a source turned on since it opened).
+    fn load_current(&mut self) -> Task<Message> {
+        match self.router.current() {
+            Some(page) => {
+                let id = page.id;
+                self.load_remote(id, false)
+            }
+            None => Task::none(),
+        }
     }
 
     /// Re-check acquisition state on the current page.

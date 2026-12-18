@@ -4451,6 +4451,7 @@ name = "similar-listenbrainz"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures",
  "music-core",
  "reqwest",
  "serde",

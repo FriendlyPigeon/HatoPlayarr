@@ -9,10 +9,10 @@ use audio_engine::{MpvEngine, MpvOptions, PlaybackEngine};
 use library_subsonic::{NavidromeConfig, NavidromeProvider};
 use lyrics_lrclib::LrcLib;
 use music_core::{
-    AcquisitionOptions, AcquisitionProvider, LibraryProvider, LyricsProvider, ProviderError,
-    SimilarityProvider,
+    AcquisitionOptions, AcquisitionProvider, ArtistProfileProvider, LibraryProvider,
+    LyricsProvider, ProviderError, SimilarityProvider,
 };
-use similar_listenbrainz::ListenBrainz;
+use similar_listenbrainz::{ListenBrainz, ListenBrainzProfiles};
 use url::Url;
 
 use crate::settings::{NavidromeSettings, PlaybackSettings};
@@ -149,6 +149,23 @@ pub fn similarity(enabled: bool) -> Option<Arc<dyn SimilarityProvider>> {
     {
         Some(url) => ListenBrainz::with_url(url),
         None => ListenBrainz::new(),
+    };
+    Some(Arc::new(provider))
+}
+
+/// Genres, links and releases for artist pages; `None` when ListenBrainz is turned off.
+/// `DESKTOP_PLAYER_LISTENBRAINZ_API_URL` points at another ListenBrainz API root (a mirror, or a
+/// mock in tests).
+pub fn artist_profiles(enabled: bool) -> Option<Arc<dyn ArtistProfileProvider>> {
+    if !enabled {
+        return None;
+    }
+    let provider = match std::env::var("DESKTOP_PLAYER_LISTENBRAINZ_API_URL")
+        .ok()
+        .and_then(|url| url.parse().ok())
+    {
+        Some(url) => ListenBrainzProfiles::with_url(url),
+        None => ListenBrainzProfiles::new(),
     };
     Some(Arc::new(provider))
 }

@@ -18,6 +18,7 @@ use crate::widgets::{self, card_wrap, cover, line, muted_line, portrait};
 pub const CARD_SIZE: f32 = 160.0;
 
 /// What the acquisition views need from the app.
+#[derive(Clone, Copy)]
 pub struct Ctx<'a> {
     pub images: &'a Images,
     /// Whether an acquisition provider is connected.
@@ -250,8 +251,16 @@ pub fn similar_section<'a>(
 
 /// Provider albums grouped by release type, with request actions.
 pub fn album_groups<'a>(ctx: &Ctx<'a>, albums: &'a [RemoteAlbum]) -> Element<'a, Message> {
+    labelled_groups(ctx, group_by_release_type(albums))
+}
+
+/// Albums under their release-type labels, as cards.
+pub fn labelled_groups<'a>(
+    ctx: &Ctx<'a>,
+    groups: Vec<(&'static str, Vec<&'a RemoteAlbum>)>,
+) -> Element<'a, Message> {
     let mut content = column![].spacing(24);
-    for (label, group) in group_by_release_type(albums) {
+    for (label, group) in groups {
         content = content.push(
             column![
                 text(label).size(15).color(theme::MUTED),

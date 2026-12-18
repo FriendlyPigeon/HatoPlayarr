@@ -14,8 +14,6 @@ pub mod search;
 pub mod settings;
 pub mod songs;
 
-// Few pages live at once (history is capped), so boxing the big ones buys nothing.
-#[expect(clippy::large_enum_variant, reason = "a handful of long-lived pages")]
 pub enum Screen {
     Home(home::State),
     Albums(albums::State),

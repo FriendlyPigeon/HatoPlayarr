@@ -1,5 +1,10 @@
-//! [`SimilarityProvider`] using the ListenBrainz Labs similar-artists dataset (no account or
-//! key needed). Ported from the Feishin fork; results are cached for a day.
+//! ListenBrainz, needing no account or key:
+//! - [`ListenBrainz`]: a [`SimilarityProvider`] using the Labs similar-artists dataset, ported
+//!   from the Feishin fork.
+//! - [`ListenBrainzProfiles`]: an [`ArtistProfileProvider`](music_core::ArtistProfileProvider) for genres,
+//!   links and releases.
+//!
+//! Results are cached for a day.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -14,8 +19,22 @@ pub const DEFAULT_URL: &str = "https://labs.api.listenbrainz.org/similar-artists
 /// The long-history session model the fork uses; results come back sorted by score.
 const ALGORITHM: &str =
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30";
-const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(crate) const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_MAX: usize = 500;
+
+mod profile;
+
+pub use profile::{DEFAULT_API_URL, ListenBrainzProfiles};
+
+/// The HTTP client both providers use.
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("desktop-player/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+}
 
 #[derive(Debug, Deserialize)]
 struct WireArtist {
@@ -40,14 +59,8 @@ impl ListenBrainz {
 
     /// For tests or a self-hosted mirror.
     pub fn with_url(url: Url) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("desktop-player/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
         Self {
-            http,
+            http: http_client(),
             url,
             cache: Mutex::new(HashMap::new()),
         }

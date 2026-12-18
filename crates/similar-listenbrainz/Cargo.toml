@@ -1,6 +1,6 @@
 [package]
 name = "similar-listenbrainz"
-description = "SimilarityProvider backed by the ListenBrainz Labs similar-artists dataset"
+description = "Similar artists and artist info (genres, links, releases) from ListenBrainz"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 music-core.workspace = true
 async-trait.workspace = true
+futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 tracing.workspace = true
