@@ -41,7 +41,7 @@ use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Action, Ctx, RemoteData, Section, album_action, artist_route};
-use crate::screens::remote_artist::Profile;
+use crate::screens::profile::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
@@ -974,6 +974,14 @@ impl App {
     // --- Navigation ---
 
     fn navigate(&mut self, route: Route) -> Task<Message> {
+        // An artist the library has opens on their library page.
+        let route = match route {
+            Route::RemoteArtist(mbid) => match self.library_artists.id_of(&mbid) {
+                Some(id) => Route::Artist(id.clone()),
+                None => Route::RemoteArtist(mbid),
+            },
+            other => other,
+        };
         if self.router.current_route() == Some(&route) {
             return Task::none();
         }
@@ -982,7 +990,7 @@ impl App {
             Route::Albums => Screen::Albums(albums::State::new(AlbumSort::RecentlyAdded)),
             Route::Album(id) => Screen::Album(album::State::new(id.clone())),
             Route::Artists => Screen::Artists(artists::State::default()),
-            Route::Artist(id) => Screen::Artist(artist::State::new(id.clone())),
+            Route::Artist(id) => Screen::Artist(Box::new(artist::State::new(id.clone()))),
             Route::Songs => Screen::Songs(songs::State::new(SongSort::RecentlyAdded)),
             Route::Playlists => Screen::Playlists,
             Route::Playlist(id) => Screen::Playlist(playlist::State::new(id.clone())),
@@ -1215,10 +1223,13 @@ impl App {
                     }
                     Screen::Activity(state) => state.error = None,
                 }
-                if let Screen::Artist(state) = screen
-                    && matches!(state.remote, Section::Failed(_))
-                {
-                    state.remote = Section::Idle;
+                if let Screen::Artist(state) = screen {
+                    if matches!(state.remote, Section::Failed(_)) {
+                        state.remote = Section::Idle;
+                    }
+                    if matches!(state.profile, Profile::Failed(_)) {
+                        state.profile = Profile::Idle;
+                    }
                 }
                 self.load_page(id)
             }
@@ -1281,7 +1292,7 @@ impl App {
             }
             (PageMessage::RemoteLoaded(result), Screen::Artist(state)) => {
                 // With no MusicBrainz ID from the library, Lidarr's match (found by name) is the
-                // artist to show similar artists for.
+                // artist to show similar artists and the profile for.
                 let library_name = state
                     .artist
                     .as_ref()
@@ -1300,13 +1311,10 @@ impl App {
                     Err(error) => Section::Failed(error),
                 };
                 state.refresh_missing();
-                match (found, self.similarity.clone()) {
-                    (Some(mbid), Some(similarity)) if state.similar.is_none() => {
-                        state.similar = Some(Vec::new());
-                        similar_for_page(similarity, mbid, id)
-                    }
-                    _ => Task::none(),
+                if found.is_some() {
+                    state.found_mbid = found;
                 }
+                self.load_remote(id, false)
             }
             (PageMessage::RemoteLoaded(result), Screen::RemoteArtist(state)) => {
                 // A failed refresh keeps what was already shown.
@@ -1329,7 +1337,7 @@ impl App {
             }
             (PageMessage::ProfileLoaded(result), Screen::RemoteArtist(state)) => {
                 state.profile = match result {
-                    Ok(profile) => Profile::Loaded(profile),
+                    Ok(profile) => Profile::Loaded(profile.map(Box::new)),
                     Err(error) => Profile::Failed(error),
                 };
                 Task::none()
@@ -1363,6 +1371,17 @@ impl App {
             }
             (PageMessage::ArtistInfoLoaded(result), Screen::Artist(state)) => {
                 state.info = Some(result.unwrap_or_default());
+                // It may name the MusicBrainz ID the library lacks.
+                self.load_remote(id, false)
+            }
+            (PageMessage::ProfileLoaded(result), Screen::Artist(state)) => {
+                state.profile = match result {
+                    Ok(profile) => Profile::Loaded(profile.map(Box::new)),
+                    Err(error) => {
+                        tracing::warn!(%error, "couldn't load the artist's profile");
+                        Profile::Failed(error)
+                    }
+                };
                 Task::none()
             }
             (PageMessage::TopSongsLoaded(result), Screen::Artist(state)) => {
@@ -1752,12 +1771,28 @@ impl App {
                         move |result| to_page(PageMessage::RemoteLoaded(result)),
                     ));
                 }
+                let mbid = state.known_mbid();
                 if let Some(similarity) = similarity
                     && state.similar.is_none()
-                    && let Some(mbid) = artist.mbid
+                    && let Some(mbid) = mbid.clone()
                 {
                     state.similar = Some(Vec::new());
                     tasks.push(similar_task(similarity, mbid));
+                }
+                if let Some(profiles) = profiles
+                    && let Some(mbid) = mbid
+                    && state.profile.wanted(force)
+                {
+                    state.profile = Profile::Loading;
+                    tasks.push(Task::perform(
+                        async move {
+                            profiles
+                                .artist_profile(&mbid)
+                                .await
+                                .map_err(|e| describe(&e))
+                        },
+                        move |result| to_page(PageMessage::ProfileLoaded(result)),
+                    ));
                 }
             }
             Screen::RemoteArtist(state) => {
@@ -1784,11 +1819,7 @@ impl App {
                     tasks.push(similar_task(similarity, state.mbid.clone()));
                 }
                 if let Some(profiles) = profiles
-                    && match state.profile {
-                        Profile::Idle => true,
-                        Profile::Failed(_) => force,
-                        Profile::Loading | Profile::Loaded(_) => false,
-                    }
+                    && state.profile.wanted(force)
                 {
                     state.profile = Profile::Loading;
                     let mbid = state.mbid.clone();
@@ -2916,7 +2947,7 @@ impl App {
             );
         }
         if let Some(artist) = &album.artist_mbid {
-            let route = artist_route(&self.library_artists, artist);
+            let route = artist_route(&self.library_artists, artist, &album.artist_name);
             if self.router.current_route() != Some(&route) {
                 menu.item(
                     Icon::Artist,

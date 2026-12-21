@@ -156,6 +156,7 @@ pub fn view<'a>(
         ctx.images,
         album::Header {
             kind,
+            place: Some(widgets::Place::Missing),
             title: &album.title,
             cover: cover_url.map(|url| ImageKey::url(url, images::LARGE)),
             artists: lidarr::artist_link(ctx, album, 15.0),

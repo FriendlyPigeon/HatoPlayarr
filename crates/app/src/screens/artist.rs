@@ -1,9 +1,11 @@
-//! Artist page: header and bio, top songs, discography grouped by release type, related artists.
+//! Artist page for someone in the library: header with genres and (from ListenBrainz) who they
+//! are, bio and links, top songs, discography grouped by release type, related artists.
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
 use music_core::{
-    Album, Artist, ArtistId, ArtistInfo, LibraryItemId, RemoteAlbum, SimilarArtist, Song, SongId,
+    Album, Artist, ArtistId, ArtistInfo, LibraryItemId, Mbid, RemoteAlbum, SimilarArtist, Song,
+    SongId,
 };
 
 use crate::app::{Message, PageMessage};
@@ -12,9 +14,11 @@ use crate::icons::{Icon, icon};
 use crate::images;
 use crate::router::Page;
 use crate::screens::lidarr::{self, Ctx, Section};
+use crate::screens::profile::{self, Profile};
+use crate::suggestions;
 use crate::theme;
 use crate::widgets::{
-    self, CARD_SIZE, album_card, artist_card, card_wrap, page_scroll, portrait, song_row,
+    self, CARD_SIZE, Place, album_card, artist_card, card_wrap, page_scroll, portrait, song_row,
 };
 
 const PORTRAIT_SIZE: f32 = 200.0;
@@ -36,6 +40,10 @@ pub struct State {
     pub missing: Vec<RemoteAlbum>,
     /// Similar artists from the similarity provider (filtered against the library in view).
     pub similar: Option<Vec<SimilarArtist>>,
+    /// The artist-profile provider's view of the artist.
+    pub profile: Profile,
+    /// The MusicBrainz ID Lidarr found by name, when the library has none.
+    pub found_mbid: Option<Mbid>,
 }
 
 impl State {
@@ -51,7 +59,20 @@ impl State {
             remote: Section::Idle,
             missing: Vec::new(),
             similar: None,
+            profile: Profile::Idle,
+            found_mbid: None,
         }
+    }
+
+    /// The artist's MusicBrainz ID: the library's, else the server's artist info, else the one
+    /// Lidarr found by name.
+    pub fn known_mbid(&self) -> Option<Mbid> {
+        let library = self.artist.as_ref().and_then(|artist| artist.mbid.clone());
+        let info = self.info.as_ref().and_then(|info| info.mbid.clone());
+        library
+            .or(info)
+            .or_else(|| self.found_mbid.clone())
+            .and_then(suggestions::usable)
     }
 
     /// Recompute the missing albums once both the library and Lidarr discographies are in.
@@ -61,6 +82,34 @@ impl State {
             _ => Vec::new(),
         };
     }
+}
+
+/// Whether an album is the artist's own, not one they're only a guest on.
+fn is_own(artist: &ArtistId, album: &Album) -> bool {
+    album.artists.is_empty() || album.artists.iter().any(|a| a.id.as_ref() == Some(artist))
+}
+
+/// The genres tagged on the artist's own albums, most common first.
+fn tag_genres(artist: &ArtistId, albums: &[Album]) -> Vec<String> {
+    // By lowercase name, keeping the spelling first seen.
+    let mut counted: Vec<(String, String, usize)> = Vec::new();
+    for genre in albums
+        .iter()
+        .filter(|album| is_own(artist, album))
+        .flat_map(|album| &album.genres)
+    {
+        let name = genre.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_lowercase();
+        match counted.iter_mut().find(|(known, _, _)| *known == key) {
+            Some((_, _, count)) => *count += 1,
+            None => counted.push((key, name.to_owned(), 1)),
+        }
+    }
+    counted.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    counted.into_iter().map(|(_, name, _)| name).collect()
 }
 
 /// Discography sections in display order. Albums where this artist is only a guest go last.
@@ -78,8 +127,7 @@ fn group_albums<'a>(artist: &ArtistId, albums: &'a [Album]) -> Vec<(&'static str
     .map(|title| (title, Vec::new()))
     .collect();
     for album in albums {
-        let own =
-            album.artists.is_empty() || album.artists.iter().any(|a| a.id.as_ref() == Some(artist));
+        let own = is_own(artist, album);
         let types: Vec<&str> = album.release_types.iter().map(String::as_str).collect();
         let index = if !own {
             6
@@ -153,41 +201,66 @@ pub fn view<'a>(
     .spacing(12)
     .align_y(Alignment::Center);
 
+    let profile = state.profile.get();
+    let mut details = column![
+        widgets::kind_row("ARTIST", Some(Place::Library), None),
+        text(&artist.name).size(40).font(widgets::bold()),
+        text(facts.join("  ·  ")).size(15).color(theme::MUTED),
+    ]
+    .spacing(6);
+    if let Some(facts) = profile
+        .map(profile::facts)
+        .filter(|facts| !facts.is_empty())
+    {
+        details = details.push(text(facts).size(14).color(theme::MUTED));
+    }
+    // Your own tags first; ListenBrainz's only when there are none.
+    let genres = state
+        .albums
+        .as_deref()
+        .map(|albums| tag_genres(&state.id, albums))
+        .filter(|genres| !genres.is_empty());
+    match (&genres, profile) {
+        (Some(genres), _) => details = details.push(profile::genre_badges(genres)),
+        (None, Some(profile)) if !profile.genres.is_empty() => {
+            details = details.push(profile::genre_badges(&profile.genres));
+        }
+        _ => {}
+    }
     let header = row![
         portrait(images, image_key, PORTRAIT_SIZE),
-        column![
-            text("ARTIST").size(12).color(theme::MUTED),
-            text(&artist.name).size(40).font(widgets::bold()),
-            text(facts.join("  ·  ")).size(15).color(theme::MUTED),
-            Space::new().height(8),
-            actions,
-        ]
-        .spacing(6),
+        details.push(Space::new().height(8)).push(actions),
     ]
     .spacing(28)
     .align_y(Alignment::Center);
 
     let mut content = column![container(header).padding([24, 0])].spacing(32);
 
-    if let Some(bio) = state
+    let bio = state
         .info
         .as_ref()
         .and_then(|info| info.biography.as_deref())
-        .filter(|bio| !bio.trim().is_empty())
-    {
-        let long = bio.chars().count() > BIO_PREVIEW_CHARS;
-        let shown: String = if long && !state.bio_expanded {
-            let cut: String = bio.chars().take(BIO_PREVIEW_CHARS).collect();
-            format!("{}…", cut.trim_end())
-        } else {
-            bio.to_owned()
-        };
-        let mut about = column![
-            widgets::section_title("About"),
-            text(shown).size(14).color(theme::MUTED)
-        ]
-        .spacing(10)
-        .max_width(860);
+        .filter(|bio| !bio.trim().is_empty());
+    let lastfm = state
+        .info
+        .as_ref()
+        .and_then(|info| info.external_url.as_deref());
+    let mbid = state.known_mbid();
+    let links = profile::links(profile, mbid.as_ref(), lastfm);
+    if bio.is_some() || !links.is_empty() {
+        let mut about = column![widgets::section_title("About")]
+            .spacing(10)
+            .max_width(860);
+        let long = bio.is_some_and(|bio| bio.chars().count() > BIO_PREVIEW_CHARS);
+        if let Some(bio) = bio {
+            let shown: String = if long && !state.bio_expanded {
+                let cut: String = bio.chars().take(BIO_PREVIEW_CHARS).collect();
+                format!("{}…", cut.trim_end())
+            } else {
+                bio.to_owned()
+            };
+            about = about.push(text(shown).size(14).color(theme::MUTED));
+        }
         if long {
             about = about.push(
                 button(
@@ -202,6 +275,9 @@ pub fn view<'a>(
                 .style(theme::link)
                 .on_press(Message::Page(id, PageMessage::ToggleBio)),
             );
+        }
+        if !links.is_empty() {
+            about = about.push(profile::links_row(links));
         }
         content = content.push(about);
     }
@@ -310,5 +386,25 @@ mod tests {
         );
         let lps: Vec<_> = groups[0].1.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(lps, ["New LP", "Untyped", "Old LP"], "newest first");
+    }
+
+    #[test]
+    fn genres_come_from_the_artists_own_albums() {
+        let me = ArtistId::new("me");
+        let tagged = |name: &str, artist: &str, genres: &[&str]| Album {
+            genres: genres.iter().map(|g| g.to_string()).collect(),
+            ..album(name, &["album"], artist, 2000)
+        };
+        let albums = vec![
+            tagged("One", "me", &["Shoegaze", "Dream Pop"]),
+            tagged("Two", "me", &["dream pop", " "]),
+            tagged("Three", "me", &["Ambient"]),
+            tagged("Guest spot", "someone else", &["Techno", "Techno"]),
+        ];
+        assert_eq!(
+            tag_genres(&me, &albums),
+            ["Dream Pop", "Ambient", "Shoegaze"]
+        );
+        assert!(tag_genres(&me, &[]).is_empty());
     }
 }

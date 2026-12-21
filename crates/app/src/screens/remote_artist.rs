@@ -5,19 +5,19 @@
 use discovery::group_by_release_type;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
-use music_core::{ArtistProfile, Mbid, RemoteAlbum, RemoteArtist, SimilarArtist};
+use music_core::{ArtistId, ArtistProfile, Mbid, RemoteAlbum, RemoteArtist, SimilarArtist};
 
 use crate::app::{Message, PageMessage};
 use crate::icons::{Icon, icon};
 use crate::images::{self, ImageKey};
-use crate::router::{Page, PageId};
+use crate::router::{Page, PageId, Route};
 use crate::screens::lidarr::{self, Ctx, RemoteData, Section};
+use crate::screens::profile::{self, Profile};
 use crate::theme;
-use crate::widgets::{self, page_scroll, portrait};
+use crate::widgets::{self, Place, page_scroll, portrait};
 
 const PORTRAIT_SIZE: f32 = 180.0;
 const OVERVIEW_PREVIEW_CHARS: usize = 480;
-const GENRES_SHOWN: usize = 6;
 /// Release groups shown before "Show more"; the rest (singles, live, compilations, ...) can run
 /// into the hundreds.
 const MAIN_GROUPS: [&str; 2] = ["Albums", "EPs"];
@@ -32,26 +32,6 @@ pub struct State {
     pub all_releases: bool,
 }
 
-/// The artist-profile provider's view of the artist.
-#[derive(Debug, Default)]
-pub enum Profile {
-    #[default]
-    Idle,
-    Loading,
-    /// `None` when the provider doesn't know the artist.
-    Loaded(Option<ArtistProfile>),
-    Failed(String),
-}
-
-impl Profile {
-    pub fn get(&self) -> Option<&ArtistProfile> {
-        match self {
-            Profile::Loaded(profile) => profile.as_ref(),
-            _ => None,
-        }
-    }
-}
-
 impl State {
     pub fn new(mbid: Mbid) -> Self {
         Self {
@@ -63,11 +43,6 @@ impl State {
             all_releases: false,
         }
     }
-}
-
-/// The artist's page on ListenBrainz.
-pub fn listenbrainz_url(mbid: &Mbid) -> String {
-    format!("https://listenbrainz.org/artist/{}/", mbid.as_str())
 }
 
 /// `profiles_on`: whether an artist-profile provider (ListenBrainz) is turned on.
@@ -168,38 +143,37 @@ fn header<'a>(
     profile: Option<&'a ArtistProfile>,
     web_url: Option<String>,
 ) -> Element<'a, Message> {
-    let mut subtitle = vec!["Not in your library".to_owned()];
-    if let Some(disambiguation) = lidarr_artist.and_then(|a| a.disambiguation.as_ref()) {
-        subtitle.push(disambiguation.clone());
-    }
+    let in_library = ctx.library.find(&state.mbid, name);
+    let place = if in_library.is_some() {
+        Place::JustAdded
+    } else {
+        Place::Missing
+    };
     let mut details = column![
-        text("ARTIST").size(12).color(theme::MUTED),
+        widgets::kind_row("ARTIST", Some(place), sources(lidarr_artist, profile)),
         text(name).size(38).font(widgets::bold()),
-        text(subtitle.join("  ·  ")).size(15).color(theme::MUTED),
     ]
     .spacing(6);
+    if let Some(disambiguation) = lidarr_artist.and_then(|a| a.disambiguation.as_ref()) {
+        details = details.push(text(disambiguation).size(15).color(theme::MUTED));
+    }
     if let Some(profile) = profile {
-        let facts = facts(profile);
+        let facts = profile::facts(profile);
         if !facts.is_empty() {
             details = details.push(text(facts).size(14).color(theme::MUTED));
         }
         if !profile.genres.is_empty() {
-            details = details.push(
-                row(profile.genres.iter().take(GENRES_SHOWN).map(|genre| {
-                    container(text(genre).size(12))
-                        .padding([3, 10])
-                        .style(theme::badge(theme::MUTED))
-                        .into()
-                }))
-                .spacing(6)
-                .wrap(),
-            );
+            details = details.push(profile::genre_badges(&profile.genres));
         }
     }
-    details =
-        details
-            .push(Space::new().height(8))
-            .push(actions(id, state, ctx, lidarr_artist, web_url));
+    details = details.push(Space::new().height(8)).push(actions(
+        id,
+        state,
+        ctx,
+        lidarr_artist,
+        web_url,
+        in_library,
+    ));
 
     row![
         portrait(
@@ -222,8 +196,16 @@ fn actions<'a>(
     ctx: &Ctx<'a>,
     lidarr_artist: Option<&'a RemoteArtist>,
     web_url: Option<String>,
+    in_library: Option<&ArtistId>,
 ) -> Element<'a, Message> {
     let mut actions = row![].spacing(12).align_y(Alignment::Center);
+    if let Some(artist) = in_library {
+        actions = actions.push(widgets::pill_button(
+            Icon::Artist,
+            "Open in your library",
+            Some(Message::Navigate(Route::Artist(artist.clone()))),
+        ));
+    }
     match (lidarr_artist, &state.remote) {
         (Some(artist), _) if artist.tracked.is_none() => {
             actions = actions.push(lidarr::add_artist_button(ctx, &artist.mbid, &artist.name));
@@ -242,11 +224,6 @@ fn actions<'a>(
         }
         _ => {}
     }
-    actions = actions.push(widgets::pill_button(
-        Icon::Open,
-        "ListenBrainz",
-        Some(Message::OpenUrl(listenbrainz_url(&state.mbid))),
-    ));
     if let Section::Failed(error) = &state.remote {
         actions = actions.push(
             text(format!("Couldn't reach Lidarr: {error}"))
@@ -263,7 +240,18 @@ fn actions<'a>(
     actions.wrap().into()
 }
 
-/// Lidarr's biography and the profile's links.
+/// Which services the page's details come from.
+fn sources(lidarr: Option<&RemoteArtist>, profile: Option<&ArtistProfile>) -> Option<String> {
+    let from = match (lidarr.is_some(), profile.is_some()) {
+        (true, true) => "Lidarr and ListenBrainz",
+        (true, false) => "Lidarr",
+        (false, true) => "ListenBrainz",
+        (false, false) => return None,
+    };
+    Some(format!("From {from}"))
+}
+
+/// Lidarr's biography and the artist's links.
 fn about<'a>(
     id: PageId,
     state: &'a State,
@@ -273,9 +261,7 @@ fn about<'a>(
     let overview = lidarr_artist
         .and_then(|artist| artist.overview.as_deref())
         .filter(|overview| !overview.trim().is_empty());
-    let links = profile
-        .map(|profile| profile.links.as_slice())
-        .unwrap_or_default();
+    let links = profile::links(profile, Some(&state.mbid), None);
     if overview.is_none() && links.is_empty() {
         return None;
     }
@@ -308,21 +294,7 @@ fn about<'a>(
         }
     }
     if !links.is_empty() {
-        about = about.push(
-            row(links.iter().map(|link| {
-                button(
-                    row![icon(Icon::Open, 14.0), text(&link.label).size(13)]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                )
-                .padding([4, 10])
-                .style(theme::flat(false))
-                .on_press(Message::OpenUrl(link.url.clone()))
-                .into()
-            }))
-            .spacing(4)
-            .wrap(),
-        );
+        about = about.push(profile::links_row(links));
     }
     Some(about.into())
 }
@@ -460,107 +432,9 @@ fn note<'a>(message: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(message).size(13).color(theme::MUTED).into()
 }
 
-/// "Group · Finland · since 2004 · 1.2K listeners".
-pub fn facts(profile: &ArtistProfile) -> String {
-    let person = profile.kind.as_deref() == Some("Person");
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(kind) = &profile.kind {
-        parts.push(if person {
-            "Solo artist".to_owned()
-        } else {
-            kind.clone()
-        });
-    }
-    if let Some(area) = &profile.area {
-        parts.push(area.clone());
-    }
-    match (profile.begin_year, profile.end_year) {
-        (Some(begin), Some(end)) => parts.push(format!("{begin}–{end}")),
-        (Some(begin), None) if person => parts.push(format!("born {begin}")),
-        (Some(begin), None) => parts.push(format!("since {begin}")),
-        (None, Some(end)) => parts.push(format!("until {end}")),
-        (None, None) => {}
-    }
-    if let Some(listeners) = profile.listeners {
-        let noun = if listeners == 1 {
-            "listener"
-        } else {
-            "listeners"
-        };
-        parts.push(format!("{} {noun}", compact(listeners)));
-    }
-    parts.join("  ·  ")
-}
-
-/// 999, 1.2K, 461K, 1.2M, 34M.
-fn compact(n: u64) -> String {
-    let scaled = |value: u64, unit: u64, suffix: &str| {
-        if value < unit * 10 {
-            let tenths = value * 10 / unit;
-            match tenths % 10 {
-                0 => format!("{}{suffix}", tenths / 10),
-                rest => format!("{}.{rest}{suffix}", tenths / 10),
-            }
-        } else {
-            format!("{}{suffix}", value / unit)
-        }
-    };
-    match n {
-        0..1_000 => n.to_string(),
-        1_000..1_000_000 => scaled(n, 1_000, "K"),
-        _ => scaled(n, 1_000_000, "M"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn counts_read_compactly() {
-        let shown: Vec<String> = [
-            0, 999, 1_000, 1_250, 9_999, 10_400, 461_120, 1_200_000, 34_000_000,
-        ]
-        .into_iter()
-        .map(compact)
-        .collect();
-        assert_eq!(
-            shown,
-            [
-                "0", "999", "1K", "1.2K", "9.9K", "10K", "461K", "1.2M", "34M"
-            ]
-        );
-    }
-
-    #[test]
-    fn facts_describe_who_and_when() {
-        let group = ArtistProfile {
-            kind: Some("Group".into()),
-            area: Some("Finland".into()),
-            begin_year: Some(2004),
-            listeners: Some(1_250),
-            ..ArtistProfile::default()
-        };
-        assert_eq!(
-            facts(&group),
-            "Group  ·  Finland  ·  since 2004  ·  1.2K listeners"
-        );
-        let person = ArtistProfile {
-            kind: Some("Person".into()),
-            begin_year: Some(1970),
-            end_year: Some(2016),
-            ..ArtistProfile::default()
-        };
-        assert_eq!(facts(&person), "Solo artist  ·  1970–2016");
-        let born = ArtistProfile {
-            kind: Some("Person".into()),
-            begin_year: Some(1990),
-            listeners: Some(1),
-            ..ArtistProfile::default()
-        };
-        assert_eq!(facts(&born), "Solo artist  ·  born 1990  ·  1 listener");
-        assert_eq!(facts(&ArtistProfile::default()), "");
-    }
 
     fn release(title: &str, kind: &str, secondary: &[&str]) -> RemoteAlbum {
         RemoteAlbum {

@@ -199,11 +199,21 @@ pub struct LibraryArtists {
     mbids: HashSet<Mbid>,
     names: HashSet<String>,
     mbid_by_id: HashMap<ArtistId, Mbid>,
+    /// Library IDs by normalized name; usually one, more when artists share a name.
+    ids_by_name: HashMap<String, Vec<ArtistId>>,
 }
 
 impl LibraryArtists {
     pub fn new(artists: &[Artist]) -> Self {
+        let mut ids_by_name: HashMap<String, Vec<ArtistId>> = HashMap::new();
+        for artist in artists {
+            ids_by_name
+                .entry(normalize_name(&artist.name))
+                .or_default()
+                .push(artist.id.clone());
+        }
         Self {
+            ids_by_name,
             mbids: artists.iter().filter_map(|a| a.mbid.clone()).collect(),
             names: artists.iter().map(|a| normalize_name(&a.name)).collect(),
             mbid_by_id: artists
@@ -224,6 +234,22 @@ impl LibraryArtists {
             .iter()
             .find(|(_, known)| *known == mbid)
             .map(|(id, _)| id)
+    }
+
+    /// The library artist with this MusicBrainz ID, or else the only one with this name. One
+    /// with another ID is someone else by the same name, so names only match artists without.
+    pub fn find(&self, mbid: &Mbid, name: &str) -> Option<&ArtistId> {
+        self.id_of(mbid).or_else(|| {
+            let mut unnamed = self
+                .ids_by_name
+                .get(&normalize_name(name))?
+                .iter()
+                .filter(|id| !self.mbid_by_id.contains_key(*id));
+            match (unnamed.next(), unnamed.next()) {
+                (Some(id), None) => Some(id),
+                _ => None,
+            }
+        })
     }
 
     pub fn contains(&self, mbid: &Mbid, name: &str) -> bool {
@@ -573,6 +599,32 @@ mod tests {
         assert!(index.contains(&Mbid::new("other"), "sigur ros"));
         assert!(index.contains(&Mbid::new("sr"), "renamed"));
         assert!(!index.contains(&Mbid::new("x"), "Múm"));
+    }
+
+    #[test]
+    fn finding_a_library_artist() {
+        let artist = |id: &str, name: &str, mbid: Option<&str>| Artist {
+            id: ArtistId::new(id),
+            name: name.into(),
+            album_count: None,
+            cover_art: None,
+            image_url: None,
+            starred: false,
+            mbid: mbid.map(Mbid::new),
+        };
+        let index = LibraryArtists::new(&[
+            artist("1", "Sigur Rós", Some("sr")),
+            artist("2", "Múm", None),
+            artist("3", "Twin", None),
+            artist("4", "twin", None),
+            artist("5", "Low", Some("low-us")),
+        ]);
+        let found = |mbid: &str, name: &str| index.find(&Mbid::new(mbid), name).cloned();
+        assert_eq!(found("sr", "renamed"), Some(ArtistId::new("1")));
+        assert_eq!(found("other", "mum"), Some(ArtistId::new("2")));
+        assert_eq!(found("other", "Twin"), None, "two artists by that name");
+        assert_eq!(found("low-uk", "Low"), None, "someone else by that name");
+        assert_eq!(found("other", "Nobody"), None);
     }
 
     fn import(date: &str) -> ImportedItem {

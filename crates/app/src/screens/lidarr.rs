@@ -238,8 +238,8 @@ pub fn album_card<'a>(
 }
 
 /// Where to read about an artist: their library page, or the one for artists you don't have.
-pub fn artist_route(library: &LibraryArtists, artist: &Mbid) -> Route {
-    match library.id_of(artist) {
+pub fn artist_route(library: &LibraryArtists, artist: &Mbid, name: &str) -> Route {
+    match library.find(artist, name) {
         Some(id) => Route::Artist(id.clone()),
         None => Route::RemoteArtist(artist.clone()),
     }
@@ -252,7 +252,11 @@ pub fn artist_link<'a>(ctx: &Ctx<'a>, album: &'a RemoteAlbum, size: f32) -> Elem
         Some(artist) => button(name)
             .padding(0)
             .style(theme::link)
-            .on_press(Message::Navigate(artist_route(ctx.library, artist)))
+            .on_press(Message::Navigate(artist_route(
+                ctx.library,
+                artist,
+                &album.artist_name,
+            )))
             .into(),
         None => name.color(theme::MUTED).into(),
     }
@@ -390,9 +394,15 @@ pub fn missing_section<'a>(
     if !ctx.connected {
         return None;
     }
-    let mut title = row![widgets::section_title("Missing from your library")]
-        .spacing(12)
-        .align_y(Alignment::Center);
+    let mut title = row![
+        column![
+            widgets::section_title("Missing from your library"),
+            text("From Lidarr.").size(13).color(theme::MUTED),
+        ]
+        .spacing(4)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
     if let Some(url) = web_url {
         title = title.push(Space::new().width(Fill)).push(open_button(url));
     }

@@ -119,6 +119,7 @@ pub fn view<'a>(
         images,
         Header {
             kind,
+            place: None,
             title: &album.name,
             cover: album
                 .cover_art
@@ -152,6 +153,8 @@ pub fn view<'a>(
 /// What an album's page says above its songs.
 pub struct Header<'a> {
     pub kind: String,
+    /// Where the album is, for one that isn't simply in the library.
+    pub place: Option<widgets::Place>,
     pub title: &'a str,
     pub cover: Option<ImageKey>,
     pub artists: Element<'a, Message>,
@@ -172,7 +175,7 @@ pub fn header<'a>(images: &'a Images, header: Header<'a>) -> Element<'a, Message
         );
     }
     let mut about = column![
-        text(header.kind).size(12).color(theme::MUTED),
+        widgets::kind_row(header.kind, header.place, None),
         text(header.title).size(36).font(widgets::bold()),
         line.wrap(),
     ]

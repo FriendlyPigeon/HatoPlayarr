@@ -87,6 +87,44 @@ fn picture<'a>(
     }
 }
 
+/// Where what a page shows is: in the library (blue, as Navidrome), or known only from Lidarr or
+/// ListenBrainz (green, as Lidarr).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Library,
+    /// It was added while its page from elsewhere was open.
+    JustAdded,
+    /// Known only from Lidarr or ListenBrainz.
+    Missing,
+}
+
+/// A page's kind ("ARTIST", "ALBUM"), with where it is and, after that, a note.
+pub fn kind_row<'a>(
+    kind: impl text::IntoFragment<'a>,
+    place: Option<Place>,
+    note: Option<String>,
+) -> Element<'a, Message> {
+    let mut line = row![text(kind).size(12).color(theme::MUTED)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    if let Some(place) = place {
+        let (label, color) = match place {
+            Place::Library => ("In your library", theme::ACCENT),
+            Place::JustAdded => ("Now in your library", theme::ACCENT),
+            Place::Missing => ("Not in your library", theme::SUCCESS),
+        };
+        line = line.push(
+            container(text(label).size(12))
+                .padding([2, 10])
+                .style(theme::badge(color)),
+        );
+    }
+    if let Some(note) = note {
+        line = line.push(text(note).size(12).color(theme::MUTED));
+    }
+    line.wrap().into()
+}
+
 /// One line of text that never wraps; overflow is clipped.
 pub fn line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Element<'a, Message> {
     container(text(content).size(size).wrapping(text::Wrapping::None))
