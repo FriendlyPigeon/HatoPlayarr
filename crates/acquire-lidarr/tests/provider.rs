@@ -2,10 +2,11 @@
 
 use acquire_lidarr::{LidarrConfig, LidarrProvider};
 use music_core::{
-    AcquisitionProvider, AlbumAcquisitionState, Mbid, ProviderError, RequestOptions, RequestTarget,
+    AcquisitionProvider, AlbumAcquisitionState, DownloadState, Mbid, ProviderError, RequestOptions,
+    RequestTarget,
 };
 use serde_json::{Value, json};
-use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const KEY: &str = "secret-key";
@@ -317,17 +318,256 @@ async fn activity_reports_progress_and_problems() {
 
     let items = lidarr.activity().await.unwrap();
     assert_eq!(items[0].progress, 0.75);
-    assert_eq!(items[0].album_mbid, Some(Mbid::new("rg-new")));
+    assert_eq!(items[0].albums[0].mbid, Mbid::new("rg-new"));
+    assert_eq!(items[0].state, DownloadState::Downloading);
     assert_eq!(
         items[0].time_left,
         Some(std::time::Duration::from_secs(120))
     );
-    assert_eq!(items[0].error, None);
-    assert_eq!(items[1].status, "importPending");
+    assert_eq!(items[0].message, None);
+    assert!(!items[0].needs_attention());
+    assert_eq!(items[1].state, DownloadState::ImportPending);
     assert_eq!(
-        items[1].error.as_deref(),
+        items[1].message.as_deref(),
         Some("Album match is not close enough")
     );
+    assert!(items[1].needs_attention());
+}
+
+async fn mount_queue(server: &MockServer, records: Value) {
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/queue"))
+        .respond_with(ok(json!({ "records": records })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn activity_tells_what_the_download_client_is_doing() {
+    let (server, lidarr) = setup().await;
+    // Until all files are in, Lidarr's own state is "downloading" whatever the client says.
+    let tracked = |id: i64, status: &str, message: &str| {
+        json!({
+            "id": id, "title": format!("r{id}"), "status": status,
+            "trackedDownloadState": "downloading", "trackedDownloadStatus": "ok",
+            "errorMessage": message
+        })
+    };
+    mount_queue(
+        &server,
+        json!([
+            tracked(1, "paused", ""),
+            tracked(2, "queued", "qBittorrent is downloading metadata"),
+            tracked(3, "warning", "The download is stalled with no connections"),
+            // Held-back releases have no tracked download.
+            { "id": 4, "title": "r4", "status": "delay", "timeleft": "01:00:00" },
+            { "id": 5, "title": "r5", "status": "downloadClientUnavailable" },
+            { "id": 6, "title": "r6", "status": "completed", "trackedDownloadState": "importBlocked" },
+            { "id": 7, "title": "r7", "status": "sideways", "trackedDownloadState": "downloading" }
+        ]),
+    )
+    .await;
+
+    let items = lidarr.activity().await.unwrap();
+    let states: Vec<_> = items.iter().map(|item| item.state.clone()).collect();
+    assert_eq!(
+        states,
+        [
+            DownloadState::Paused,
+            DownloadState::Queued,
+            DownloadState::Stalled,
+            DownloadState::Delayed,
+            DownloadState::ClientUnavailable,
+            DownloadState::ImportBlocked,
+            DownloadState::Other("sideways".into()),
+        ]
+    );
+    assert_eq!(
+        items[1].message.as_deref(),
+        Some("qBittorrent is downloading metadata")
+    );
+    let stuck: Vec<_> = items
+        .iter()
+        .filter(|item| item.needs_attention())
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(stuck, ["6"], "a stalled torrent may recover by itself");
+}
+
+/// Two downloads, the first holding two albums.
+fn two_downloads() -> Value {
+    json!([
+        {
+            "id": 31, "downloadId": "ABC", "title": "Somebody - Discography", "albumId": 12,
+            "size": 100.0, "sizeleft": 60.0, "status": "downloading",
+            "album": { "title": "Second", "foreignAlbumId": "rg-2" }
+        },
+        { "id": 40, "downloadId": "DEF", "title": "Other", "albumId": 20, "status": "queued" },
+        {
+            "id": 30, "downloadId": "ABC", "title": "Somebody - Discography", "albumId": 11,
+            "size": 100.0, "sizeleft": 60.0, "status": "downloading",
+            "album": { "title": "First", "foreignAlbumId": "rg-1" }
+        }
+    ])
+}
+
+#[tokio::test]
+async fn a_release_with_several_albums_is_one_download() {
+    let (server, lidarr) = setup().await;
+    mount_queue(&server, two_downloads()).await;
+    let items = lidarr.activity().await.unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].id, "30", "the same ID whatever the order");
+    let titles: Vec<_> = items[0].albums.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(titles, ["Second", "First"]);
+    assert_eq!(items[0].progress, 0.4);
+    assert_eq!(items[1].id, "40");
+}
+
+#[tokio::test]
+async fn refreshing_asks_lidarr_to_check_its_download_clients() {
+    let (server, lidarr) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/lidarr/api/v1/command"))
+        .and(body_json(json!({ "name": "RefreshMonitoredDownloads" })))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lidarr.refresh_downloads().await.unwrap();
+}
+
+#[tokio::test]
+async fn removing_a_download_deletes_it_without_blocking_or_searching() {
+    let (server, lidarr) = setup().await;
+    Mock::given(method("DELETE"))
+        .and(path("/lidarr/api/v1/queue/30"))
+        .and(query_param("removeFromClient", "true"))
+        .and(query_param("blocklist", "false"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    lidarr.remove_download("30").await.unwrap();
+    // Anything else has left the queue.
+    assert_eq!(
+        lidarr.remove_download("99").await.unwrap_err(),
+        ProviderError::NotFound
+    );
+}
+
+#[tokio::test]
+async fn retrying_blocks_the_release_and_searches_once_for_all_its_albums() {
+    let (server, lidarr) = setup().await;
+    mount_queue(&server, two_downloads()).await;
+    Mock::given(method("DELETE"))
+        .and(path("/lidarr/api/v1/queue/30"))
+        .and(query_param("removeFromClient", "true"))
+        .and(query_param("blocklist", "true"))
+        // Lidarr's own search depends on a setting; ours doesn't.
+        .and(query_param("skipRedownload", "true"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/lidarr/api/v1/command"))
+        .and(body_json(
+            json!({ "name": "AlbumSearch", "albumIds": [11, 12] }),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 1 })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    lidarr.retry_download("30").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_retry_says_how_far_it_got() {
+    // The release couldn't be removed: no search.
+    let (server, lidarr) = setup().await;
+    mount_queue(&server, two_downloads()).await;
+    Mock::given(method("DELETE"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(json!({ "message": "client is down" })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let error = lidarr.retry_download("30").await.unwrap_err();
+    assert!(error.to_string().contains("client is down"), "{error}");
+    assert_eq!(
+        lidarr.retry_download("99").await.unwrap_err(),
+        ProviderError::NotFound
+    );
+
+    // Removed and blocked, but no search.
+    let (server, lidarr) = setup().await;
+    mount_queue(&server, two_downloads()).await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let error = lidarr.retry_download("40").await.unwrap_err();
+    assert!(error.to_string().contains("was blocked"), "{error}");
+}
+
+#[tokio::test]
+async fn recent_failures_say_why() {
+    let (server, lidarr) = setup().await;
+    // The latest page is filtered by the event's number.
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/history"))
+        .and(query_param("eventType", "4"))
+        .respond_with(ok(json!({ "records": [
+            { "id": 1, "date": "2026-01-02T10:00:00Z", "eventType": "downloadFailed",
+              "sourceTitle": "Somebody.New.One",
+              "data": { "message": "Encrypted download detected", "releaseGroup": null },
+              "album": { "title": "New One", "foreignAlbumId": "rg-new" },
+              "artist": { "artistName": "Somebody" } }
+        ]})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/history/since"))
+        .and(query_param("eventType", "downloadFailed"))
+        .respond_with(ok(json!([
+            { "id": 2, "date": "2026-01-03T10:00:00Z", "eventType": "downloadFailed",
+              "sourceTitle": "Gone.Album", "data": { "message": "Manually marked as failed" } },
+            { "id": 1, "date": "2026-01-02T10:00:00Z", "eventType": "downloadFailed",
+              "data": { "message": "Failed download detected" } }
+        ])))
+        .mount(&server)
+        .await;
+
+    let latest = lidarr.recent_failures(None).await.unwrap();
+    assert_eq!(latest[0].album_title.as_deref(), Some("New One"));
+    assert_eq!(
+        latest[0].message.as_deref(),
+        Some("Encrypted download detected")
+    );
+    assert!(!latest[0].by_user);
+
+    let since = lidarr
+        .recent_failures(Some("2026-01-02T10:00:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(since[0].album_title.as_deref(), Some("Gone.Album"));
+    assert!(since[0].by_user);
+    assert_eq!(since[1].message, None, "that's no reason");
 }
 
 #[tokio::test]
@@ -362,4 +602,6 @@ async fn web_link_points_at_the_artist_page() {
     let (_server, lidarr) = setup().await;
     let url = lidarr.web_url_for_artist(&Mbid::new("abc")).unwrap();
     assert!(url.ends_with("/lidarr/artist/abc"), "{url}");
+    let url = lidarr.web_url_for_downloads().unwrap();
+    assert!(url.ends_with("/lidarr/activity/queue"), "{url}");
 }

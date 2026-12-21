@@ -2,6 +2,7 @@
 
 mod app;
 mod dialog;
+mod downloads;
 mod format;
 mod icons;
 mod images;

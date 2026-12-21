@@ -19,6 +19,8 @@ pub struct AcquisitionCapabilities {
     pub monitoring: bool,
     /// `activity()` reports download progress.
     pub progress: bool,
+    /// Downloads can be removed or retried.
+    pub manage_downloads: bool,
 }
 
 /// An artist as the acquisition provider knows it, tracked or not.
@@ -198,19 +200,65 @@ impl AcquisitionOptions {
     }
 }
 
-/// One item in the download queue.
+/// Where a download is on its way into the library.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DownloadState {
+    /// The download client hasn't started it yet.
+    Queued,
+    /// Held back on purpose, in case a better release turns up.
+    Delayed,
+    /// Waiting for a download client that can't be reached.
+    ClientUnavailable,
+    Paused,
+    Downloading,
+    /// The download client has trouble with it (no peers, say); it may recover by itself.
+    Stalled,
+    /// Downloaded, waiting to be imported.
+    ImportPending,
+    Importing,
+    /// Downloaded, but the provider won't import it without help.
+    ImportBlocked,
+    Failed,
+    /// Anything else, as the provider names it.
+    Other(String),
+}
+
+/// An album a download holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadAlbum {
+    pub title: String,
+    pub mbid: Mbid,
+}
+
+/// One download in the queue. It may hold several albums (a discography, say).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadItem {
+    /// Stays the same for as long as the download is in the queue.
     pub id: String,
+    /// The release's name.
     pub title: String,
     pub artist_name: Option<String>,
-    pub album_title: Option<String>,
-    pub album_mbid: Option<Mbid>,
+    pub albums: Vec<DownloadAlbum>,
     /// 0.0 to 1.0.
     pub progress: f32,
-    pub status: String,
+    pub state: DownloadState,
     pub time_left: Option<Duration>,
-    pub error: Option<String>,
+    /// What the provider or its download client says about it; not always a problem.
+    pub message: Option<String>,
+    /// The provider flags a warning or an error.
+    pub problem: bool,
+}
+
+impl DownloadItem {
+    /// Whether it's stuck until someone steps in. Stalled downloads don't count: they come and
+    /// go by themselves.
+    pub fn needs_attention(&self) -> bool {
+        match self.state {
+            DownloadState::Failed | DownloadState::ImportBlocked => true,
+            DownloadState::ImportPending | DownloadState::Importing => self.problem,
+            _ => false,
+        }
+    }
 }
 
 /// Something finished importing into the music folder.
@@ -222,6 +270,20 @@ pub struct ImportedItem {
     pub album_mbid: Option<Mbid>,
     /// RFC 3339 timestamp from the provider.
     pub date: String,
+}
+
+/// An album whose download failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedItem {
+    pub id: String,
+    pub artist_name: Option<String>,
+    pub album_title: Option<String>,
+    pub album_mbid: Option<Mbid>,
+    /// RFC 3339 timestamp from the provider.
+    pub date: String,
+    pub message: Option<String>,
+    /// Someone marked it as failed (here or in the provider), rather than it failing by itself.
+    pub by_user: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,12 +315,26 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     /// Search indexers for an album now.
     async fn search_album_now(&self, album_mbid: &Mbid) -> Result<()>;
 
+    /// The download queue.
     async fn activity(&self) -> Result<Vec<DownloadItem>>;
+    /// Ask for fresh progress now. Providers may only check their download clients now and then;
+    /// what this turns up shows in `activity()` a moment later.
+    async fn refresh_downloads(&self) -> Result<()>;
+    /// Cancel a download and delete its files. Its albums stay wanted. `NotFound` if it has left
+    /// the queue.
+    async fn remove_download(&self, id: &str) -> Result<()>;
+    /// Cancel a download, never pick that release again, and search for another one.
+    async fn retry_download(&self, id: &str) -> Result<()>;
     /// Imports completed since `since` (RFC 3339), newest first.
     async fn recent_imports(&self, since: Option<&str>) -> Result<Vec<ImportedItem>>;
+    /// Downloads that failed since `since` (RFC 3339), newest first. A failed download may leave
+    /// the queue at once, so `activity()` can miss it.
+    async fn recent_failures(&self, since: Option<&str>) -> Result<Vec<FailedItem>>;
 
     /// A link to open the artist in the provider's own web UI, if it has one.
     fn web_url_for_artist(&self, artist_mbid: &Mbid) -> Option<String>;
+    /// A link to open the download queue in the provider's own web UI, if it has one.
+    fn web_url_for_downloads(&self) -> Option<String>;
 }
 
 #[cfg(test)]
@@ -270,6 +346,27 @@ mod tests {
             id,
             name: format!("#{id}"),
         }
+    }
+
+    #[test]
+    fn attention_is_for_downloads_that_wont_recover() {
+        let item = |state, problem| DownloadItem {
+            id: "1".into(),
+            title: "Release".into(),
+            artist_name: None,
+            albums: Vec::new(),
+            progress: 0.0,
+            state,
+            time_left: None,
+            message: None,
+            problem,
+        };
+        assert!(item(DownloadState::ImportBlocked, false).needs_attention());
+        assert!(item(DownloadState::Failed, false).needs_attention());
+        assert!(item(DownloadState::ImportPending, true).needs_attention());
+        assert!(!item(DownloadState::ImportPending, false).needs_attention());
+        assert!(!item(DownloadState::Stalled, true).needs_attention());
+        assert!(!item(DownloadState::Downloading, true).needs_attention());
     }
 
     #[test]

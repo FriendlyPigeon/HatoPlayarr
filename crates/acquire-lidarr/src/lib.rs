@@ -11,9 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use music_core::{
     AcquisitionCapabilities, AcquisitionOptions, AcquisitionProvider, AcquisitionStatus,
-    AlbumAcquisitionState, DownloadItem, ImportedItem, Mbid, MonitorMode, NamedOption,
-    ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result,
-    RootFolder, TrackedArtist,
+    AlbumAcquisitionState, DownloadAlbum, DownloadItem, DownloadState, FailedItem, ImportedItem,
+    Mbid, MonitorMode, NamedOption, ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack,
+    RequestOptions, RequestTarget, Result, RootFolder, TrackedArtist,
 };
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
@@ -149,6 +149,57 @@ impl LidarrProvider {
         Ok(page.records)
     }
 
+    /// Take a download out of the queue and delete its files. With `blocklist`, Lidarr won't
+    /// grab that release again. Its own search for another depends on a setting, so that's
+    /// turned off here and left to the caller.
+    async fn delete_download(&self, id: &str, blocklist: bool) -> Result<()> {
+        self.call::<Value>(
+            Method::DELETE,
+            &format!("queue/{id}"),
+            &[
+                ("removeFromClient", "true".into()),
+                ("blocklist", blocklist.to_string()),
+                ("skipRedownload", blocklist.to_string()),
+            ],
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// History entries of one kind: everything since `since`, or else the latest.
+    async fn history(&self, event: Event, since: Option<&str>) -> Result<Vec<wire::HistoryItem>> {
+        let include = [
+            ("includeArtist", "true".to_owned()),
+            ("includeAlbum", "true".to_owned()),
+        ];
+        let mut items: Vec<wire::HistoryItem> = match since {
+            Some(date) => {
+                let mut query = vec![("date", date.into()), ("eventType", event.name().into())];
+                query.extend(include);
+                self.get("history/since", &query).await?
+            }
+            None => {
+                let mut query = vec![
+                    ("page", "1".into()),
+                    ("pageSize", "50".into()),
+                    ("sortKey", "date".into()),
+                    ("sortDirection", "descending".into()),
+                    // By number here, unlike `history/since`.
+                    ("eventType", event.number().to_string()),
+                ];
+                query.extend(include);
+                self.get::<wire::HistoryPage>("history", &query)
+                    .await?
+                    .records
+            }
+        };
+        items.retain(|item| item.event_type.as_deref() == Some(event.name()));
+        // RFC 3339 timestamps from one server sort correctly as text.
+        items.sort_by(|a, b| b.date.cmp(&a.date));
+        Ok(items)
+    }
+
     /// Root folder and profiles: the caller's choice, else the root folder's defaults, else
     /// the first of each.
     async fn defaults(&self, options: &RequestOptions) -> Result<(String, i64, i64)> {
@@ -189,18 +240,18 @@ impl LidarrProvider {
         )
         .await?;
         if search {
-            self.search(album_id).await?;
+            self.search(vec![album_id]).await?;
         }
         Ok(())
     }
 
-    async fn search(&self, album_id: i64) -> Result<()> {
+    async fn search(&self, album_ids: Vec<i64>) -> Result<()> {
         self.send(
             Method::POST,
             "command",
             &wire::Command {
                 name: "AlbumSearch",
-                album_ids: Some(vec![album_id]),
+                album_ids: Some(album_ids),
                 artist_id: None,
             },
         )
@@ -474,45 +525,105 @@ fn parse_time_left(text: &str) -> Option<Duration> {
     )
 }
 
-fn download_item(item: wire::QueueItem) -> DownloadItem {
-    let progress = match (item.size, item.sizeleft) {
+fn progress(item: &wire::QueueItem) -> f32 {
+    match (item.size, item.sizeleft) {
         (Some(size), Some(left)) if size > 0.0 => ((size - left) / size).clamp(0.0, 1.0) as f32,
         _ => 0.0,
-    };
+    }
+}
+
+fn download_state(item: &wire::QueueItem) -> DownloadState {
+    // Lidarr's own state stays "downloading" until all files are in, whatever the download
+    // client is really doing; until then the client's status says more.
+    let state = item
+        .tracked_download_state
+        .as_deref()
+        .filter(|state| *state != "downloading")
+        .or(item.status.as_deref())
+        .or(item.tracked_download_state.as_deref())
+        .unwrap_or("queued");
+    match state {
+        "queued" => DownloadState::Queued,
+        "delay" | "fallback" => DownloadState::Delayed,
+        "downloadClientUnavailable" => DownloadState::ClientUnavailable,
+        "paused" => DownloadState::Paused,
+        "downloading" => DownloadState::Downloading,
+        "warning" => DownloadState::Stalled,
+        "completed" | "importPending" => DownloadState::ImportPending,
+        "importing" => DownloadState::Importing,
+        "importBlocked" | "importFailed" => DownloadState::ImportBlocked,
+        "failed" | "downloadFailed" | "downloadFailedPending" => DownloadState::Failed,
+        other => DownloadState::Other(other.to_owned()),
+    }
+}
+
+/// Whether two queue records belong to one download: a release holding several albums has a
+/// record for each.
+fn same_download(a: &wire::QueueItem, b: &wire::QueueItem) -> bool {
+    a.id == b.id
+        || a.download_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && b.download_id.as_deref() == Some(id))
+}
+
+/// The queue's records as downloads, in the queue's order.
+fn downloads(records: Vec<wire::QueueItem>) -> Vec<DownloadItem> {
+    let mut groups: Vec<Vec<wire::QueueItem>> = Vec::new();
+    for record in records {
+        match groups
+            .iter_mut()
+            .find(|group| same_download(&group[0], &record))
+        {
+            Some(group) => group.push(record),
+            None => groups.push(vec![record]),
+        }
+    }
+    groups.iter().map(|group| download_item(group)).collect()
+}
+
+/// One download from its records (at least one), which differ only in their album.
+fn download_item(records: &[wire::QueueItem]) -> DownloadItem {
+    let item = &records[0];
     let problem = matches!(
         item.tracked_download_status.as_deref(),
         Some("warning" | "error")
     );
-    let error = item
-        .error_message
-        .clone()
-        .filter(|m| !m.is_empty())
-        .or_else(|| {
-            problem.then(|| {
-                item.status_messages
-                    .iter()
-                    .flat_map(|m| m.messages.iter().cloned().chain(m.title.clone()))
-                    .next()
-                    .unwrap_or_else(|| "Needs attention in Lidarr".into())
-            })
-        });
+    let from_client = item.error_message.clone().filter(|m| !m.is_empty());
+    let message = if problem {
+        // Lidarr's reason for flagging it.
+        item.status_messages
+            .iter()
+            .flat_map(|m| m.messages.iter().cloned().chain(m.title.clone()))
+            .find(|m| !m.is_empty())
+            .or(from_client)
+            .or_else(|| Some("Needs attention in Lidarr".into()))
+    } else {
+        from_client
+    };
     DownloadItem {
-        id: item.id.to_string(),
+        // Any of the records' IDs stands for the whole download; the smallest stays the same
+        // however the records are ordered.
+        id: records
+            .iter()
+            .map(|record| record.id)
+            .min()
+            .unwrap_or_default()
+            .to_string(),
         title: item.title.clone().unwrap_or_default(),
         artist_name: item.artist.as_ref().map(|a| a.artist_name.clone()),
-        album_title: item.album.as_ref().map(|a| a.title.clone()),
-        album_mbid: item
-            .album
-            .as_ref()
-            .map(|a| Mbid::new(a.foreign_album_id.clone())),
-        progress,
-        status: item
-            .tracked_download_state
-            .clone()
-            .or(item.status.clone())
-            .unwrap_or_else(|| "queued".into()),
+        albums: records
+            .iter()
+            .filter_map(|record| record.album.as_ref())
+            .map(|album| DownloadAlbum {
+                title: album.title.clone(),
+                mbid: Mbid::new(album.foreign_album_id.clone()),
+            })
+            .collect(),
+        progress: progress(item),
+        state: download_state(item),
         time_left: item.timeleft.as_deref().and_then(parse_time_left),
-        error,
+        message,
+        problem,
     }
 }
 
@@ -526,7 +637,54 @@ fn imported_item(item: wire::HistoryItem) -> ImportedItem {
     }
 }
 
-const IMPORTED: &str = "downloadImported";
+/// What Lidarr records when someone blocklists a download or marks it as failed.
+const FAILED_BY_USER: &str = "Manually marked as failed";
+/// What it records when the download client gave no reason, which says nothing new.
+const FAILED_WITHOUT_REASON: &str = "Failed download detected";
+
+fn failed_item(item: wire::HistoryItem) -> FailedItem {
+    let message = item
+        .data
+        .and_then(|mut data| data.remove("message").flatten())
+        .filter(|m| !m.is_empty() && m != FAILED_WITHOUT_REASON);
+    FailedItem {
+        id: item.id.to_string(),
+        artist_name: item.artist.map(|a| a.artist_name),
+        // Without the album, the release's name says what it was.
+        album_title: item
+            .album
+            .as_ref()
+            .map(|a| a.title.clone())
+            .or(item.source_title),
+        album_mbid: item.album.map(|a| Mbid::new(a.foreign_album_id)),
+        date: item.date,
+        by_user: message.as_deref() == Some(FAILED_BY_USER),
+        message,
+    }
+}
+
+/// The kinds of history entry the app asks for.
+#[derive(Debug, Clone, Copy)]
+enum Event {
+    Imported,
+    Failed,
+}
+
+impl Event {
+    fn name(self) -> &'static str {
+        match self {
+            Event::Imported => "downloadImported",
+            Event::Failed => "downloadFailed",
+        }
+    }
+
+    fn number(self) -> u8 {
+        match self {
+            Event::Imported => 8,
+            Event::Failed => 4,
+        }
+    }
+}
 
 #[async_trait]
 impl AcquisitionProvider for LidarrProvider {
@@ -541,6 +699,7 @@ impl AcquisitionProvider for LidarrProvider {
             request_track: false,
             monitoring: true,
             progress: true,
+            manage_downloads: true,
         }
     }
 
@@ -625,7 +784,7 @@ impl AcquisitionProvider for LidarrProvider {
             .into_iter()
             .filter_map(|item| {
                 let album = item.album_id?;
-                Some((album, download_item(item).progress))
+                Some((album, progress(&item)))
             })
             .collect();
         Ok(albums?
@@ -692,48 +851,70 @@ impl AcquisitionProvider for LidarrProvider {
             .tracked_album(album_mbid)
             .await?
             .ok_or(ProviderError::NotFound)?;
-        self.search(album.tracked_id().expect("tracked")).await
+        self.search(vec![album.tracked_id().expect("tracked")])
+            .await
     }
 
     async fn activity(&self) -> Result<Vec<DownloadItem>> {
-        Ok(self.queue().await?.into_iter().map(download_item).collect())
+        Ok(downloads(self.queue().await?))
+    }
+
+    async fn refresh_downloads(&self) -> Result<()> {
+        // Lidarr does this once a minute by itself, and ignores it while one is already waiting.
+        self.send(
+            Method::POST,
+            "command",
+            &wire::Command {
+                name: "RefreshMonitoredDownloads",
+                album_ids: None,
+                artist_id: None,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn remove_download(&self, id: &str) -> Result<()> {
+        self.delete_download(id, false).await
+    }
+
+    async fn retry_download(&self, id: &str) -> Result<()> {
+        // Which albums to search for, while the queue still knows.
+        let queue = self.queue().await?;
+        let download = queue
+            .iter()
+            .find(|item| item.id.to_string() == id)
+            .ok_or(ProviderError::NotFound)?;
+        let mut albums: Vec<i64> = queue
+            .iter()
+            .filter(|item| same_download(item, download))
+            .filter_map(|item| item.album_id)
+            .collect();
+        albums.sort_unstable();
+        albums.dedup();
+
+        if albums.is_empty() {
+            return Err(ProviderError::Other(
+                "Lidarr doesn't know which album this is, so it can't search for another".into(),
+            ));
+        }
+
+        self.delete_download(id, true).await?;
+        self.search(albums).await.map_err(|error| {
+            ProviderError::Other(format!(
+                "The release was blocked, but the new search didn't start: {error}"
+            ))
+        })
     }
 
     async fn recent_imports(&self, since: Option<&str>) -> Result<Vec<ImportedItem>> {
-        let mut items: Vec<wire::HistoryItem> = match since {
-            Some(date) => {
-                self.get(
-                    "history/since",
-                    &[
-                        ("date", date.into()),
-                        ("eventType", IMPORTED.into()),
-                        ("includeArtist", "true".into()),
-                        ("includeAlbum", "true".into()),
-                    ],
-                )
-                .await?
-            }
-            None => {
-                let page: wire::HistoryPage = self
-                    .get(
-                        "history",
-                        &[
-                            ("page", "1".into()),
-                            ("pageSize", "50".into()),
-                            ("sortKey", "date".into()),
-                            ("sortDirection", "descending".into()),
-                            ("includeArtist", "true".into()),
-                            ("includeAlbum", "true".into()),
-                        ],
-                    )
-                    .await?;
-                page.records
-            }
-        };
-        items.retain(|item| item.event_type.as_deref() == Some(IMPORTED));
-        // RFC 3339 timestamps from one server sort correctly as text.
-        items.sort_by(|a, b| b.date.cmp(&a.date));
+        let items = self.history(Event::Imported, since).await?;
         Ok(items.into_iter().map(imported_item).collect())
+    }
+
+    async fn recent_failures(&self, since: Option<&str>) -> Result<Vec<FailedItem>> {
+        let items = self.history(Event::Failed, since).await?;
+        Ok(items.into_iter().map(failed_item).collect())
     }
 
     fn web_url_for_artist(&self, artist_mbid: &Mbid) -> Option<String> {
@@ -741,6 +922,10 @@ impl AcquisitionProvider for LidarrProvider {
             .join(&format!("artist/{artist_mbid}"))
             .ok()
             .map(String::from)
+    }
+
+    fn web_url_for_downloads(&self) -> Option<String> {
+        self.root.join("activity/queue").ok().map(String::from)
     }
 }
 

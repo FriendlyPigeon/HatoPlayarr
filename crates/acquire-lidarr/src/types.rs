@@ -1,6 +1,8 @@
 //! Lidarr API v1 wire types. Lenient: every field defaults, so new or missing fields across
 //! Lidarr versions don't break decoding.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -136,6 +138,8 @@ pub struct StatusMessage {
 pub struct QueueItem {
     pub id: i64,
     pub title: Option<String>,
+    /// The download client's ID, shared by the records of a release holding several albums.
+    pub download_id: Option<String>,
     pub album_id: Option<i64>,
     pub album: Option<Album>,
     pub artist: Option<Artist>,
@@ -165,6 +169,8 @@ pub struct HistoryItem {
     pub source_title: Option<String>,
     pub album: Option<Album>,
     pub artist: Option<Artist>,
+    /// Details by event type, such as a failure's `message`.
+    pub data: Option<HashMap<String, Option<String>>>,
 }
 
 /// One validation failure, as Lidarr reports a 400.

@@ -181,6 +181,19 @@ pub fn add_artist_button<'a>(ctx: &Ctx<'a>, mbid: &Mbid, name: &str) -> Element<
     widgets::pill_button(Icon::Add, label, message)
 }
 
+/// A quiet "Open in Lidarr" for a page or section title.
+pub fn open_button<'a>(url: String) -> Element<'a, Message> {
+    button(
+        row![icon(Icon::Open, 14.0), text("Open in Lidarr").size(13)]
+            .spacing(6)
+            .align_y(Alignment::Center),
+    )
+    .padding([4, 10])
+    .style(theme::flat(false))
+    .on_press(Message::OpenUrl(url))
+    .into()
+}
+
 /// A card for an artist that isn't in the library; opens its acquisition page.
 pub fn remote_artist_card<'a>(
     images: &'a Images,
@@ -286,16 +299,7 @@ pub fn missing_section<'a>(
         .spacing(12)
         .align_y(Alignment::Center);
     if let Some(url) = web_url {
-        title = title.push(Space::new().width(Fill)).push(
-            button(
-                row![icon(Icon::Open, 14.0), text("Open in Lidarr").size(13)]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            )
-            .padding([4, 10])
-            .style(theme::flat(false))
-            .on_press(Message::OpenUrl(url)),
-        );
+        title = title.push(Space::new().width(Fill)).push(open_button(url));
     }
     let body: Element<'a, Message> = match section {
         Section::Idle => return None,

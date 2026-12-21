@@ -1,13 +1,14 @@
 //! Modal dialogs over the whole window: adding songs to a playlist, naming a new playlist, and
-//! confirming a delete. The app keeps at most one open.
+//! confirming a delete or what to do with a download. The app keeps at most one open.
 
 use iced::widget::{
     Space, button, column, container, mouse_area, opaque, row, scrollable, text, text_input,
 };
 use iced::{Alignment, Element, Fill};
-use music_core::{Playlist, PlaylistId};
+use music_core::{DownloadItem, Playlist, PlaylistId};
 
 use crate::app::Message;
+use crate::downloads::{self, Action};
 use crate::format;
 use crate::icons::{Icon, tinted};
 use crate::source::SongSource;
@@ -38,6 +39,12 @@ pub enum Dialog {
         playlist: Playlist,
         busy: bool,
     },
+    /// Cancel a download, or replace it with another release.
+    Download {
+        item: Box<DownloadItem>,
+        action: Action,
+        busy: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +56,7 @@ pub enum Event {
     Create,
     /// Add the dialog's songs to this playlist.
     Pick(PlaylistId),
-    /// Go ahead with the delete.
+    /// Go ahead with what the dialog asked about.
     Confirm,
 }
 
@@ -69,7 +76,8 @@ impl Dialog {
         match self {
             Dialog::AddToPlaylist { busy, .. }
             | Dialog::NewPlaylist { busy, .. }
-            | Dialog::Delete { busy, .. } => *busy = value,
+            | Dialog::Delete { busy, .. }
+            | Dialog::Download { busy, .. } => *busy = value,
         }
     }
 }
@@ -89,6 +97,7 @@ pub fn view<'a>(dialog: &'a Dialog, playlists: &'a [Playlist]) -> Element<'a, Me
         } => add_to_playlist(what, filter, name, *busy, playlists),
         Dialog::NewPlaylist { name, busy } => new_playlist(name, *busy),
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
+        Dialog::Download { item, action, busy } => download(item, *action, *busy),
     };
     let card = opaque(
         container(content)
@@ -230,18 +239,57 @@ fn new_playlist(name: &str, busy: bool) -> Element<'_, Message> {
 }
 
 fn delete(playlist: &Playlist, busy: bool) -> Element<'_, Message> {
+    confirm(
+        format!("Delete “{}”?", playlist.name),
+        "The playlist is removed from your server. Its songs stay in your library.",
+        "Delete",
+        busy,
+    )
+}
+
+fn download(item: &DownloadItem, action: Action, busy: bool) -> Element<'_, Message> {
+    let album = downloads::album_line(item);
+    let several = item.albums.len() > 1;
+    match action {
+        Action::Remove => confirm(
+            format!("Remove “{album}”?"),
+            if several {
+                "This cancels the download and deletes its files. Lidarr still wants the albums, \
+                 so it may download them again."
+            } else {
+                "This cancels the download and deletes its files. Lidarr still wants the album, \
+                 so it may download it again."
+            },
+            "Remove",
+            busy,
+        ),
+        Action::Retry => confirm(
+            format!("Find another release of “{album}”?"),
+            "This cancels the download, deletes its files and blocks this release in Lidarr, \
+             then searches for another one.",
+            "Block and search",
+            busy,
+        ),
+    }
+}
+
+/// A question with Cancel and a button that destroys something.
+fn confirm<'a>(
+    title: String,
+    consequences: &'a str,
+    action: &'a str,
+    busy: bool,
+) -> Element<'a, Message> {
     column![
-        title_bar(format!("Delete “{}”?", playlist.name)),
-        text("The playlist is removed from your server. Its songs stay in your library.")
-            .size(14)
-            .color(theme::MUTED),
+        title_bar(title),
+        text(consequences).size(14).color(theme::MUTED),
         row![
             Space::new().width(Fill),
             button(text("Cancel").size(14))
                 .padding([8, 16])
                 .style(theme::pill)
                 .on_press(send(Event::Close)),
-            button(text("Delete").size(14))
+            button(text(action).size(14))
                 .padding([8, 16])
                 .style(theme::danger_pill)
                 .on_press_maybe((!busy).then(|| send(Event::Confirm))),

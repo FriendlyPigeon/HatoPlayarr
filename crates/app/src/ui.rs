@@ -32,22 +32,29 @@ pub const QUEUE_SCROLL: &str = "queue";
 
 pub fn sidebar(app: &App) -> Element<'_, Message> {
     let section = app.router.current_route().map(Route::section);
-    let nav = |kind: Icon, label: &'static str, route: Route| -> Element<'_, Message> {
+    let nav_with = |kind: Icon,
+                    label: &'static str,
+                    route: Route,
+                    badge: Option<Element<'static, Message>>|
+     -> Element<'_, Message> {
         let selected = section.as_ref() == Some(&route);
-        button(
-            row![
-                tinted(kind, 20.0, selected.then_some(theme::ACCENT)),
-                text(label).size(14)
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .width(Fill)
-        .padding([8, 12])
-        .style(theme::nav(selected))
-        .on_press(Message::Navigate(route))
-        .into()
+        let mut content = row![
+            tinted(kind, 20.0, selected.then_some(theme::ACCENT)),
+            text(label).size(14)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        if let Some(badge) = badge {
+            content = content.push(Space::new().width(Fill)).push(badge);
+        }
+        button(content)
+            .width(Fill)
+            .padding([8, 12])
+            .style(theme::nav(selected))
+            .on_press(Message::Navigate(route))
+            .into()
     };
+    let nav = |kind, label, route| nav_with(kind, label, route, None);
 
     let history = row![
         icon_button(
@@ -80,7 +87,12 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
             .push(nav(Icon::Note, "Songs", Route::Songs));
     }
     if app.lidarr.is_some() {
-        items = items.push(nav(Icon::Activity, "Activity", Route::Activity));
+        items = items.push(nav_with(
+            Icon::Activity,
+            "Activity",
+            Route::Activity,
+            downloads_badge(app),
+        ));
     }
     if app.library.is_some() {
         items = items
@@ -96,6 +108,22 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
         .height(Fill)
         .style(theme::sidebar)
         .into()
+}
+
+/// How many downloads there are, in orange when one needs attention.
+fn downloads_badge(app: &App) -> Option<Element<'static, Message>> {
+    let (count, attention) = app.downloads.count()?;
+    let color = if attention {
+        theme::WARNING
+    } else {
+        theme::ACCENT
+    };
+    Some(
+        container(text(count).size(11))
+            .padding([2, 8])
+            .style(theme::badge(color))
+            .into(),
+    )
 }
 
 /// The playlists by name under "Playlists", filling the sidebar's free space (scrolls if long).

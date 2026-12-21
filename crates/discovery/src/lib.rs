@@ -186,15 +186,49 @@ pub async fn similar_not_in_library(
         .collect())
 }
 
-/// Watches the acquisition provider for finished imports and asks the library to rescan.
+/// How far one kind of provider history has been read, to tell new entries from old ones.
 ///
-/// The first check only records where history ends, so starting the app never triggers a
-/// rescan for old imports.
+/// The first read only records where history ends, so starting the app never reports what
+/// happened before.
+#[derive(Debug, Default, Clone)]
+pub struct HistoryCursor {
+    /// Date of the newest entry seen (RFC 3339, as the provider reports it).
+    newest: Option<String>,
+    primed: bool,
+}
+
+impl HistoryCursor {
+    /// Date of the newest entry seen; ask for entries since then in the next check.
+    pub fn date(&self) -> Option<&str> {
+        self.newest.as_deref()
+    }
+
+    /// Move past `entries`; return the ones not seen before.
+    pub fn advance<T>(&mut self, entries: Vec<T>, date: impl Fn(&T) -> &String) -> Vec<T> {
+        let fresh: Vec<T> = entries
+            .into_iter()
+            .filter(|entry| {
+                self.newest
+                    .as_ref()
+                    .is_none_or(|newest| date(entry) > newest)
+            })
+            .collect();
+        if let Some(newest) = fresh.iter().map(&date).max() {
+            self.newest = Some(newest.clone());
+        }
+        if self.primed {
+            fresh
+        } else {
+            self.primed = true;
+            Vec::new()
+        }
+    }
+}
+
+/// Watches the acquisition provider for finished imports and asks the library to rescan.
 #[derive(Debug, Default, Clone)]
 pub struct ImportWatcher {
-    /// Date of the newest import seen (RFC 3339, as the provider reports it).
-    cursor: Option<String>,
-    primed: bool,
+    history: HistoryCursor,
 }
 
 impl ImportWatcher {
@@ -204,7 +238,7 @@ impl ImportWatcher {
 
     /// Date of the newest import seen; pass to `recent_imports` for the next check.
     pub fn cursor(&self) -> Option<&str> {
-        self.cursor.as_deref()
+        self.history.date()
     }
 
     /// New imports since the last check. Rescans the library when there are any and
@@ -215,7 +249,7 @@ impl ImportWatcher {
         library: &dyn LibraryProvider,
         rescan: bool,
     ) -> Result<Vec<ImportedItem>> {
-        let imports = acquisition.recent_imports(self.cursor.as_deref()).await?;
+        let imports = acquisition.recent_imports(self.cursor()).await?;
         let fresh = self.advance(imports);
         if !fresh.is_empty()
             && rescan
@@ -228,23 +262,7 @@ impl ImportWatcher {
 
     /// Move the cursor past `imports`; return the ones not seen before.
     pub fn advance(&mut self, imports: Vec<ImportedItem>) -> Vec<ImportedItem> {
-        let fresh: Vec<ImportedItem> = imports
-            .into_iter()
-            .filter(|item| {
-                self.cursor
-                    .as_ref()
-                    .is_none_or(|cursor| &item.date > cursor)
-            })
-            .collect();
-        if let Some(newest) = fresh.iter().map(|item| &item.date).max() {
-            self.cursor = Some(newest.clone());
-        }
-        if self.primed {
-            fresh
-        } else {
-            self.primed = true;
-            Vec::new()
-        }
+        self.history.advance(imports, |item| &item.date)
     }
 }
 
@@ -419,6 +437,22 @@ mod tests {
             album_mbid: None,
             date: date.into(),
         }
+    }
+
+    #[test]
+    fn an_empty_history_still_counts_as_read() {
+        let mut cursor = HistoryCursor::default();
+        let read = |cursor: &mut HistoryCursor, dates: &[&str]| {
+            cursor
+                .advance(dates.iter().map(|d| (*d).to_owned()).collect(), |d| d)
+                .len()
+        };
+        assert_eq!(read(&mut cursor, &[]), 0);
+        assert_eq!(cursor.date(), None);
+        // Nothing had ever failed; the first failure is news.
+        assert_eq!(read(&mut cursor, &["2026-01-02T00:00:00Z"]), 1);
+        assert_eq!(cursor.date(), Some("2026-01-02T00:00:00Z"));
+        assert_eq!(read(&mut cursor, &["2026-01-02T00:00:00Z"]), 0);
     }
 
     #[test]

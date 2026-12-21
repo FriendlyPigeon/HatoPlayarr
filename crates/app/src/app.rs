@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use audio_engine::PlaybackEngine;
-use discovery::{ImportWatcher, LibraryArtists};
+use discovery::{HistoryCursor, ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
 use iced::widget::operation::{focus, scroll_by, scroll_to};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
@@ -14,10 +14,10 @@ use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboar
 use music_core::text::normalize_name;
 use music_core::{
     AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
-    ArtistProfile, ArtistProfileProvider, DownloadItem, ImportedItem, LibraryItemId,
+    ArtistProfile, ArtistProfileProvider, DownloadItem, FailedItem, ImportedItem, LibraryItemId,
     LibraryProvider, LyricsProvider, Mbid, Page as ResultPage, Playlist, PlaylistDetail,
-    PlaylistId, RemoteArtist, RequestTarget, SearchLimits, SearchResults, SimilarArtist,
-    SimilarityProvider, Song, SongId, SongSort, StreamOptions,
+    PlaylistId, ProviderError, RemoteArtist, RequestTarget, SearchLimits, SearchResults,
+    SimilarArtist, SimilarityProvider, Song, SongId, SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
@@ -26,6 +26,7 @@ use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 
 use crate::dialog::{self, Dialog};
+use crate::downloads::{self, Downloads};
 use crate::icons::Icon;
 use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
@@ -56,8 +57,8 @@ use crate::widgets::{self, MAIN_SCROLL};
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
-/// How often to look for finished imports (to rescan the library).
-const IMPORT_CHECK: Duration = Duration::from_secs(60);
+/// How often to look for finished imports (to rescan the library) and failed downloads.
+const HISTORY_CHECK: Duration = Duration::from_secs(60);
 /// Lidarr fetches a new artist's albums in the background; look again after this long.
 const ARTIST_REFRESH_DELAY: Duration = Duration::from_secs(6);
 /// Most similar artists fetched for an artist page.
@@ -94,11 +95,27 @@ pub enum Message {
     /// Re-check acquisition state on the current page (after a request).
     RefreshAcquisition,
     OpenUrl(String),
-    ImportTick,
-    ImportsChecked(Result<Vec<ImportedItem>, String>),
+    HistoryTick,
+    HistoryChecked {
+        imported: Result<Vec<ImportedItem>, String>,
+        failed: Result<Vec<FailedItem>, String>,
+    },
     Rescanned(Result<(), String>),
     ReloadLibraryArtists,
-    ActivityTick,
+
+    /// Time to check the download queue.
+    DownloadsTick,
+    /// A numbered check of the download queue finished.
+    DownloadsChecked(u64, Result<Vec<DownloadItem>, String>),
+    /// Lidarr was asked to get fresh progress from its download clients.
+    DownloadsRefreshed(Result<(), String>),
+    /// Ask before removing or replacing a download.
+    AskDownload {
+        item: Box<DownloadItem>,
+        action: downloads::Action,
+    },
+    /// What came of removing or replacing one.
+    DownloadChanged(Result<String, String>),
 
     /// Star or unstar (optimistic; reverted if the server refuses).
     ToggleStar(LibraryItemId, bool),
@@ -193,7 +210,8 @@ pub enum PageMessage {
     /// Show or hide singles, live releases, compilations and other releases.
     ToggleReleases,
     RemoteSearchLoaded(Result<RemoteResults, String>),
-    ActivityLoaded(Result<(Vec<DownloadItem>, Vec<ImportedItem>), String>),
+    /// Recent imports and failures for the Activity page.
+    ActivityLoaded(Result<(Vec<ImportedItem>, Vec<FailedItem>), String>),
 }
 
 /// Playlists: loading the list, opening dialogs, and what came of changes.
@@ -312,8 +330,12 @@ pub struct App {
     pub library_artists: LibraryArtists,
     pub pending: HashSet<Mbid>,
     pub requested: HashSet<Mbid>,
+    pub downloads: Downloads,
     imports: ImportWatcher,
-    imports_checking: bool,
+    /// Failures have a cursor of their own: the two histories aren't read at the same instant,
+    /// so a shared one could skip an entry.
+    failures: HistoryCursor,
+    history_checking: bool,
     /// Favorites changed this session, over what the loaded data says.
     starred: std::collections::HashMap<LibraryItemId, bool>,
     /// The library's playlists, `None` until first loaded.
@@ -387,8 +409,10 @@ impl App {
             library_artists: LibraryArtists::default(),
             pending: HashSet::new(),
             requested: HashSet::new(),
+            downloads: Downloads::default(),
             imports: ImportWatcher::new(),
-            imports_checking: false,
+            failures: HistoryCursor::default(),
+            history_checking: false,
             starred: std::collections::HashMap::new(),
             playlists: None,
             playlists_error: None,
@@ -468,13 +492,13 @@ impl App {
             subscriptions.push(window::frames().map(|_| Message::DragFrame));
         }
         if self.lidarr.is_some() {
-            if self.library.is_some() {
-                subscriptions.push(iced::time::every(IMPORT_CHECK).map(|_| Message::ImportTick));
-            }
-            if matches!(self.router.current_route(), Some(Route::Activity)) {
-                subscriptions
-                    .push(iced::time::every(activity::REFRESH).map(|_| Message::ActivityTick));
-            }
+            subscriptions.push(iced::time::every(HISTORY_CHECK).map(|_| Message::HistoryTick));
+            let check = if self.watching_downloads() {
+                downloads::CHECK_OPEN
+            } else {
+                downloads::CHECK
+            };
+            subscriptions.push(iced::time::every(check).map(|_| Message::DownloadsTick));
         }
         Subscription::batch(subscriptions)
     }
@@ -631,8 +655,8 @@ impl App {
                 Ok(()) => Task::none(),
                 Err(error) => self.toast(format!("Couldn't open the browser: {error}"), true),
             },
-            Message::ImportTick => self.check_imports(),
-            Message::ImportsChecked(result) => self.imports_checked(result),
+            Message::HistoryTick => self.check_history(),
+            Message::HistoryChecked { imported, failed } => self.history_checked(imported, failed),
             Message::Rescanned(result) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "library rescan failed");
@@ -644,13 +668,35 @@ impl App {
                 })
             }
             Message::ReloadLibraryArtists => self.load_library_artists(),
-            Message::ActivityTick => match self.router.current() {
-                Some(page) if matches!(page.screen, Screen::Activity(_)) => {
-                    let id = page.id;
-                    self.load_remote(id, true)
+            // The Activity page also loads its history here, if it's missing or outdated.
+            Message::DownloadsTick if self.watching_downloads() => self.load_current(),
+            Message::DownloadsTick => self.check_downloads(false),
+            Message::DownloadsChecked(check, result) => self.downloads_checked(check, result),
+            Message::DownloadsRefreshed(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "couldn't ask Lidarr for fresh download progress");
                 }
-                _ => Task::none(),
-            },
+                Task::none()
+            }
+            Message::AskDownload { item, action } => {
+                self.dialog = Some(Dialog::Download {
+                    item,
+                    action,
+                    busy: false,
+                });
+                Task::none()
+            }
+            Message::DownloadChanged(result) => {
+                if matches!(self.dialog, Some(Dialog::Download { .. })) {
+                    self.dialog = None;
+                }
+                let toast = match result {
+                    Ok(done) => self.toast(done, false),
+                    Err(error) => self.toast(error, true),
+                };
+                // Even a failure may have changed the queue, or been about an outdated one.
+                Task::batch([toast, self.check_downloads(true)])
+            }
 
             Message::ToggleStar(item, starred) => {
                 let Some(library) = self.library.clone() else {
@@ -849,7 +895,13 @@ impl App {
                     self.web_url(&state.mbid),
                     self.profiles.is_some(),
                 ),
-                Screen::Activity(state) => activity::view(page, state, self.lidarr.is_some()),
+                Screen::Activity(state) => {
+                    let provider = self.lidarr.as_ref().map(|lidarr| activity::Provider {
+                        manage: lidarr.provider.capabilities().manage_downloads,
+                        web_url: lidarr.provider.web_url_for_downloads(),
+                    });
+                    activity::view(page, state, &self.downloads, provider)
+                }
             },
         };
 
@@ -1244,15 +1296,7 @@ impl App {
                 Task::none()
             }
             (PageMessage::ActivityLoaded(result), Screen::Activity(state)) => {
-                state.loading = false;
-                match result {
-                    Ok((downloads, imports)) => {
-                        state.downloads = Some(downloads);
-                        state.imports = Some(imports);
-                        state.error = None;
-                    }
-                    Err(error) => state.error = Some(error),
-                }
+                state.loaded(result);
                 Task::none()
             }
             (PageMessage::ToggleBio, Screen::RemoteArtist(state)) => {
@@ -1497,6 +1541,7 @@ impl App {
                     form.lidarr_key.clear();
                     form.lidarr_status = Status::Idle;
                     self.lidarr = None;
+                    self.reset_acquisition();
                     self.settings.lidarr.url.clear();
                     self.settings.lidarr.api_key.clear();
                     return self.save_settings();
@@ -1722,23 +1767,26 @@ impl App {
             Screen::Activity(state) => {
                 if let Some(acquisition) = acquisition
                     && !state.loading
-                    && (force || state.downloads.is_none())
+                    && (force || state.stale)
                 {
                     state.loading = true;
+                    state.stale = false;
                     tasks.push(Task::perform(
                         async move {
-                            let (downloads, imports) = tokio::join!(
-                                acquisition.activity(),
-                                acquisition.recent_imports(None)
+                            let (imported, failed) = tokio::join!(
+                                acquisition.recent_imports(None),
+                                acquisition.recent_failures(None)
                             );
                             Ok((
-                                downloads.map_err(|e| describe(&e))?,
-                                imports.map_err(|e| describe(&e))?,
+                                imported.map_err(|e| describe(&e))?,
+                                failed.map_err(|e| describe(&e))?,
                             ))
                         },
                         move |result| to_page(PageMessage::ActivityLoaded(result)),
                     ));
                 }
+                // The queue may be from half a minute ago.
+                tasks.push(self.check_downloads(force));
             }
             _ => {}
         }
@@ -1780,6 +1828,7 @@ impl App {
                     self.requested.insert(key);
                     let toast = self.toast(message, false);
                     let refresh = self.refresh_acquisition();
+                    let downloads = self.check_downloads(true);
                     // A new artist's albums arrive from Lidarr's metadata server a bit later.
                     let later = if artist_added {
                         Task::perform(tokio::time::sleep(ARTIST_REFRESH_DELAY), |()| {
@@ -1788,7 +1837,7 @@ impl App {
                     } else {
                         Task::none()
                     };
-                    Task::batch([toast, refresh, later])
+                    Task::batch([toast, refresh, downloads, later])
                 }
                 Err(error) => self.toast(error, true),
             };
@@ -1892,10 +1941,9 @@ impl App {
         }
         self.form.lidarr_status = Status::Connected(connection.version.clone());
         self.lidarr = Some(connection);
-        self.imports = ImportWatcher::new();
-        self.imports_checking = false;
+        self.reset_acquisition();
         let save = self.save_settings();
-        let prime = self.check_imports();
+        let prime = Task::batch([self.check_history(), self.check_downloads(true)]);
         let refresh = self.refresh_acquisition();
         // Lidarr can now find MusicBrainz IDs the library lacks.
         let suggestions = self.refresh_suggestions(true);
@@ -1912,59 +1960,172 @@ impl App {
         )
     }
 
-    fn check_imports(&mut self) -> Task<Message> {
+    /// Forget what the last Lidarr connection reported.
+    fn reset_acquisition(&mut self) {
+        self.downloads.reset();
+        self.imports = ImportWatcher::new();
+        self.failures = HistoryCursor::default();
+        self.history_checking = false;
+        for page in self.router.pages_mut() {
+            if let Screen::Activity(state) = &mut page.screen {
+                *state = activity::State::default();
+            }
+        }
+    }
+
+    /// Whether the Activity page is open.
+    fn watching_downloads(&self) -> bool {
+        matches!(self.router.current_route(), Some(Route::Activity))
+    }
+
+    /// Check the download queue, unless a check is running. `force` when it just changed.
+    fn check_downloads(&mut self, force: bool) -> Task<Message> {
         let Some(acquisition) = self.acquisition() else {
             return Task::none();
         };
-        if self.imports_checking {
+        let Some(check) = self.downloads.start(force) else {
             return Task::none();
-        }
-        self.imports_checking = true;
-        let cursor = self.imports.cursor().map(str::to_owned);
+        };
         Task::perform(
-            async move {
-                acquisition
-                    .recent_imports(cursor.as_deref())
-                    .await
-                    .map_err(|e| describe(&e))
-            },
-            Message::ImportsChecked,
+            async move { acquisition.activity().await.map_err(|e| describe(&e)) },
+            move |result| Message::DownloadsChecked(check, result),
         )
     }
 
-    fn imports_checked(&mut self, result: Result<Vec<ImportedItem>, String>) -> Task<Message> {
-        self.imports_checking = false;
-        let items = match result {
-            Ok(items) => items,
-            Err(error) => {
-                tracing::warn!(%error, "couldn't check Lidarr imports");
-                return Task::none();
-            }
-        };
-        let fresh = self.imports.advance(items);
-        if fresh.is_empty() {
-            return Task::none();
+    fn downloads_checked(
+        &mut self,
+        check: u64,
+        result: Result<Vec<DownloadItem>, String>,
+    ) -> Task<Message> {
+        if let Err(error) = &result {
+            tracing::warn!(%error, "couldn't check the download queue");
         }
-        let titles: Vec<String> = fresh
-            .iter()
-            .filter_map(|item| item.album_title.clone())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        let summary = match titles.as_slice() {
-            [] => "New music was imported".to_owned(),
-            [one] => format!("Imported “{one}”"),
-            [first, rest @ ..] => format!("Imported “{first}” and {} more", rest.len()),
+        let toast = match self.downloads.checked(check, result) {
+            Some(problem) => self.toast(problem, true),
+            None => Task::none(),
         };
-        let toast = self.toast(summary, false);
-        let rescan = match self.library.clone() {
-            Some(library) if library.capabilities().rescan => Task::perform(
-                async move { library.start_rescan().await.map_err(|e| describe(&e)) },
-                Message::Rescanned,
-            ),
+        // Only for someone watching; the next check picks up what it finds.
+        let refresh = match self.acquisition() {
+            Some(acquisition)
+                if self.watching_downloads() && self.downloads.refresh_due(Instant::now()) =>
+            {
+                Task::perform(
+                    async move {
+                        acquisition
+                            .refresh_downloads()
+                            .await
+                            .map_err(|e| describe(&e))
+                    },
+                    Message::DownloadsRefreshed,
+                )
+            }
             _ => Task::none(),
         };
-        Task::batch([toast, rescan, self.refresh_acquisition()])
+        Task::batch([toast, refresh])
+    }
+
+    fn change_download(&self, item: &DownloadItem, action: downloads::Action) -> Task<Message> {
+        let Some(acquisition) = self.acquisition() else {
+            return Task::none();
+        };
+        let id = item.id.clone();
+        let album = downloads::album_line(item);
+        Task::perform(
+            async move {
+                let result = match action {
+                    downloads::Action::Remove => acquisition.remove_download(&id).await,
+                    downloads::Action::Retry => acquisition.retry_download(&id).await,
+                };
+                match (result, action) {
+                    (Ok(()), downloads::Action::Remove) => Ok(format!("Removed “{album}”")),
+                    (Ok(()), downloads::Action::Retry) => {
+                        Ok(format!("Searching for another release of “{album}”"))
+                    }
+                    (Err(ProviderError::NotFound), _) => {
+                        Err(format!("“{album}” isn't in the download queue any more"))
+                    }
+                    (Err(error), downloads::Action::Remove) => {
+                        Err(format!("Couldn't remove “{album}”: {}", describe(&error)))
+                    }
+                    (Err(error), downloads::Action::Retry) => {
+                        Err(format!("Couldn't replace “{album}”: {}", describe(&error)))
+                    }
+                }
+            },
+            Message::DownloadChanged,
+        )
+    }
+
+    fn check_history(&mut self) -> Task<Message> {
+        let Some(acquisition) = self.acquisition() else {
+            return Task::none();
+        };
+        if self.history_checking {
+            return Task::none();
+        }
+        self.history_checking = true;
+        let imported = self.imports.cursor().map(str::to_owned);
+        let failed = self.failures.date().map(str::to_owned);
+        Task::perform(
+            async move {
+                tokio::join!(
+                    acquisition.recent_imports(imported.as_deref()),
+                    acquisition.recent_failures(failed.as_deref())
+                )
+            },
+            |(imported, failed)| Message::HistoryChecked {
+                imported: imported.map_err(|e| describe(&e)),
+                failed: failed.map_err(|e| describe(&e)),
+            },
+        )
+    }
+
+    fn history_checked(
+        &mut self,
+        imported: Result<Vec<ImportedItem>, String>,
+        failed: Result<Vec<FailedItem>, String>,
+    ) -> Task<Message> {
+        self.history_checking = false;
+        let imported = match imported {
+            Ok(items) => self.imports.advance(items),
+            Err(error) => {
+                tracing::warn!(%error, "couldn't check Lidarr imports");
+                Vec::new()
+            }
+        };
+        let failed = match failed {
+            Ok(items) => self.failures.advance(items, |item| &item.date),
+            Err(error) => {
+                tracing::warn!(%error, "couldn't check failed downloads");
+                Vec::new()
+            }
+        };
+        if imported.is_empty() && failed.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        if let Some(summary) = failure_summary(&failed) {
+            tasks.push(self.toast(summary, true));
+        }
+        if !imported.is_empty() {
+            tasks.push(self.toast(import_summary(&imported), false));
+            if let Some(library) = self.library.clone()
+                && library.capabilities().rescan
+            {
+                tasks.push(Task::perform(
+                    async move { library.start_rescan().await.map_err(|e| describe(&e)) },
+                    Message::Rescanned,
+                ));
+            }
+        }
+        // Activity pages further back in history load it when they're returned to.
+        for page in self.router.pages_mut() {
+            if let Screen::Activity(state) = &mut page.screen {
+                state.stale = true;
+            }
+        }
+        tasks.push(self.refresh_acquisition());
+        Task::batch(tasks)
     }
 
     // --- Player ---
@@ -2708,15 +2869,18 @@ impl App {
                 )
             }
             dialog::Event::Confirm => {
-                let (Some(library), Dialog::Delete { playlist, busy }) = (library, &mut *open)
-                else {
-                    return Task::none();
+                let (library, playlist) = match (library, &mut *open) {
+                    (Some(library), Dialog::Delete { playlist, busy }) if !*busy => {
+                        *busy = true;
+                        (library, playlist.clone())
+                    }
+                    (_, Dialog::Download { item, action, busy }) if !*busy => {
+                        *busy = true;
+                        let (item, action) = (item.clone(), *action);
+                        return self.change_download(&item, action);
+                    }
+                    _ => return Task::none(),
                 };
-                if *busy {
-                    return Task::none();
-                }
-                *busy = true;
-                let playlist = playlist.clone();
                 Task::perform(
                     {
                         let id = playlist.id.clone();
@@ -2960,6 +3124,44 @@ impl App {
     }
 }
 
+/// The distinct album titles in a batch of history, sorted.
+fn album_titles<'a>(titles: impl Iterator<Item = &'a Option<String>>) -> Vec<&'a str> {
+    titles
+        .filter_map(|title| title.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn import_summary(imported: &[ImportedItem]) -> String {
+    match album_titles(imported.iter().map(|item| &item.album_title)).as_slice() {
+        [] => "New music was imported".to_owned(),
+        [one] => format!("Imported “{one}”"),
+        [first, rest @ ..] => format!("Imported “{first}” and {} more", rest.len()),
+    }
+}
+
+/// What to say about downloads that just failed. Nothing about ones someone blocked by hand,
+/// such as with "Block this release and search again".
+fn failure_summary(failed: &[FailedItem]) -> Option<String> {
+    let failed: Vec<&FailedItem> = failed.iter().filter(|item| !item.by_user).collect();
+    let newest = failed.first()?;
+    let summary = match album_titles(failed.iter().map(|item| &item.album_title)).as_slice() {
+        [] => "A download failed".to_owned(),
+        [one] => format!("“{one}” failed to download"),
+        [first, rest @ ..] => {
+            return Some(format!(
+                "“{first}” and {} more failed to download",
+                rest.len()
+            ));
+        }
+    };
+    Some(match &newest.message {
+        Some(message) => format!("{summary}: {message}"),
+        None => summary,
+    })
+}
+
 fn scroll_to_top() -> Task<Message> {
     scroll_to(MAIN_SCROLL, AbsoluteOffset { x: 0.0, y: 0.0 })
 }
@@ -3055,6 +3257,31 @@ mod tests {
             songs: library.songs,
         });
         Screen::Playlist(state)
+    }
+
+    #[test]
+    fn failures_are_summed_up_without_the_ones_blocked_by_hand() {
+        let failed = |album: &str, message: &str, by_user| FailedItem {
+            id: album.into(),
+            artist_name: None,
+            album_title: Some(album.into()),
+            album_mbid: None,
+            date: "2026-01-01T00:00:00Z".into(),
+            message: Some(message.into()),
+            by_user,
+        };
+        let one = failed("One", "Encrypted", false);
+        let two = failed("Two", "Out of retention", false);
+        let blocked = failed("Mine", "Manually marked as failed", true);
+        assert_eq!(failure_summary(std::slice::from_ref(&blocked)), None);
+        assert_eq!(
+            failure_summary(&[blocked, one.clone()]).as_deref(),
+            Some("“One” failed to download: Encrypted")
+        );
+        assert_eq!(
+            failure_summary(&[two, one]).as_deref(),
+            Some("“One” and 1 more failed to download")
+        );
     }
 
     #[test]
