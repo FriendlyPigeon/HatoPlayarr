@@ -1421,11 +1421,9 @@ impl App {
                 state.bio_expanded = !state.bio_expanded;
                 Task::none()
             }
+            // The whole discography, like an artist card's play button; a top song plays the top
+            // songs from there.
             (PageMessage::PlayArtist { shuffle }, Screen::Artist(state)) => {
-                if !shuffle && !state.top_songs.is_empty() {
-                    let songs = state.top_songs.clone();
-                    return self.enqueue(songs, Placement::Now, 0);
-                }
                 let artist = state.id.clone();
                 self.play_source(SongSource::Artist(artist), shuffle, Placement::Now)
             }
