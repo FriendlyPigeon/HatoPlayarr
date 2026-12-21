@@ -180,3 +180,82 @@ async fn refused_metadata_is_an_error() {
         .unwrap_err();
     assert!(matches!(error, ProviderError::Server { code: 503, .. }));
 }
+
+#[tokio::test]
+async fn lists_an_albums_songs_by_disc_once() {
+    let server = MockServer::start().await;
+    let track = |name: &str, position: u32, length: Option<u64>| {
+        json!({ "name": name, "position": position, "length": length, "recording_mbid": "r",
+                "artists": [{ "artist_credit_name": "Seed Band" }] })
+    };
+    Mock::given(method("GET"))
+        .and(path("/1/metadata/release_group/"))
+        .and(query_param("release_group_mbids", "rg"))
+        .and(query_param("inc", "recording"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "rg": {
+            "release_group": { "name": "Double Album", "type": "Album" },
+            "recording": { "release_mbid": "release", "mediums": [
+                { "position": 2, "format": "CD", "name": "", "tracks": [
+                    track("Third", 1, Some(280_946))
+                ]},
+                { "position": 1, "format": "CD", "name": "", "tracks": [
+                    track("Second", 2, None),
+                    track("First", 1, Some(199_560))
+                ]}
+            ]}
+        }})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server);
+    let songs = provider.album_tracks(&Mbid::new("rg")).await.unwrap();
+    let rows: Vec<_> = songs
+        .iter()
+        .map(|song| {
+            (
+                song.title.as_str(),
+                song.disc,
+                song.track_number.as_deref(),
+                song.duration.map(|duration| duration.as_millis()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("First", Some(1), Some("1"), Some(199_560)),
+            ("Second", Some(1), Some("2"), None),
+            ("Third", Some(2), Some("1"), Some(280_946)),
+        ]
+    );
+    // Cached: the mock allows only one request.
+    let again = provider.album_tracks(&Mbid::new("rg")).await.unwrap();
+    assert_eq!(again, songs);
+}
+
+#[tokio::test]
+async fn albums_without_songs() {
+    let server = MockServer::start().await;
+    let answer = |mbid: &'static str, response| {
+        Mock::given(method("GET"))
+            .and(path("/1/metadata/release_group/"))
+            .and(query_param("release_group_mbids", mbid))
+            .respond_with(response)
+    };
+    let ok = |body| ResponseTemplate::new(200).set_body_json(body);
+    answer("unknown", ok(json!({}))).mount(&server).await;
+    let bare = json!({ "bare": { "release_group": {}, "recording": { "mediums": null } } });
+    answer("bare", ok(bare)).mount(&server).await;
+    answer("down", ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server);
+    for mbid in ["unknown", "bare"] {
+        let songs = provider.album_tracks(&Mbid::new(mbid)).await.unwrap();
+        assert!(songs.is_empty(), "{mbid}");
+    }
+    let error = provider.album_tracks(&Mbid::new("down")).await.unwrap_err();
+    assert!(matches!(error, ProviderError::Server { code: 503, .. }));
+}

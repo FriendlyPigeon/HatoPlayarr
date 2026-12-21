@@ -9,10 +9,9 @@ use crate::images::Images;
 use crate::router::Page;
 use crate::screens::albums::SortChoice;
 use crate::theme;
-use crate::widgets::{self, album_card, carousel, page_scroll};
+use crate::widgets::{self, CARD_SIZE, album_card, carousel, page_scroll};
 
 pub const SECTION_SIZE: u32 = 20;
-const CARD_SIZE: f32 = 176.0;
 
 #[derive(Debug)]
 pub struct Section {

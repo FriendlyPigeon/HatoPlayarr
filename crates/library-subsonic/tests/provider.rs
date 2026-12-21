@@ -476,3 +476,43 @@ async fn refused_moves_report_navidromes_reason() {
         "{error:?}"
     );
 }
+
+#[tokio::test]
+async fn albums_are_found_by_name_or_release_group() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/album"))
+        .and(query_param("name", "6e335887-60ba-38f0-95af-fae7774336bf"))
+        .respond_with(json("native_album.json").insert_header("x-total-count", "1"))
+        .mount(&server)
+        .await;
+    let found = provider(&server)
+        .find_albums("6e335887-60ba-38f0-95af-fae7774336bf")
+        .await
+        .unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].mbid,
+        Some(Mbid::new("6e335887-60ba-38f0-95af-fae7774336bf"))
+    );
+}
+
+#[tokio::test]
+async fn scan_status() {
+    let server = MockServer::start().await;
+    for scanning in [true, false] {
+        Mock::given(method("GET"))
+            .and(path("/rest/getScanStatus"))
+            .respond_with(subsonic_ok(
+                "scanStatus",
+                serde_json::json!({ "scanning": scanning, "count": 12, "folderCount": 3 }),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+    }
+    let library = provider(&server);
+    assert!(library.scanning().await.unwrap());
+    assert!(!library.scanning().await.unwrap());
+}

@@ -9,6 +9,7 @@ pub mod home;
 pub mod lidarr;
 pub mod playlist;
 pub mod playlists;
+pub mod remote_album;
 pub mod remote_artist;
 pub mod search;
 pub mod settings;
@@ -27,5 +28,6 @@ pub enum Screen {
     Search(search::State),
     Settings,
     RemoteArtist(remote_artist::State),
+    RemoteAlbum(remote_album::State),
     Activity(activity::State),
 }

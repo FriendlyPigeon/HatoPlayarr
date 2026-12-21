@@ -1,21 +1,25 @@
-//! View pieces for acquisition (Lidarr): provider album cards with request actions, cards for
-//! artists that aren't in the library, and the "missing from your library" section.
+//! View pieces for acquisition (Lidarr): provider album cards with queue and request actions,
+//! cards for artists that aren't in the library, and the "missing from your library" section.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Instant;
 
 use discovery::{LibraryArtists, group_by_release_type};
-use iced::widget::{Space, button, column, container, row, text};
-use iced::{Alignment, Element, Fill};
+use iced::widget::{Space, button, column, container, hover, row, text};
+use iced::{Alignment, Color, Element, Fill};
 use music_core::{AlbumAcquisitionState, Mbid, RemoteAlbum, RemoteArtist, SimilarArtist};
+use player::{Queue, When};
 
 use crate::app::{Acquire, Message};
+use crate::downloads::Downloads;
 use crate::icons::{Icon, icon};
 use crate::images::{self, ImageKey, Images};
+use crate::menu::Target;
 use crate::router::Route;
 use crate::theme;
-use crate::widgets::{self, card_wrap, cover, line, muted_line, portrait};
-
-pub const CARD_SIZE: f32 = 160.0;
+use crate::waiting::{self, Waiting};
+use crate::widgets::{self, ArtButton, CARD_SIZE, card_wrap, cover, line, muted_line, portrait};
 
 /// What the acquisition views need from the app.
 #[derive(Clone, Copy)]
@@ -28,6 +32,10 @@ pub struct Ctx<'a> {
     /// Requests made this session that succeeded, by MBID.
     pub requested: &'a HashSet<Mbid>,
     pub library: &'a LibraryArtists,
+    /// For the albums waiting in it.
+    pub queue: &'a Queue,
+    pub waiting: &'a Waiting,
+    pub downloads: &'a Downloads,
 }
 
 /// An artist (or album) as acquisition knows it, plus its discography when tracked.
@@ -58,7 +66,7 @@ impl Section {
     }
 }
 
-fn state_label(state: &AlbumAcquisitionState) -> (String, iced::Color) {
+fn state_label(state: &AlbumAcquisitionState) -> (String, Color) {
     match state {
         AlbumAcquisitionState::Available => ("In Lidarr".into(), theme::SUCCESS),
         AlbumAcquisitionState::Partial { have, total } => {
@@ -74,45 +82,120 @@ fn state_label(state: &AlbumAcquisitionState) -> (String, iced::Color) {
     }
 }
 
-/// The action an album card offers, if any.
-fn album_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<(&'static str, Option<Message>)> {
-    if !ctx.connected {
-        return None;
+/// Where an album stands, in a few words.
+fn status(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
+    if ctx.queue.waiting_album(&album.mbid).is_some() {
+        return ("Waiting in your queue".to_owned(), theme::ACCENT);
     }
-    if ctx.pending.contains(&album.mbid) {
-        return Some(("Working…", None));
+    if ctx.downloads.find(&album.mbid).is_some() {
+        return progress(ctx, album);
     }
-    let request = || {
-        album.artist_mbid.clone().map(|artist| {
-            Message::Acquire(Acquire::RequestAlbum {
-                album: album.mbid.clone(),
-                artist,
-                title: album.title.clone(),
-            })
-        })
-    };
-    let search = || {
-        Some(Message::Acquire(Acquire::SearchAlbum {
-            album: album.mbid.clone(),
-            title: album.title.clone(),
-        }))
-    };
-    match album.state {
-        AlbumAcquisitionState::NotTracked | AlbumAcquisitionState::Missing { monitored: false } => {
-            Some(("Request", request()))
-        }
-        AlbumAcquisitionState::Missing { monitored: true }
-        | AlbumAcquisitionState::Partial { .. } => Some(("Search", search())),
-        AlbumAcquisitionState::Downloading { .. } | AlbumAcquisitionState::Available => None,
+    let unwanted = matches!(
+        album.state,
+        AlbumAcquisitionState::NotTracked | AlbumAcquisitionState::Missing { monitored: false }
+    );
+    if unwanted && ctx.requested.contains(&album.mbid) {
+        return ("Requested".to_owned(), theme::ACCENT);
     }
+    state_label(&album.state)
 }
 
+/// [`status`] for the album's own page, where there's room to say how a queued album is doing.
+pub fn long_status(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
+    let (status, color) = status(ctx, album);
+    if ctx.queue.waiting_album(&album.mbid).is_none() {
+        return (status, color);
+    }
+    let (progress, color) = progress(ctx, album);
+    (format!("{status}  ·  {progress}"), color)
+}
+
+/// How far along an album is that's downloading or waiting in the queue.
+fn progress(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
+    let (status, tone) =
+        ctx.waiting
+            .status(&album.mbid, ctx.downloads, ctx.connected, Instant::now());
+    (status, tone.color())
+}
+
+/// Getting an album without queueing it, or looking for it once more.
+#[derive(Debug)]
+pub struct Action {
+    pub icon: Icon,
+    pub label: &'static str,
+    /// `None` while a request is on its way.
+    pub message: Option<Message>,
+}
+
+/// What can be asked of Lidarr about an album, if anything.
+pub fn album_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<Action> {
+    if !ctx.connected || ctx.downloads.find(&album.mbid).is_some() {
+        return None;
+    }
+    let (icon, label, message) = match album.state {
+        AlbumAcquisitionState::NotTracked | AlbumAcquisitionState::Missing { monitored: false } => {
+            // Queueing it has requested it already.
+            if ctx.queue.waiting_album(&album.mbid).is_some() {
+                return None;
+            }
+            let request = Acquire::RequestAlbum {
+                album: album.mbid.clone(),
+                artist: album.artist_mbid.clone()?,
+                title: album.title.clone(),
+            };
+            (Icon::Download, "Request", request)
+        }
+        AlbumAcquisitionState::Missing { monitored: true }
+        | AlbumAcquisitionState::Partial { .. } => {
+            let search = Acquire::SearchAlbum {
+                album: album.mbid.clone(),
+                title: album.title.clone(),
+            };
+            (Icon::Refresh, "Search again", search)
+        }
+        AlbumAcquisitionState::Downloading { .. } | AlbumAcquisitionState::Available => {
+            return None;
+        }
+    };
+    Some(if ctx.pending.contains(&album.mbid) {
+        Action {
+            icon,
+            label: "Working…",
+            message: None,
+        }
+    } else {
+        Action {
+            icon,
+            label,
+            message: Some(Message::Acquire(message)),
+        }
+    })
+}
+
+/// "Play next", "play" and "add to queue", each for when the album is ready. `None` when it
+/// can't be requested.
+pub fn ready_buttons(ctx: &Ctx<'_>, album: &Arc<RemoteAlbum>) -> Option<[ArtButton; 3]> {
+    if !ctx.connected || album.artist_mbid.is_none() {
+        return None;
+    }
+    Some(
+        [When::Next, When::Now, When::InPlace].map(|when| ArtButton {
+            tip: waiting::label(when),
+            message: Message::Waiting(waiting::Event::Queue {
+                album: album.clone(),
+                when,
+            }),
+        }),
+    )
+}
+
+/// An album that isn't in the library: like a library album's card, with where it stands below.
 pub fn album_card<'a>(
     ctx: &Ctx<'a>,
     album: &'a RemoteAlbum,
     with_artist: bool,
 ) -> Element<'a, Message> {
-    let art = cover(
+    let mut art = cover(
         ctx.images,
         album
             .cover_url
@@ -120,6 +203,13 @@ pub fn album_card<'a>(
             .map(|url| ImageKey::url(url, images::THUMB)),
         CARD_SIZE,
     );
+    let shared = Arc::new(album.clone());
+    if let Some(ready) = ready_buttons(ctx, &shared) {
+        let corner = album_action(ctx, album)
+            .map(|action| widgets::corner_button(action.icon, action.label, action.message));
+        let controls = widgets::art_controls(CARD_SIZE, theme::RADIUS, ready, corner);
+        art = hover(art, controls);
+    }
     let mut details = vec![release_type_label(album)];
     if let Some(year) = album.year {
         details.insert(0, year.to_string());
@@ -127,40 +217,45 @@ pub fn album_card<'a>(
     if with_artist && !album.artist_name.is_empty() {
         details.insert(0, album.artist_name.clone());
     }
-    let (status, color) = state_label(&album.state);
-    let status = if ctx.requested.contains(&album.mbid)
-        && matches!(
-            album.state,
-            AlbumAcquisitionState::NotTracked | AlbumAcquisitionState::Missing { monitored: false }
-        ) {
-        ("Requested".to_owned(), theme::ACCENT)
-    } else {
-        (status, color)
-    };
-    let mut card = column![
-        art,
+    let (status, color) = status(ctx, album);
+    let card = button(
         column![
-            line(&album.title, 14.0),
-            muted_line(details.join(" · "), 12.0),
-            text(status.0).size(12).color(status.1),
+            art,
+            column![
+                line(&album.title, 14.0),
+                muted_line(details.join(" · "), 12.0),
+                text(status).size(12).color(color),
+            ]
+            .spacing(2)
         ]
-        .spacing(2)
-    ]
-    .spacing(8)
-    .width(CARD_SIZE);
-    if let Some((label, message)) = album_action(ctx, album) {
-        card = card.push(
-            button(
-                row![icon(Icon::Download, 14.0), text(label).size(13)]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-            )
-            .padding([5, 12])
-            .style(theme::pill)
-            .on_press_maybe(message),
-        );
+        .spacing(8)
+        .width(CARD_SIZE),
+    )
+    .padding(0)
+    .style(theme::flat(false))
+    .on_press(Message::Navigate(Route::RemoteAlbum(shared.clone())));
+    widgets::with_menu(card, Target::RemoteAlbum(shared))
+}
+
+/// Where to read about an artist: their library page, or the one for artists you don't have.
+pub fn artist_route(library: &LibraryArtists, artist: &Mbid) -> Route {
+    match library.id_of(artist) {
+        Some(id) => Route::Artist(id.clone()),
+        None => Route::RemoteArtist(artist.clone()),
     }
-    card.into()
+}
+
+/// The album's artist, linking to their page.
+pub fn artist_link<'a>(ctx: &Ctx<'a>, album: &'a RemoteAlbum, size: f32) -> Element<'a, Message> {
+    let name = text(&album.artist_name).size(size);
+    match &album.artist_mbid {
+        Some(artist) => button(name)
+            .padding(0)
+            .style(theme::link)
+            .on_press(Message::Navigate(artist_route(ctx.library, artist)))
+            .into(),
+        None => name.color(theme::MUTED).into(),
+    }
 }
 
 /// "Add to Lidarr" for an artist, reflecting pending/done state.
@@ -352,5 +447,127 @@ fn release_type_label(album: &RemoteAlbum) -> String {
                 .map(|first| first.to_uppercase().chain(chars).collect())
                 .unwrap_or_else(|| "Release".into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use player::WaitingAlbum;
+
+    use super::*;
+
+    fn album(state: AlbumAcquisitionState) -> RemoteAlbum {
+        RemoteAlbum {
+            provider_id: None,
+            mbid: Mbid::new("rg"),
+            title: "Album".into(),
+            artist_name: "Band".into(),
+            artist_mbid: Some(Mbid::new("band")),
+            year: None,
+            release_type: "album".into(),
+            secondary_types: Vec::new(),
+            cover_url: None,
+            track_count: None,
+            state,
+            searched: false,
+        }
+    }
+
+    struct Fixture {
+        images: Images,
+        pending: HashSet<Mbid>,
+        requested: HashSet<Mbid>,
+        library: LibraryArtists,
+        queue: Queue,
+        waiting: Waiting,
+        downloads: Downloads,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            Self {
+                images: Images::new(PathBuf::new()),
+                pending: HashSet::new(),
+                requested: HashSet::new(),
+                library: LibraryArtists::default(),
+                queue: Queue::default(),
+                waiting: Waiting::default(),
+                downloads: Downloads::default(),
+            }
+        }
+
+        fn ctx(&self) -> Ctx<'_> {
+            Ctx {
+                images: &self.images,
+                connected: true,
+                pending: &self.pending,
+                requested: &self.requested,
+                library: &self.library,
+                queue: &self.queue,
+                waiting: &self.waiting,
+                downloads: &self.downloads,
+            }
+        }
+
+        fn label(&self, state: AlbumAcquisitionState) -> Option<&'static str> {
+            album_action(&self.ctx(), &album(state)).map(|action| action.label)
+        }
+    }
+
+    const WANTED: AlbumAcquisitionState = AlbumAcquisitionState::Missing { monitored: true };
+    const UNWANTED: AlbumAcquisitionState = AlbumAcquisitionState::Missing { monitored: false };
+
+    #[test]
+    fn what_can_be_asked_depends_on_the_state() {
+        let mut app = Fixture::new();
+        let partial = AlbumAcquisitionState::Partial { have: 1, total: 2 };
+        assert_eq!(
+            app.label(AlbumAcquisitionState::NotTracked),
+            Some("Request")
+        );
+        assert_eq!(app.label(UNWANTED), Some("Request"));
+        assert_eq!(app.label(WANTED), Some("Search again"));
+        assert_eq!(app.label(partial), Some("Search again"));
+        assert_eq!(app.label(AlbumAcquisitionState::Available), None);
+        assert_eq!(
+            app.label(AlbumAcquisitionState::Downloading { progress: 0.5 }),
+            None
+        );
+
+        let offline = Ctx {
+            connected: false,
+            ..app.ctx()
+        };
+        let wanted = Arc::new(album(WANTED));
+        assert!(album_action(&offline, &wanted).is_none());
+        assert!(ready_buttons(&offline, &wanted).is_none());
+        assert!(ready_buttons(&app.ctx(), &wanted).is_some());
+
+        app.pending.insert(Mbid::new("rg"));
+        let action = album_action(&app.ctx(), &wanted).unwrap();
+        assert_eq!(action.label, "Working…");
+        assert!(action.message.is_none());
+    }
+
+    #[test]
+    fn a_queued_album_is_requested_already() {
+        let mut app = Fixture::new();
+        app.queue.wait(WaitingAlbum {
+            mbid: Mbid::new("rg"),
+            artist_mbid: None,
+            title: "Album".into(),
+            artist: "Band".into(),
+            year: None,
+            when: When::InPlace,
+            requested_at: 0,
+        });
+        assert_eq!(app.label(AlbumAcquisitionState::NotTracked), None);
+        assert_eq!(app.label(WANTED), Some("Search again"));
+        let (short, _) = status(&app.ctx(), &album(WANTED));
+        let (long, _) = long_status(&app.ctx(), &album(WANTED));
+        assert_eq!(short, "Waiting in your queue");
+        assert_eq!(long, "Waiting in your queue  ·  Searching");
     }
 }

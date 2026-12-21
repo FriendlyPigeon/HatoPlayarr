@@ -1,22 +1,22 @@
 //! [`ArtistProfileProvider`] using ListenBrainz's metadata and popularity APIs (no account or key
 //! needed; only the artist's MBID is sent). One request gives the artist's type, area, years,
-//! genre tags, links and every release group; a second gives the listener count. Results are
-//! cached for a day.
+//! genre tags, links and every release group; a second gives the listener count. An album's songs
+//! are a request of their own. Results are cached for a day.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::Instant;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use music_core::{
     AlbumAcquisitionState, ArtistLink, ArtistProfile, ArtistProfileProvider, Mbid, ProviderError,
-    RemoteAlbum, Result,
+    RemoteAlbum, RemoteTrack, Result,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::{CACHE_TTL, http_client};
+use crate::cache::Cache;
+use crate::http_client;
 
 pub const DEFAULT_API_URL: &str = "https://api.listenbrainz.org/1/";
 const COVER_ART: &str = "https://coverartarchive.org/release";
@@ -90,6 +90,38 @@ struct WireReleaseGroup {
     artist_credit_name: Option<String>,
 }
 
+/// What's asked for about a release group: the songs of its main release, by disc.
+#[derive(Debug, Default, Deserialize)]
+struct WireAlbum {
+    #[serde(default)]
+    recording: Option<WireRecordings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireRecordings {
+    #[serde(default)]
+    mediums: Option<Vec<WireMedium>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireMedium {
+    #[serde(default)]
+    position: Option<u32>,
+    #[serde(default)]
+    tracks: Option<Vec<WireTrack>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTrack {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    position: Option<u32>,
+    /// Milliseconds.
+    #[serde(default)]
+    length: Option<u64>,
+}
+
 #[derive(Serialize)]
 struct PopularityQuery<'a> {
     artist_mbids: [&'a str; 1],
@@ -104,7 +136,8 @@ struct WirePopularity {
 pub struct ListenBrainzProfiles {
     http: reqwest::Client,
     api: Url,
-    cache: Mutex<HashMap<Mbid, (Instant, Option<ArtistProfile>)>>,
+    profiles: Cache<Option<ArtistProfile>>,
+    songs: Cache<Vec<RemoteTrack>>,
 }
 
 impl ListenBrainzProfiles {
@@ -120,25 +153,8 @@ impl ListenBrainzProfiles {
         Self {
             http: http_client(),
             api,
-            cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn cached(&self, mbid: &Mbid) -> Option<Option<ArtistProfile>> {
-        let cache = self.cache.lock().ok()?;
-        let (at, info) = cache.get(mbid)?;
-        (at.elapsed() < CACHE_TTL).then(|| info.clone())
-    }
-
-    fn store(&self, mbid: &Mbid, info: &Option<ArtistProfile>) {
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() >= CACHE_MAX {
-                cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-                if cache.len() >= CACHE_MAX {
-                    cache.clear();
-                }
-            }
-            cache.insert(mbid.clone(), (Instant::now(), info.clone()));
+            profiles: Cache::new(CACHE_MAX),
+            songs: Cache::new(CACHE_MAX),
         }
     }
 
@@ -222,13 +238,62 @@ impl ArtistProfileProvider for ListenBrainzProfiles {
     }
 
     async fn artist_profile(&self, artist: &Mbid) -> Result<Option<ArtistProfile>> {
-        if let Some(info) = self.cached(artist) {
+        if let Some(info) = self.profiles.get(artist) {
             return Ok(info);
         }
         let info = self.fetch(artist).await?;
-        self.store(artist, &info);
+        self.profiles.store(artist, info.clone());
         Ok(info)
     }
+
+    async fn album_tracks(&self, album: &Mbid) -> Result<Vec<RemoteTrack>> {
+        if let Some(songs) = self.songs.get(album) {
+            return Ok(songs);
+        }
+        let response = self
+            .http
+            .get(self.endpoint("metadata/release_group/")?)
+            // Allowed by the server for release groups, though its documentation leaves it out.
+            .query(&[
+                ("release_group_mbids", album.as_str()),
+                ("inc", "recording"),
+            ])
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+        // By MBID; an album it doesn't know is left out.
+        let mut albums: HashMap<String, WireAlbum> = Self::read(response).await?;
+        let songs = songs(albums.remove(album.as_str()).unwrap_or_default());
+        self.songs.store(album, songs.clone());
+        Ok(songs)
+    }
+}
+
+/// An album's songs in order.
+fn songs(album: WireAlbum) -> Vec<RemoteTrack> {
+    let mut discs = album
+        .recording
+        .and_then(|recording| recording.mediums)
+        .unwrap_or_default();
+    discs.sort_by_key(|disc| disc.position);
+    let mut songs = Vec::new();
+    for disc in discs {
+        let mut tracks = disc.tracks.unwrap_or_default();
+        tracks.sort_by_key(|track| track.position);
+        songs.extend(tracks.into_iter().map(|track| {
+            RemoteTrack {
+                title: track.name,
+                disc: disc.position,
+                track_number: track.position.map(|position| position.to_string()),
+                duration: track
+                    .length
+                    .filter(|length| *length > 0)
+                    .map(Duration::from_millis),
+                has_file: false,
+            }
+        }));
+    }
+    songs
 }
 
 fn convert(artist: WireArtist, mbid: &Mbid, listeners: Option<u64>) -> ArtistProfile {
@@ -364,5 +429,6 @@ fn release(group: WireReleaseGroup, artist: &str, mbid: &Mbid) -> Option<RemoteA
         cover_url,
         track_count: None,
         state: AlbumAcquisitionState::NotTracked,
+        searched: false,
     })
 }

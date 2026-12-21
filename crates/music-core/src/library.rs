@@ -139,6 +139,9 @@ pub trait LibraryProvider: Send + Sync + 'static {
     async fn song(&self, id: &SongId) -> Result<Song>;
     async fn random_songs(&self, query: &RandomSongsQuery) -> Result<Vec<Song>>;
     async fn search(&self, term: &str, limits: SearchLimits) -> Result<SearchResults>;
+    /// Albums by title, or by release-group MBID where the server can look those up. Looser
+    /// matches may be among them, so check. Unlike `search`, these have their MBIDs.
+    async fn find_albums(&self, title_or_mbid: &str) -> Result<Vec<Album>>;
 
     fn stream_source(&self, song: &Song, options: &StreamOptions) -> Result<MediaSource>;
     fn cover_art_url(&self, id: &CoverArtId, size: Option<u32>) -> Result<Url>;
@@ -221,5 +224,9 @@ pub trait LibraryProvider: Send + Sync + 'static {
     /// Ask the server to rescan its folders (e.g. after new music was imported).
     async fn start_rescan(&self) -> Result<()> {
         Err(ProviderError::Unsupported("rescan"))
+    }
+    /// Whether the server is scanning its folders right now.
+    async fn scanning(&self) -> Result<bool> {
+        Ok(false)
     }
 }

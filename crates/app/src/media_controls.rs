@@ -52,11 +52,10 @@ impl Mpris {
     /// server URL, which embeds credentials).
     pub fn update(&mut self, snapshot: &PlayerSnapshot, position: Duration, cover: Option<&Path>) {
         let cover_url = cover.map(|path| format!("file://{}", path.display()));
-        match snapshot.current() {
-            Some(item) => {
-                let key = (item.song.id.to_string(), cover_url.clone());
+        match snapshot.current_song() {
+            Some(song) => {
+                let key = (song.id.to_string(), cover_url.clone());
                 if self.published.as_ref() != Some(&key) {
-                    let song = &item.song;
                     let artist = song.artist_line();
                     let result = self.controls.set_metadata(MediaMetadata {
                         title: Some(&song.title),

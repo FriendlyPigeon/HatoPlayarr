@@ -575,6 +575,7 @@ mod tests {
             cover_url: None,
             track_count: None,
             state: music_core::AlbumAcquisitionState::NotTracked,
+            searched: false,
         }
     }
 

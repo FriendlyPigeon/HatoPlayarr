@@ -1,7 +1,9 @@
 //! Browser-style navigation. Every visited page keeps its state (loaded data, scroll position),
 //! so Back/Forward are instant and don't refetch.
 
-use music_core::{AlbumId, ArtistId, Mbid, PlaylistId};
+use std::sync::Arc;
+
+use music_core::{AlbumId, ArtistId, Mbid, PlaylistId, RemoteAlbum};
 
 use crate::screens::Screen;
 
@@ -23,6 +25,8 @@ pub enum Route {
     Settings,
     /// An artist that isn't in the library, by MBID (acquisition provider page).
     RemoteArtist(Mbid),
+    /// An album that isn't in the library, as far as it's known where it was opened from.
+    RemoteAlbum(Arc<RemoteAlbum>),
     Activity,
 }
 

@@ -2,13 +2,11 @@
 //! - [`ListenBrainz`]: a [`SimilarityProvider`] using the Labs similar-artists dataset, ported
 //!   from the Feishin fork.
 //! - [`ListenBrainzProfiles`]: an [`ArtistProfileProvider`](music_core::ArtistProfileProvider) for genres,
-//!   links and releases.
+//!   links and releases, and any album's songs.
 //!
 //! Results are cached for a day.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use music_core::{Mbid, ProviderError, Result, SimilarArtist, SimilarityProvider};
@@ -19,10 +17,12 @@ pub const DEFAULT_URL: &str = "https://labs.api.listenbrainz.org/similar-artists
 /// The long-history session model the fork uses; results come back sorted by score.
 const ALGORITHM: &str =
     "session_based_days_7500_session_300_contribution_5_threshold_10_limit_100_filter_True_skip_30";
-pub(crate) const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const CACHE_MAX: usize = 500;
 
+mod cache;
 mod profile;
+
+use cache::Cache;
 
 pub use profile::{DEFAULT_API_URL, ListenBrainzProfiles};
 
@@ -49,7 +49,7 @@ struct WireArtist {
 pub struct ListenBrainz {
     http: reqwest::Client,
     url: Url,
-    cache: Mutex<HashMap<Mbid, (Instant, Vec<SimilarArtist>)>>,
+    cache: Cache<Vec<SimilarArtist>>,
 }
 
 impl ListenBrainz {
@@ -62,25 +62,7 @@ impl ListenBrainz {
         Self {
             http: http_client(),
             url,
-            cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn cached(&self, mbid: &Mbid) -> Option<Vec<SimilarArtist>> {
-        let cache = self.cache.lock().ok()?;
-        let (at, artists) = cache.get(mbid)?;
-        (at.elapsed() < CACHE_TTL).then(|| artists.clone())
-    }
-
-    fn store(&self, mbid: &Mbid, artists: &[SimilarArtist]) {
-        if let Ok(mut cache) = self.cache.lock() {
-            if cache.len() >= CACHE_MAX {
-                cache.retain(|_, (at, _)| at.elapsed() < CACHE_TTL);
-                if cache.len() >= CACHE_MAX {
-                    cache.clear();
-                }
-            }
-            cache.insert(mbid.clone(), (Instant::now(), artists.to_vec()));
+            cache: Cache::new(CACHE_MAX),
         }
     }
 
@@ -132,11 +114,11 @@ impl SimilarityProvider for ListenBrainz {
     }
 
     async fn similar_artists(&self, artist: &Mbid, limit: u32) -> Result<Vec<SimilarArtist>> {
-        let all = match self.cached(artist) {
+        let all = match self.cache.get(artist) {
             Some(all) => all,
             None => {
                 let all = self.fetch(artist).await?;
-                self.store(artist, &all);
+                self.cache.store(artist, all.clone());
                 all
             }
         };

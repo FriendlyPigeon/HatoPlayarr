@@ -182,6 +182,12 @@ pub struct Playlists {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct ScanStatus {
+    pub scanning: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct Starred2 {
     pub artist: Vec<ArtistId3>,
     pub album: Vec<AlbumId3>,

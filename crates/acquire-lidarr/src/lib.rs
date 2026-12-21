@@ -368,6 +368,7 @@ impl LidarrProvider {
                 .filter(|n| *n > 0),
             title: album.title,
             state,
+            searched: album.last_search_time.is_some(),
         }
     }
 }
@@ -440,13 +441,20 @@ fn add_album_body(
     metadata: i64,
     search: bool,
 ) -> Value {
+    let album = lookup.get("foreignAlbumId").cloned();
     let artist_fields = json!({
         "rootFolderPath": root,
         "qualityProfileId": quality,
         "metadataProfileId": metadata,
         "monitored": true,
         "monitorNewItems": "none",
-        "addOptions": { "monitor": "none", "searchForMissingAlbums": false },
+        "addOptions": {
+            "monitor": "none",
+            // After adding the artist, Lidarr applies `monitor` to all their albums, the one
+            // being added too. Naming it here keeps it wanted, and only it.
+            "albumsToMonitor": album.into_iter().collect::<Vec<_>>(),
+            "searchForMissingAlbums": false,
+        },
     });
     if let Some(artist) = lookup.get_mut("artist") {
         merge(artist, artist_fields);
@@ -814,11 +822,14 @@ impl AcquisitionProvider for LidarrProvider {
             return Ok(Vec::new());
         };
         let id = album.tracked_id().expect("tracked");
-        let tracks: Vec<wire::Track> = self.get("track", &[("albumId", id.to_string())]).await?;
+        let mut tracks: Vec<wire::Track> =
+            self.get("track", &[("albumId", id.to_string())]).await?;
+        tracks.sort_by_key(|t| (t.medium_number, t.absolute_track_number));
         Ok(tracks
             .into_iter()
             .map(|t| RemoteTrack {
                 title: t.title,
+                disc: (t.medium_number > 0).then_some(t.medium_number),
                 track_number: t.track_number.filter(|n| !n.is_empty()),
                 duration: t.duration.filter(|ms| *ms > 0).map(Duration::from_millis),
                 has_file: t.has_file,
@@ -924,6 +935,13 @@ impl AcquisitionProvider for LidarrProvider {
             .map(String::from)
     }
 
+    fn web_url_for_album(&self, album_mbid: &Mbid) -> Option<String> {
+        self.root
+            .join(&format!("album/{album_mbid}"))
+            .ok()
+            .map(String::from)
+    }
+
     fn web_url_for_downloads(&self) -> Option<String> {
         self.root.join("activity/queue").ok().map(String::from)
     }
@@ -1014,6 +1032,10 @@ mod tests {
         assert_eq!(body["monitored"], true);
         assert_eq!(body["addOptions"]["searchForNewAlbum"], true);
         assert_eq!(body["artist"]["addOptions"]["monitor"], "none");
+        assert_eq!(
+            body["artist"]["addOptions"]["albumsToMonitor"],
+            json!(["rg"])
+        );
         assert_eq!(body["artist"]["monitorNewItems"], "none");
         assert_eq!(body["artist"]["qualityProfileId"], 1);
         assert_eq!(body["artist"]["foreignArtistId"], "a");

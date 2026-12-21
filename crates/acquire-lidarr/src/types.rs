@@ -84,6 +84,8 @@ pub struct Album {
     pub album_type: Option<String>,
     pub secondary_types: Vec<SecondaryType>,
     pub release_date: Option<String>,
+    /// When Lidarr last searched for it; absent if it never did.
+    pub last_search_time: Option<String>,
     pub images: Vec<Image>,
     pub statistics: Option<AlbumStatistics>,
     pub artist: Option<Artist>,
@@ -100,6 +102,9 @@ impl Album {
 pub struct Track {
     pub title: String,
     pub track_number: Option<String>,
+    /// Which disc.
+    pub medium_number: u32,
+    pub absolute_track_number: u32,
     /// Milliseconds.
     pub duration: Option<u64>,
     pub has_file: bool,

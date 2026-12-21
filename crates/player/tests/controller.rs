@@ -6,10 +6,10 @@ use std::time::Duration;
 use audio_engine::EngineEvent;
 use audio_engine::fake::{FakeCall, FakeEngine};
 use music_core::memory::MemoryLibrary;
-use music_core::{LibraryProvider, SongId};
+use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
     AutoDjSettings, Origin, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle,
-    PlayerSnapshot, Repeat,
+    PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
 };
 
 struct Harness {
@@ -56,7 +56,7 @@ async fn until(
 }
 
 fn current_title(snapshot: &PlayerSnapshot) -> Option<String> {
-    snapshot.current().map(|item| item.song.title.clone())
+    snapshot.current_song().map(|song| song.title.clone())
 }
 
 fn loads_and_preloads(calls: &[FakeCall]) -> Vec<String> {
@@ -114,7 +114,7 @@ async fn play_now_loads_and_preloads_then_advances_gaplessly() {
     let mut changed = Vec::new();
     while let Ok(event) = events.try_recv() {
         if let PlayerEvent::TrackChanged(Some(item)) = event {
-            changed.push(item.song.title);
+            changed.push(item.song().unwrap().title.clone());
         }
     }
     assert_eq!(changed, ["Song 1.1.1", "Song 1.1.2", "Song 1.1.3"]);
@@ -218,7 +218,7 @@ async fn auto_dj_tops_up_the_queue_near_the_end() {
     let items = snapshot.queue.items();
     assert!(items[..2].iter().all(|i| i.origin == Origin::User));
     assert!(items[2..].iter().all(|i| i.origin == Origin::AutoDj));
-    let mut ids: Vec<&SongId> = items.iter().map(|i| &i.song.id).collect();
+    let mut ids: Vec<&SongId> = snapshot.queue.songs().map(|song| &song.id).collect();
     ids.sort();
     ids.dedup();
     assert_eq!(ids.len(), 6, "no duplicates");
@@ -235,7 +235,7 @@ async fn auto_dj_tops_up_the_queue_near_the_end() {
     // The new items are preloaded once they follow the current track.
     h.engine.emit(EngineEvent::AdvancedToNext);
     let snapshot = until(&h.player, |s| s.queue.current_index() == Some(1)).await;
-    let next = &snapshot.queue.items()[2].song.id;
+    let next = &snapshot.queue.items()[2].song().unwrap().id;
     let calls = loads_and_preloads(&h.engine.calls());
     assert!(calls.contains(&format!("next {next}")), "{calls:?}");
 }
@@ -299,9 +299,226 @@ async fn shuffle_keeps_the_current_track_and_preloads_the_new_next() {
     h.player.send(PlayerCommand::SetShuffle(true));
     let snapshot = until(&h.player, |s| s.queue.is_shuffled()).await;
     assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.1"));
-    let next = &snapshot.queue.items()[1].song.id;
+    let next = &snapshot.queue.items()[1].song().unwrap().id;
     let calls = loads_and_preloads(&h.engine.take_calls());
     if next.as_str() != "so1.1.2" {
         assert_eq!(calls, [format!("next {next}")]);
     }
+}
+
+// --- Albums that aren't in the library yet ---
+
+/// Two songs of album 1 playing, and album 2 (songs `so1.2.*`) to wait for.
+async fn waiting(when: When, config: PlayerConfig) -> Harness {
+    let h = harness(MemoryLibrary::generate(1, 2, 2, &["Rock"]), config);
+    h.player.send(PlayerCommand::PlayNow {
+        songs: h.library.songs[..2].to_vec(),
+        start: 0,
+    });
+    h.player.send(wait(when));
+    until(&h.player, |s| s.queue.len() >= 3).await;
+    h.engine.take_calls();
+    h
+}
+
+fn wait(when: When) -> PlayerCommand {
+    PlayerCommand::Wait(WaitingAlbum {
+        mbid: Mbid::new("rg"),
+        artist_mbid: None,
+        title: "Album 1.2".into(),
+        artist: "Artist 1".into(),
+        year: None,
+        when,
+        requested_at: 0,
+    })
+}
+
+fn arrived(h: &Harness) -> PlayerCommand {
+    PlayerCommand::Arrived {
+        album: Mbid::new("rg"),
+        songs: h.library.songs[2..].to_vec(),
+    }
+}
+
+async fn all_arrived(h: &Harness) -> Arc<PlayerSnapshot> {
+    until(&h.player, |s| s.queue.waiting().is_empty()).await
+}
+
+fn ids(snapshot: &PlayerSnapshot) -> Vec<&str> {
+    snapshot
+        .queue
+        .songs()
+        .map(|song| song.id.as_str())
+        .collect()
+}
+
+/// Whether the last thing loaded was loaded paused.
+fn loaded_paused(calls: &[FakeCall]) -> Option<bool> {
+    calls.iter().rev().find_map(|call| match call {
+        FakeCall::Load { paused, .. } => Some(*paused),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn an_album_to_play_now_interrupts_and_the_queue_goes_on_after_it() {
+    let h = waiting(When::Now, PlayerConfig::default()).await;
+    h.player.send(arrived(&h));
+    let snapshot = all_arrived(&h).await;
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+    assert_eq!(snapshot.status, PlaybackStatus::Playing);
+    assert_eq!(ids(&snapshot), ["so1.1.1", "so1.2.1", "so1.2.2", "so1.1.2"]);
+    assert_eq!(
+        loads_and_preloads(&h.engine.take_calls()),
+        ["load so1.2.1", "next so1.2.2"]
+    );
+}
+
+#[tokio::test]
+async fn an_album_to_play_now_stays_paused_if_playback_is() {
+    let h = waiting(When::Now, PlayerConfig::default()).await;
+    h.player.send(PlayerCommand::Pause);
+    h.player.send(arrived(&h));
+    let snapshot = all_arrived(&h).await;
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+    assert_eq!(snapshot.status, PlaybackStatus::Paused);
+    assert_eq!(loaded_paused(&h.engine.take_calls()), Some(true));
+}
+
+#[tokio::test]
+async fn an_album_to_play_next_replaces_the_preloaded_song() {
+    let h = waiting(When::Next, PlayerConfig::default()).await;
+    h.player.send(arrived(&h));
+    let snapshot = all_arrived(&h).await;
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.1"));
+    assert_eq!(ids(&snapshot), ["so1.1.1", "so1.2.1", "so1.2.2", "so1.1.2"]);
+    assert_eq!(loads_and_preloads(&h.engine.take_calls()), ["next so1.2.1"]);
+}
+
+#[tokio::test]
+async fn waiting_albums_are_skipped_and_never_played() {
+    let h = waiting(When::Next, PlayerConfig::default()).await;
+    h.engine.emit(EngineEvent::AdvancedToNext);
+    let snapshot = until(&h.player, |s| s.queue.current_index() == Some(1)).await;
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.2"));
+    assert!(snapshot.queue.items()[2].waiting().is_some());
+    // Nothing playable is left: pressing next stays put, and so does playing the row itself.
+    let row = snapshot.queue.items()[2].uid;
+    h.engine.take_calls();
+    h.player.send(PlayerCommand::Next);
+    h.player.send(PlayerCommand::JumpTo(row));
+    h.player.send(PlayerCommand::SetVolume(0.5));
+    until(&h.player, |s| s.volume == 0.5).await;
+    assert_eq!(loaded_paused(&h.engine.take_calls()), None);
+}
+
+#[tokio::test]
+async fn playback_goes_on_by_itself_after_running_out() {
+    for when in [When::Next, When::InPlace] {
+        let h = waiting(when, PlayerConfig::default()).await;
+        h.engine.emit(EngineEvent::AdvancedToNext);
+        h.engine.emit(EngineEvent::Ended);
+        until(&h.player, |s| s.status == PlaybackStatus::Stopped).await;
+        h.player.send(arrived(&h));
+        let snapshot = all_arrived(&h).await;
+        assert_eq!(snapshot.status, PlaybackStatus::Playing, "{when:?}");
+        assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+    }
+}
+
+#[tokio::test]
+async fn stopping_or_pausing_keeps_an_arriving_album_quiet() {
+    for command in [PlayerCommand::Stop, PlayerCommand::Pause] {
+        let h = waiting(When::Next, PlayerConfig::default()).await;
+        h.engine.emit(EngineEvent::AdvancedToNext);
+        h.engine.emit(EngineEvent::Ended);
+        until(&h.player, |s| s.status == PlaybackStatus::Stopped).await;
+        h.player.send(command.clone());
+        h.player.send(arrived(&h));
+        let snapshot = all_arrived(&h).await;
+        assert_eq!(snapshot.status, PlaybackStatus::Stopped, "{command:?}");
+        assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.2"));
+    }
+}
+
+#[tokio::test]
+async fn with_nothing_playing_only_an_album_to_play_now_starts() {
+    for (when, status) in [
+        (When::Now, PlaybackStatus::Playing),
+        (When::Next, PlaybackStatus::Stopped),
+        (When::InPlace, PlaybackStatus::Stopped),
+    ] {
+        let h = harness(
+            MemoryLibrary::generate(1, 2, 2, &["Rock"]),
+            PlayerConfig::default(),
+        );
+        h.player.send(wait(when));
+        h.player.send(arrived(&h));
+        let snapshot = until(&h.player, |s| s.queue.has_songs()).await;
+        assert_eq!(snapshot.status, status, "{when:?}");
+        // The queue is there to be played either way.
+        h.player.send(PlayerCommand::Play);
+        let snapshot = until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+        assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_queue_makes_no_sound_by_itself() {
+    // One with a song that was playing, and one with only the waiting album.
+    for songs in [2, 0] {
+        let h = harness(
+            MemoryLibrary::generate(1, 2, 2, &["Rock"]),
+            PlayerConfig::default(),
+        );
+        let mut queue = Queue::new();
+        queue.replace(h.library.songs[..songs].to_vec(), 0);
+        let PlayerCommand::Wait(album) = wait(When::Now) else {
+            unreachable!()
+        };
+        queue.wait(album);
+        h.player.send(PlayerCommand::Restore {
+            queue,
+            position: Duration::ZERO,
+        });
+        until(&h.player, |s| {
+            !s.queue.waiting().is_empty() && s.holds_arrivals()
+        })
+        .await;
+        h.player.send(arrived(&h));
+        let snapshot = until(&h.player, |s| {
+            s.queue.has_songs() && s.queue.waiting().is_empty()
+        })
+        .await;
+        assert_eq!(snapshot.status, PlaybackStatus::Paused);
+        assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+        assert_eq!(loaded_paused(&h.engine.take_calls()), Some(true));
+    }
+}
+
+#[tokio::test]
+async fn auto_dj_tops_up_while_an_album_is_waiting() {
+    let config = PlayerConfig {
+        auto_dj: AutoDjSettings {
+            enabled: true,
+            timing: 2,
+            item_count: 2,
+            ..AutoDjSettings::default()
+        },
+        ..PlayerConfig::default()
+    };
+    let h = harness(MemoryLibrary::generate(3, 2, 4, &["Rock"]), config);
+    h.player.send(wait(When::InPlace));
+    let one: Vec<Song> = h.library.songs[..1].to_vec();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: one,
+        start: 0,
+    });
+    let snapshot = until(&h.player, |s| s.queue.remaining() >= 2).await;
+    let items = snapshot.queue.items();
+    assert!(
+        items[1].waiting().is_some(),
+        "still ahead of what was added"
+    );
+    assert_eq!(items[2].origin, Origin::AutoDj);
 }

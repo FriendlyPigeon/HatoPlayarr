@@ -1,13 +1,15 @@
 //! The persistent chrome around routed pages: sidebar, player bar, queue panel and toasts.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iced::widget::{
     Space, button, column, container, responsive, row, scrollable, slider, text, text_input,
 };
 use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::LibraryItemId;
-use player::{Origin, PlaybackStatus, PlayerCommand, Repeat};
+use player::{
+    Content, Origin, PlaybackStatus, PlayerCommand, QueueItem, Repeat, WaitingAlbum, WaitingTrack,
+};
 
 use crate::app::{Acquire, App, Message, PlaylistMessage, QueueTab, SEARCH_INPUT, Toast};
 use crate::format;
@@ -20,6 +22,7 @@ use crate::router::Route;
 use crate::screens::settings::FormMessage;
 use crate::suggestions::Status;
 use crate::theme;
+use crate::waiting;
 use crate::widgets::{self, artist_links, cover, icon_button};
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
@@ -158,12 +161,11 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
     let snapshot = &app.snapshot;
     let current = snapshot.current();
     let control = |command: PlayerCommand| Some(Message::Control(command));
-    let has_queue = !snapshot.queue.is_empty();
+    let has_queue = snapshot.queue.has_songs();
 
     // Left: what's playing.
-    let now_playing: Element<'_, Message> = match current {
-        Some(item) => {
-            let song = &item.song;
+    let now_playing: Element<'_, Message> = match current.map(|item| (item, item.song())) {
+        Some((item, Some(song))) => {
             let title = button(widgets::line(&song.title, 14.0))
                 .padding(0)
                 .style(theme::link)
@@ -191,7 +193,7 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center);
             widgets::with_menu(row, Target::QueueItem(item.uid))
         }
-        None => Space::new().into(),
+        _ => Space::new().into(),
     };
 
     // Center: transport and seek bar.
@@ -388,46 +390,54 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
         .items()
         .iter()
         .skip(queue.current_index().unwrap_or(0))
-        .filter_map(|item| item.song.duration)
+        .filter_map(|item| item.song()?.duration)
         .sum();
-    let mut header = row![
-        text(format!(
-            "{} · {} left",
-            format::count(queue.len() as u64, "song", "songs"),
-            format::long(remaining)
-        ))
-        .size(12)
-        .color(theme::MUTED),
-        Space::new().width(Fill),
-    ]
-    .spacing(4)
-    .align_y(Alignment::Center);
-    if app.queue_tab == QueueTab::Queue {
-        if upcoming_dj {
-            header = header.push(
-                button(text("Clear Auto DJ").size(12))
-                    .padding([4, 8])
-                    .style(theme::flat(false))
-                    .on_press(Message::Control(PlayerCommand::ClearAutoDj)),
-            );
-        }
-        header = header.push(
-            button(text("Save as playlist").size(12))
-                .padding([4, 8])
-                .style(theme::flat(false))
-                .on_press_maybe(
-                    (!queue.is_empty()).then_some(Message::Playlist(PlaylistMessage::SaveQueue)),
-                ),
-        );
-        header = header.push(
-            button(text("Clear").size(12))
-                .padding([4, 8])
-                .style(theme::flat(false))
-                .on_press_maybe(
-                    (!queue.is_empty()).then_some(Message::Control(PlayerCommand::Clear)),
-                ),
-        );
+    let mut summary = Vec::new();
+    if queue.has_songs() {
+        let songs = queue.songs().count() as u64;
+        summary.push(format::count(songs, "song", "songs"));
+        summary.push(format!("{} left", format::long(remaining)));
     }
+    if !queue.waiting().is_empty() {
+        let albums = queue.waiting().len() as u64;
+        summary.push(format!(
+            "{} on the way",
+            format::count(albums, "album", "albums")
+        ));
+    }
+    let action = |label, message| {
+        button(text(label).size(12))
+            .padding([4, 8])
+            .style(theme::flat(false))
+            .on_press_maybe(message)
+    };
+    let actions = row![
+        upcoming_dj.then(|| {
+            action(
+                "Clear Auto DJ",
+                Some(Message::Control(PlayerCommand::ClearAutoDj)),
+            )
+        }),
+        action(
+            "Save as playlist",
+            queue
+                .has_songs()
+                .then_some(Message::Playlist(PlaylistMessage::SaveQueue)),
+        ),
+        action(
+            "Clear",
+            (!queue.is_empty()).then_some(Message::Control(PlayerCommand::Clear)),
+        ),
+    ]
+    .spacing(4);
+    // The actions go on a line of their own when they don't fit beside the summary.
+    let header = row![
+        text(summary.join(" · ")).size(12).color(theme::MUTED),
+        actions
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .wrap();
 
     let body = match app.queue_tab {
         QueueTab::Queue if queue.is_empty() => {
@@ -477,7 +487,20 @@ fn queue_list(app: &App) -> Element<'_, Message> {
             let index = first + index;
             let is_current = Some(index) == current;
             let played = current.is_some_and(|c| index < c);
-            let song = &item.song;
+            let song = match &item.content {
+                Content::Song(song) => song,
+                Content::Waiting(track) => {
+                    if let Some(album) = queue.waiting_album(&track.album) {
+                        let first = index == 0
+                            || queue
+                                .get(index - 1)
+                                .and_then(QueueItem::waiting)
+                                .is_none_or(|before| before.album != track.album);
+                        rows = rows.push(waiting_row(app, item, track, album, first));
+                    }
+                    continue;
+                }
+            };
 
             let mut details = column![
                 widgets::line(&song.title, 13.0),
@@ -560,6 +583,77 @@ fn queue_list(app: &App) -> Element<'_, Message> {
         )
     })
     .into()
+}
+
+/// A track of an album that isn't in the library yet. The album's first row says how far along
+/// it is and can take the album out of the queue.
+fn waiting_row<'a>(
+    app: &'a App,
+    item: &'a QueueItem,
+    track: &'a WaitingTrack,
+    album: &'a WaitingAlbum,
+    first: bool,
+) -> Element<'a, Message> {
+    let second: Element<'a, Message> = if first {
+        let (status, tone) = app.waiting.status(
+            &album.mbid,
+            &app.downloads,
+            app.lidarr.is_some(),
+            Instant::now(),
+        );
+        container(
+            text(status)
+                .size(12)
+                .color(tone.color())
+                .wrapping(text::Wrapping::None),
+        )
+        .width(Fill)
+        .clip(true)
+        .into()
+    } else {
+        widgets::faint_line(&album.artist, 12.0)
+    };
+    let cover_url = app.waiting.cover_url(&album.mbid);
+    let line = row![
+        widgets::faded_cover(
+            &app.images,
+            cover_url.map(|url| ImageKey::url(url, images::THUMB)),
+            40.0
+        ),
+        column![
+            widgets::faint_line(track.title.as_ref().unwrap_or(&album.title), 13.0),
+            second
+        ]
+        .spacing(2)
+        .width(Fill),
+        text(track.duration.map_or(String::new(), format::clock))
+            .size(12)
+            .color(theme::FAINT),
+    ]
+    .spacing(10)
+    .height(Fill)
+    .align_y(Alignment::Center);
+    let remove: Element<'a, Message> = if first {
+        icon_button(
+            Icon::Close,
+            14.0,
+            Some(Message::Waiting(waiting::Event::Remove(album.mbid.clone()))),
+        )
+    } else {
+        // As wide as the button, so the durations line up.
+        Space::new().width(26).into()
+    };
+    widgets::with_menu(
+        row![
+            container(line)
+                .width(Fill)
+                .height(QUEUE_ROW_HEIGHT)
+                .padding([0, 8]),
+            remove,
+        ]
+        .align_y(Alignment::Center),
+        Target::QueueItem(item.uid),
+    )
 }
 
 fn suggestions(app: &App) -> Element<'_, Message> {

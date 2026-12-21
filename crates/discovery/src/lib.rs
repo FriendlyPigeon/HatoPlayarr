@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 
 use music_core::text::normalize_name;
 use music_core::{
-    AcquisitionProvider, Album, Artist, ArtistId, ImportedItem, LibraryProvider, Mbid, RemoteAlbum,
-    RemoteArtist, Result, SimilarArtist, SimilarityProvider,
+    AcquisitionProvider, Album, AlbumDetail, AlbumQuery, AlbumSort, Artist, ArtistId, ImportedItem,
+    LibraryProvider, Mbid, RemoteAlbum, RemoteArtist, Result, SimilarArtist, SimilarityProvider,
 };
 
 /// Whether a provider album is already in the library.
@@ -22,15 +22,73 @@ pub fn in_library(remote: &RemoteAlbum, library: &[Album]) -> bool {
     {
         return true;
     }
-    let title = normalize_name(&remote.title);
+    library
+        .iter()
+        .any(|album| same_title(album, &remote.title, remote.year))
+}
+
+/// Whether a library album has this title (normalized), and this year where both are known.
+fn same_title(album: &Album, title: &str, year: Option<i32>) -> bool {
+    let title = normalize_name(title);
     !title.is_empty()
-        && library.iter().any(|album| {
-            normalize_name(&album.name) == title
-                && match (album.year, remote.year) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        })
+        && normalize_name(&album.name) == title
+        && match (album.year, year) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+/// An album to look for in the library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wanted {
+    /// Release-group MBID.
+    pub mbid: Mbid,
+    pub title: String,
+    pub artist: String,
+    pub year: Option<i32>,
+}
+
+impl Wanted {
+    /// The library album this is, if it's among `albums`: by release group, or else by title
+    /// and album artist. Of several editions, the one with the most songs.
+    fn pick<'a>(&self, albums: &'a [Album]) -> Option<&'a Album> {
+        let artist = normalize_name(&self.artist);
+        let same_group = |album: &&Album| album.mbid.as_ref() == Some(&self.mbid);
+        let same_names = |album: &&Album| {
+            same_title(album, &self.title, self.year)
+                && !artist.is_empty()
+                && (album
+                    .artists
+                    .iter()
+                    .any(|a| normalize_name(&a.name) == artist)
+                    || normalize_name(&album.artist_line()) == artist)
+        };
+        let fullest = |albums: Vec<&'a Album>| albums.into_iter().max_by_key(|a| a.song_count);
+        fullest(albums.iter().filter(same_group).collect())
+            .or_else(|| fullest(albums.iter().filter(same_names).collect()))
+    }
+}
+
+/// An album that was just imported, with its songs, once the library has it. Never guesses:
+/// `None` unless the release group, or the title and the artist, are the same.
+pub async fn find_imported(
+    wanted: &Wanted,
+    library: &dyn LibraryProvider,
+) -> Result<Option<AlbumDetail>> {
+    let mut found = library.find_albums(wanted.mbid.as_str()).await?;
+    if wanted.pick(&found).is_none() {
+        found = library.find_albums(&wanted.title).await?;
+    }
+    if wanted.pick(&found).is_none() {
+        // Servers differ in how they search for titles with unusual characters, but whatever
+        // was just imported is among the newest.
+        let newest = AlbumQuery::new(AlbumSort::RecentlyAdded, 0, 50);
+        found = library.albums(&newest).await?.items;
+    }
+    match wanted.pick(&found) {
+        Some(album) => library.album(&album.id).await.map(Some),
+        None => Ok(None),
+    }
 }
 
 /// Discography entries the library doesn't have, newest first.
@@ -158,6 +216,14 @@ impl LibraryArtists {
     /// The MusicBrainz ID of a library artist, if it has one.
     pub fn mbid_of(&self, id: &ArtistId) -> Option<&Mbid> {
         self.mbid_by_id.get(id)
+    }
+
+    /// The library artist with this MusicBrainz ID.
+    pub fn id_of(&self, mbid: &Mbid) -> Option<&ArtistId> {
+        self.mbid_by_id
+            .iter()
+            .find(|(_, known)| *known == mbid)
+            .map(|(id, _)| id)
     }
 
     pub fn contains(&self, mbid: &Mbid, name: &str) -> bool {
@@ -350,6 +416,7 @@ mod tests {
             cover_url: None,
             track_count: None,
             state: AlbumAcquisitionState::Missing { monitored: false },
+            searched: false,
         }
     }
 
@@ -386,6 +453,85 @@ mod tests {
             &remote("Something Else", Some(2001), "rg-9", "album", &[]),
             &library
         ));
+    }
+
+    #[test]
+    fn an_imported_album_is_picked_by_release_group_or_title_and_artist() {
+        let by = |artist: &str, mut album: Album| {
+            album.artists = vec![music_core::ArtistRef {
+                id: None,
+                name: artist.into(),
+                mbid: None,
+            }];
+            album
+        };
+        let wanted = Wanted {
+            mbid: Mbid::new("rg-1"),
+            title: "Björk’s Album".into(),
+            artist: "Björk".into(),
+            year: Some(2005),
+        };
+        let pick = |albums: &[Album]| wanted.pick(albums).map(|a| a.id.as_str().to_owned());
+
+        // The release group wins over an album that only shares the names.
+        let mut tagged = by(
+            "Someone",
+            library_album("Renamed", Some(1999), Some("rg-1")),
+        );
+        let named = by("bjork", library_album("Bjork's Album", Some(2005), None));
+        assert_eq!(
+            pick(&[named.clone(), tagged.clone()]).as_deref(),
+            Some("Renamed")
+        );
+        assert_eq!(pick(&[named]).as_deref(), Some("Bjork's Album"));
+
+        // The same title by someone else, or from another year, is another album.
+        let title = "Bjork's Album";
+        assert_eq!(
+            pick(&[by("Other", library_album(title, Some(2005), None))]),
+            None
+        );
+        assert_eq!(
+            pick(&[by("Björk", library_album(title, Some(2015), None))]),
+            None
+        );
+        assert_eq!(pick(&[library_album(title, Some(2005), None)]), None);
+
+        // Two editions: the fuller one.
+        tagged.song_count = Some(10);
+        let mut deluxe = tagged.clone();
+        deluxe.id = AlbumId::new("Deluxe");
+        deluxe.song_count = Some(18);
+        assert_eq!(
+            pick(&[tagged.clone(), deluxe, tagged]).as_deref(),
+            Some("Deluxe")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_imported_album_is_found_with_its_songs() {
+        let library = music_core::memory::MemoryLibrary::generate(2, 2, 3, &["Rock"]);
+        let mut wanted = Wanted {
+            mbid: Mbid::new("mbid-rg2.1"),
+            title: "Something else".into(),
+            artist: "Artist 2".into(),
+            year: None,
+        };
+        let found = find_imported(&wanted, &library).await.unwrap().unwrap();
+        assert_eq!(found.album.name, "Album 2.1");
+        assert_eq!(found.songs.len(), 3);
+
+        wanted.mbid = Mbid::new("unknown");
+        assert_eq!(find_imported(&wanted, &library).await.unwrap(), None);
+        wanted.title = "album 1.2".into();
+        assert_eq!(
+            find_imported(&wanted, &library).await.unwrap(),
+            None,
+            "by another artist"
+        );
+        wanted.artist = "Artist 1".into();
+        let found = find_imported(&wanted, &library).await.unwrap().unwrap();
+        assert_eq!(found.album.name, "Album 1.2");
     }
 
     #[test]

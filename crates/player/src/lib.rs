@@ -11,4 +11,4 @@ pub use auto_dj::{AutoDjMode, AutoDjSettings, AutoDjStrategy};
 pub use controller::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, spawn,
 };
-pub use queue::{Origin, Queue, QueueItem, Repeat};
+pub use queue::{Content, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};

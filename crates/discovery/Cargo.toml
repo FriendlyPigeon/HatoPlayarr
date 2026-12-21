@@ -11,6 +11,7 @@ music-core.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+music-core = { workspace = true, features = ["memory"] }
 async-trait.workspace = true
 tokio.workspace = true
 

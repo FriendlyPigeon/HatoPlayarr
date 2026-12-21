@@ -232,6 +232,22 @@ impl LibraryProvider for MemoryLibrary {
         Ok(self.rotated(matching, limit))
     }
 
+    async fn find_albums(&self, title_or_mbid: &str) -> Result<Vec<Album>> {
+        let found = self
+            .search(title_or_mbid, SearchLimits::default())
+            .await?
+            .albums;
+        Ok(if found.is_empty() {
+            self.albums
+                .iter()
+                .filter(|a| a.mbid.as_ref().is_some_and(|m| m.as_str() == title_or_mbid))
+                .cloned()
+                .collect()
+        } else {
+            found
+        })
+    }
+
     async fn search(&self, term: &str, limits: SearchLimits) -> Result<SearchResults> {
         let term = term.to_lowercase();
         let hit = |name: &str| name.to_lowercase().contains(&term);

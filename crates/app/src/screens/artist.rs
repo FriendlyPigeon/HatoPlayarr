@@ -13,10 +13,11 @@ use crate::images;
 use crate::router::Page;
 use crate::screens::lidarr::{self, Ctx, Section};
 use crate::theme;
-use crate::widgets::{self, album_card, artist_card, card_wrap, page_scroll, portrait, song_row};
+use crate::widgets::{
+    self, CARD_SIZE, album_card, artist_card, card_wrap, page_scroll, portrait, song_row,
+};
 
 const PORTRAIT_SIZE: f32 = 200.0;
-const CARD_SIZE: f32 = 176.0;
 const BIO_PREVIEW_CHARS: usize = 360;
 pub const TOP_SONGS: u32 = 10;
 

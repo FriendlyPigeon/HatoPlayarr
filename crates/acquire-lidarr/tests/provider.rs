@@ -231,7 +231,7 @@ async fn requesting_an_untracked_album_adds_only_that_album() {
                 "qualityProfileId": 2,
                 "metadataProfileId": 3,
                 "monitorNewItems": "none",
-                "addOptions": { "monitor": "none" }
+                "addOptions": { "monitor": "none", "albumsToMonitor": ["rg-new"] }
             }
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
@@ -249,6 +249,48 @@ async fn requesting_an_untracked_album_adds_only_that_album() {
         .request(&target, &RequestOptions::default())
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn album_tracks_come_in_order_and_searches_are_noticed() {
+    let (server, lidarr) = setup().await;
+    let album = |searched: Option<&str>| {
+        json!([{ "id": 12, "title": "Double", "foreignAlbumId": "rg-2cd", "monitored": true,
+                 "lastSearchTime": searched, "statistics": { "trackFileCount": 0, "trackCount": 3 } }])
+    };
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/album"))
+        .and(query_param("foreignAlbumId", "rg-2cd"))
+        .respond_with(ok(album(None)))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/album"))
+        .and(query_param("foreignAlbumId", "rg-2cd"))
+        .respond_with(ok(album(Some("2026-12-21T18:00:00Z"))))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/track"))
+        .and(query_param("albumId", "12"))
+        .respond_with(ok(json!([
+            { "title": "Second disc", "trackNumber": "1", "mediumNumber": 2, "absoluteTrackNumber": 1, "duration": 1000 },
+            { "title": "Two", "trackNumber": "2", "mediumNumber": 1, "absoluteTrackNumber": 2, "duration": 2000 },
+            { "title": "One", "trackNumber": "1", "mediumNumber": 1, "absoluteTrackNumber": 1, "duration": 0 }
+        ])))
+        .mount(&server)
+        .await;
+
+    let mbid = Mbid::new("rg-2cd");
+    assert!(!lidarr.album(&mbid).await.unwrap().unwrap().searched);
+    assert!(lidarr.album(&mbid).await.unwrap().unwrap().searched);
+    let tracks = lidarr.album_tracks(&mbid).await.unwrap();
+    let titles: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, ["One", "Two", "Second disc"]);
+    let discs: Vec<_> = tracks.iter().map(|t| t.disc).collect();
+    assert_eq!(discs, [Some(1), Some(1), Some(2)]);
+    assert_eq!(tracks[0].duration, None);
 }
 
 #[tokio::test]
@@ -602,6 +644,8 @@ async fn web_link_points_at_the_artist_page() {
     let (_server, lidarr) = setup().await;
     let url = lidarr.web_url_for_artist(&Mbid::new("abc")).unwrap();
     assert!(url.ends_with("/lidarr/artist/abc"), "{url}");
+    let url = lidarr.web_url_for_album(&Mbid::new("rg")).unwrap();
+    assert!(url.ends_with("/lidarr/album/rg"), "{url}");
     let url = lidarr.web_url_for_downloads().unwrap();
     assert!(url.ends_with("/lidarr/activity/queue"), "{url}");
 }

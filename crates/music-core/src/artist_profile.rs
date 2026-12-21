@@ -1,9 +1,9 @@
 //! The artist-profile slot: what a metadata service knows about an artist (genres, origin, links,
-//! releases), for deciding whether to get their music.
+//! releases and their songs), for deciding whether to get their music.
 
 use async_trait::async_trait;
 
-use crate::acquisition::RemoteAlbum;
+use crate::acquisition::{RemoteAlbum, RemoteTrack};
 use crate::error::Result;
 use crate::ids::Mbid;
 
@@ -41,4 +41,8 @@ pub trait ArtistProfileProvider: Send + Sync + 'static {
 
     /// `None` when the provider doesn't know the artist.
     async fn artist_profile(&self, artist_mbid: &Mbid) -> Result<Option<ArtistProfile>>;
+
+    /// The songs on one of the artist's releases, in order. Empty when the provider doesn't
+    /// know them.
+    async fn album_tracks(&self, album_mbid: &Mbid) -> Result<Vec<RemoteTrack>>;
 }

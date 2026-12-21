@@ -1,7 +1,7 @@
 //! Album detail: header with cover and actions, then the track list.
 
 use iced::widget::{Space, button, column, container, row, text};
-use iced::{Alignment, Element, Fill};
+use iced::{Alignment, Color, Element, Fill};
 use music_core::{AlbumDetail, AlbumId, LibraryItemId, Song, SongId};
 
 use crate::app::{Message, PageMessage, Placement, PlaylistMessage};
@@ -29,6 +29,15 @@ impl State {
         Self {
             id,
             detail: None,
+            error: None,
+        }
+    }
+
+    /// A page for an album that's loaded already.
+    pub fn loaded(detail: AlbumDetail) -> Self {
+        Self {
+            id: detail.album.id.clone(),
+            detail: Some(detail),
             error: None,
         }
     }
@@ -106,58 +115,28 @@ pub fn view<'a>(
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let header = row![
-        cover(
-            images,
-            album
+    let header = header(
+        images,
+        Header {
+            kind,
+            title: &album.name,
+            cover: album
                 .cover_art
                 .as_ref()
                 .map(|id| ImageKey::cover(id, images::LARGE)),
-            COVER_SIZE,
-        ),
-        column![
-            text(kind).size(12).color(theme::MUTED),
-            text(&album.name).size(36).font(widgets::bold()),
-            row![
-                artist_links(&album.artists, 15.0),
-                text(format!("  ·  {}", facts.join("  ·  ")))
-                    .size(15)
-                    .color(theme::MUTED),
-            ]
-            .align_y(Alignment::Center)
-            .wrap(),
-            Space::new().height(8),
-            actions,
-        ]
-        .spacing(6),
-    ]
-    .spacing(28)
-    .align_y(Alignment::End);
+            artists: artist_links(&album.artists, 15.0),
+            facts,
+            status: None,
+            actions: Some(actions.into()),
+        },
+    );
 
     let album_artists: Vec<&str> = album.artists.iter().map(|a| a.name.as_str()).collect();
-    let multi_disc = detail
-        .songs
-        .iter()
-        .filter_map(|song| song.disc)
-        .any(|disc| disc > 1);
-
-    let mut tracks = column![].spacing(2);
-    let mut last_disc = None;
-    for (i, song) in detail.songs.iter().enumerate() {
-        if multi_disc && song.disc != last_disc {
-            last_disc = song.disc;
-            tracks = tracks.push(
-                container(
-                    text(format!("Disc {}", song.disc.unwrap_or(1)))
-                        .size(13)
-                        .color(theme::MUTED),
-                )
-                .padding([12, 12]),
-            );
-        }
-        let is_playing = playing == Some(&song.id);
-        tracks = tracks.push(track_row(id, i, song, &album_artists, is_playing));
-    }
+    let tracks = track_list(
+        &detail.songs,
+        |song| song.disc,
+        |i, song| track_row(id, i, song, &album_artists, playing == Some(&song.id)),
+    );
 
     page_scroll(
         page.id,
@@ -168,6 +147,80 @@ pub fn view<'a>(
         ]
         .spacing(16),
     )
+}
+
+/// What an album's page says above its songs.
+pub struct Header<'a> {
+    pub kind: String,
+    pub title: &'a str,
+    pub cover: Option<ImageKey>,
+    pub artists: Element<'a, Message>,
+    pub facts: Vec<String>,
+    /// Where the album stands, if it isn't simply there.
+    pub status: Option<(String, Color)>,
+    pub actions: Option<Element<'a, Message>>,
+}
+
+/// The top of an album's page, whether it's in the library or not.
+pub fn header<'a>(images: &'a Images, header: Header<'a>) -> Element<'a, Message> {
+    let mut line = row![header.artists].align_y(Alignment::Center);
+    if !header.facts.is_empty() {
+        line = line.push(
+            text(format!("  ·  {}", header.facts.join("  ·  ")))
+                .size(15)
+                .color(theme::MUTED),
+        );
+    }
+    let mut about = column![
+        text(header.kind).size(12).color(theme::MUTED),
+        text(header.title).size(36).font(widgets::bold()),
+        line.wrap(),
+    ]
+    .spacing(6);
+    if let Some((status, color)) = header.status {
+        about = about.push(text(status).size(14).color(color));
+    }
+    if let Some(actions) = header.actions {
+        about = about.push(Space::new().height(8)).push(actions);
+    }
+    row![cover(images, header.cover, COVER_SIZE), about]
+        .spacing(28)
+        .align_y(Alignment::End)
+        .into()
+}
+
+/// An album's songs, under disc headings if there's more than one disc.
+pub fn track_list<'a, T>(
+    songs: &'a [T],
+    disc: impl Fn(&T) -> Option<u32>,
+    row: impl Fn(usize, &'a T) -> Element<'a, Message>,
+) -> Element<'a, Message> {
+    let headings = disc_headings(&songs.iter().map(disc).collect::<Vec<_>>());
+    let mut list = column![].spacing(2);
+    for (i, (song, heading)) in songs.iter().zip(headings).enumerate() {
+        if let Some(disc) = heading {
+            list = list.push(
+                container(text(format!("Disc {disc}")).size(13).color(theme::MUTED))
+                    .padding([12, 12]),
+            );
+        }
+        list = list.push(row(i, song));
+    }
+    list.into()
+}
+
+/// The disc to announce above each song, if any.
+fn disc_headings(discs: &[Option<u32>]) -> Vec<Option<u32>> {
+    let several = discs.iter().flatten().any(|disc| *disc > 1);
+    let mut last = None;
+    discs
+        .iter()
+        .map(|&disc| {
+            let starts = several && disc != last;
+            last = disc;
+            starts.then_some(disc.unwrap_or(1))
+        })
+        .collect()
 }
 
 /// One row of a track list, shared by album and other song lists.
@@ -236,4 +289,19 @@ pub fn track_row<'a>(
     .spacing(2)
     .align_y(Alignment::Center);
     widgets::with_menu(entry, Target::PageSong { page, index })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::disc_headings;
+
+    #[test]
+    fn headings_only_with_several_discs() {
+        assert_eq!(disc_headings(&[Some(1), Some(1)]), [None, None]);
+        assert_eq!(disc_headings(&[None, None]), [None, None]);
+        assert_eq!(
+            disc_headings(&[Some(1), Some(1), Some(2), Some(2), Some(3)]),
+            [Some(1), None, Some(2), None, Some(3)]
+        );
+    }
 }

@@ -1,0 +1,98 @@
+{
+  "items": [
+    {
+      "uid": 174,
+      "song": {
+        "id": "0OgLeGauLyYGh9ketXfJLG",
+        "title": "Fern Song 1",
+        "album": "Fern Tapes",
+        "album_id": "0L9XOacwtVY7TgW5jlRdTz",
+        "artists": [
+          {
+            "id": "3HuiHVO4svZUybfFR3XCvT",
+            "name": "Midnight Ferns",
+            "mbid": null
+          }
+        ],
+        "album_artists": [
+          {
+            "id": "3HuiHVO4svZUybfFR3XCvT",
+            "name": "Midnight Ferns",
+            "mbid": null
+          }
+        ],
+        "duration": {
+          "secs": 30,
+          "nanos": 0
+        },
+        "track": 1,
+        "disc": null,
+        "year": 2026,
+        "genres": [],
+        "cover_art": null,
+        "replay_gain": {
+          "track_gain_db": null,
+          "album_gain_db": null,
+          "track_peak": null,
+          "album_peak": null
+        },
+        "bitrate_kbps": 124,
+        "suffix": "flac",
+        "starred": false,
+        "rating": null,
+        "play_count": null,
+        "mbid": null
+      },
+      "origin": "User"
+    },
+    {
+      "uid": 175,
+      "song": {
+        "id": "3E7BLEWOxlLvVTEJ2G9dgF",
+        "title": "Fern Song 2",
+        "album": "Fern Tapes",
+        "album_id": "0L9XOacwtVY7TgW5jlRdTz",
+        "artists": [
+          {
+            "id": "3HuiHVO4svZUybfFR3XCvT",
+            "name": "Midnight Ferns",
+            "mbid": null
+          }
+        ],
+        "album_artists": [
+          {
+            "id": "3HuiHVO4svZUybfFR3XCvT",
+            "name": "Midnight Ferns",
+            "mbid": null
+          }
+        ],
+        "duration": {
+          "secs": 30,
+          "nanos": 0
+        },
+        "track": 2,
+        "disc": null,
+        "year": 2026,
+        "genres": [],
+        "cover_art": null,
+        "replay_gain": {
+          "track_gain_db": null,
+          "album_gain_db": null,
+          "track_peak": null,
+          "album_peak": null
+        },
+        "bitrate_kbps": 128,
+        "suffix": "flac",
+        "starred": false,
+        "rating": null,
+        "play_count": null,
+        "mbid": null
+      },
+      "origin": "User"
+    }
+  ],
+  "current": 1,
+  "unshuffled": null,
+  "repeat": "Off",
+  "next_uid": 185
+}

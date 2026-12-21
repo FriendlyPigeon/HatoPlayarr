@@ -19,7 +19,7 @@ use crate::convert;
 use crate::native::{NativeClient, NdAlbum, NdSong};
 use crate::types::{
     AlbumId3, ArtistId3, ArtistInfo2, ArtistsId3, Child, Genres, LyricsList, PlayQueue, Playlists,
-    SearchResult3, SongList, Starred2, WirePlaylist,
+    ScanStatus, SearchResult3, SongList, Starred2, WirePlaylist,
 };
 
 /// Songs per `updatePlaylist` call. Each adds ~35 bytes to the URL; 100 stays well under the 8 KiB
@@ -477,6 +477,30 @@ impl LibraryProvider for NavidromeProvider {
         })
     }
 
+    async fn find_albums(&self, title_or_mbid: &str) -> Result<Vec<Album>> {
+        // Navidrome's own album list also knows release groups, and since 0.58 its name filter
+        // takes their MBIDs.
+        let params = [
+            ("_start", "0".to_owned()),
+            ("_end", "50".to_owned()),
+            ("_sort", "recently_added".to_owned()),
+            ("_order", "DESC".to_owned()),
+            ("name", title_or_mbid.to_owned()),
+        ];
+        match self.native.list::<NdAlbum>("album", &params).await {
+            Ok((albums, _)) => Ok(albums.into_iter().map(convert::nd_album).collect()),
+            Err(error) => {
+                tracing::debug!(%error, "native album lookup failed, using search3");
+                let limits = SearchLimits {
+                    artists: 0,
+                    albums: 50,
+                    songs: 0,
+                };
+                Ok(self.search(title_or_mbid, limits).await?.albums)
+            }
+        }
+    }
+
     async fn genres(&self) -> Result<Vec<Genre>> {
         let genres: Genres = self.subsonic.get("getGenres", &[], "genres").await?;
         let mut genres: Vec<Genre> = genres.genre.into_iter().map(convert::genre).collect();
@@ -691,6 +715,14 @@ impl LibraryProvider for NavidromeProvider {
 
     async fn start_rescan(&self) -> Result<()> {
         self.subsonic.call("startScan", &[]).await
+    }
+
+    async fn scanning(&self) -> Result<bool> {
+        let status: ScanStatus = self
+            .subsonic
+            .get("getScanStatus", &[], "scanStatus")
+            .await?;
+        Ok(status.scanning)
     }
 }
 

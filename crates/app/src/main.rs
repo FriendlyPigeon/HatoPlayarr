@@ -21,6 +21,7 @@ mod source;
 mod suggestions;
 mod theme;
 mod ui;
+mod waiting;
 mod widgets;
 
 use tracing_subscriber::EnvFilter;

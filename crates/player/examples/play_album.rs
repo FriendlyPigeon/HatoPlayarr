@@ -82,12 +82,16 @@ async fn main() -> Result<()> {
     tokio::spawn(async move {
         while let Ok(event) = events.recv().await {
             match event {
-                PlayerEvent::TrackChanged(Some(item)) => println!(
-                    "♪ {}. {} — {}",
-                    item.song.track.unwrap_or(0),
-                    item.song.title,
-                    item.song.artist_line()
-                ),
+                PlayerEvent::TrackChanged(Some(item)) => {
+                    if let Some(song) = item.song() {
+                        println!(
+                            "♪ {}. {} — {}",
+                            song.track.unwrap_or(0),
+                            song.title,
+                            song.artist_line()
+                        );
+                    }
+                }
                 PlayerEvent::AutoDjAdded { count } => println!("Auto DJ added {count} songs"),
                 PlayerEvent::Error(error) => eprintln!("error: {error}"),
                 _ => {}

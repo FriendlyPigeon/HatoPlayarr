@@ -12,6 +12,8 @@ const SURFACE: Color = Color::from_rgb(0.102, 0.106, 0.122);
 const SURFACE_RAISED: Color = Color::from_rgb(0.141, 0.149, 0.169);
 const TEXT: Color = Color::from_rgb(0.92, 0.93, 0.95);
 pub const MUTED: Color = Color::from_rgb(0.60, 0.62, 0.67);
+/// For what isn't there yet.
+pub const FAINT: Color = Color::from_rgb(0.42, 0.44, 0.49);
 pub const DANGER: Color = Color::from_rgb(0.94, 0.37, 0.37);
 pub const SUCCESS: Color = Color::from_rgb(0.35, 0.78, 0.53);
 pub const WARNING: Color = Color::from_rgb(0.98, 0.72, 0.30);
@@ -189,7 +191,8 @@ pub fn light_round(_theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered => Color::WHITE,
         button::Status::Pressed => alpha(TEXT, 0.75),
-        _ => alpha(TEXT, 0.9),
+        button::Status::Disabled => alpha(TEXT, 0.4),
+        button::Status::Active => alpha(TEXT, 0.9),
     };
     button::Style {
         background: Some(background.into()),

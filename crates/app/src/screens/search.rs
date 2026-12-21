@@ -9,9 +9,9 @@ use crate::app::Message;
 use crate::router::Page;
 use crate::screens::lidarr::{self, Ctx};
 use crate::theme;
-use crate::widgets::{self, album_card, artist_card, card_wrap, page_scroll, song_row};
+use crate::widgets::{self, CARD_SIZE, album_card, artist_card, card_wrap, page_scroll, song_row};
 
-const CARD_SIZE: f32 = 160.0;
+const ARTIST_SIZE: f32 = 136.0;
 /// Most provider results shown per kind.
 const REMOTE_LIMIT: usize = 12;
 /// Songs shown; the rest are a refinement away.
@@ -87,7 +87,7 @@ pub fn view<'a>(
                     results
                         .artists
                         .iter()
-                        .map(|a| artist_card(images, a, CARD_SIZE * 0.85))
+                        .map(|a| artist_card(images, a, ARTIST_SIZE))
                 )
             ]
             .spacing(14),
@@ -157,7 +157,7 @@ fn remote_section<'a>(
                 &artist.name,
                 subtitle,
                 artist.image_url.as_deref(),
-                CARD_SIZE * 0.85,
+                ARTIST_SIZE,
             )
         })
         .collect();

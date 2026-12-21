@@ -13,14 +13,16 @@ use iced::widget::{Stack, column, container, row};
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
 use music_core::text::normalize_name;
 use music_core::{
-    AcquisitionProvider, Album, AlbumDetail, AlbumId, AlbumSort, Artist, ArtistId, ArtistInfo,
-    ArtistProfile, ArtistProfileProvider, DownloadItem, FailedItem, ImportedItem, LibraryItemId,
-    LibraryProvider, LyricsProvider, Mbid, Page as ResultPage, Playlist, PlaylistDetail,
-    PlaylistId, ProviderError, RemoteArtist, RequestTarget, SearchLimits, SearchResults,
-    SimilarArtist, SimilarityProvider, Song, SongId, SongSort, StreamOptions,
+    AcquisitionProvider, Album, AlbumAcquisitionState, AlbumDetail, AlbumId, AlbumSort, Artist,
+    ArtistId, ArtistInfo, ArtistProfile, ArtistProfileProvider, DownloadItem, FailedItem,
+    ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid, Page as ResultPage,
+    Playlist, PlaylistDetail, PlaylistId, ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack,
+    RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongId,
+    SongSort, StreamOptions,
 };
 use player::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
+    WaitingAlbum, When,
 };
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -38,13 +40,13 @@ use crate::pointer;
 use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
-use crate::screens::lidarr::{Ctx, RemoteData, Section};
+use crate::screens::lidarr::{Action, Ctx, RemoteData, Section, album_action, artist_route};
 use crate::screens::remote_artist::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
-    Screen, activity, album, albums, artist, artists, home, playlist, playlists, remote_artist,
-    search, songs,
+    Screen, activity, album, albums, artist, artists, home, playlist, playlists, remote_album,
+    remote_artist, search, songs,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{NavidromeSettings, Paths, Settings};
@@ -52,6 +54,7 @@ use crate::source::{self, Added, SongSource};
 use crate::suggestions::{self, Suggestions};
 use crate::theme;
 use crate::ui;
+use crate::waiting::{self, Waiting};
 use crate::widgets::{self, MAIN_SCROLL};
 
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -117,6 +120,9 @@ pub enum Message {
     /// What came of removing or replacing one.
     DownloadChanged(Result<String, String>),
 
+    /// Albums queued before they're in the library.
+    Waiting(waiting::Event),
+
     /// Star or unstar (optimistic; reverted if the server refuses).
     ToggleStar(LibraryItemId, bool),
     Starred(LibraryItemId, bool, Result<(), String>),
@@ -124,7 +130,7 @@ pub enum Message {
     Playlist(PlaylistMessage),
     Dialog(dialog::Event),
 
-    /// A right press somewhere in the window (reported before whatever it opens).
+    /// A press somewhere in the window (reported before whatever it opens).
     PointerAt(Point),
     /// A drag in the queue or a playlist.
     Reorder(reorder::Event),
@@ -207,6 +213,9 @@ pub enum PageMessage {
     RemoteLoaded(Result<RemoteData, String>),
     SimilarLoaded(Result<Vec<SimilarArtist>, String>),
     ProfileLoaded(Result<Option<ArtistProfile>, String>),
+    /// What Lidarr says about an album that isn't in the library.
+    RemoteAlbumLoaded(Result<Option<RemoteAlbum>, String>),
+    RemoteSongsLoaded(Result<Vec<RemoteTrack>, String>),
     /// Show or hide singles, live releases, compilations and other releases.
     ToggleReleases,
     RemoteSearchLoaded(Result<RemoteResults, String>),
@@ -331,6 +340,7 @@ pub struct App {
     pub pending: HashSet<Mbid>,
     pub requested: HashSet<Mbid>,
     pub downloads: Downloads,
+    pub waiting: Waiting,
     imports: ImportWatcher,
     /// Failures have a cursor of their own: the two histories aren't read at the same instant,
     /// so a shared one could skip an entry.
@@ -342,7 +352,7 @@ pub struct App {
     pub playlists: Option<Vec<Playlist>>,
     pub playlists_error: Option<String>,
     pub dialog: Option<Dialog>,
-    /// Where the last right press happened, for placing its menu.
+    /// Where the last press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
     /// A song being dragged to a new place in the queue or a playlist.
@@ -410,6 +420,7 @@ impl App {
             pending: HashSet::new(),
             requested: HashSet::new(),
             downloads: Downloads::default(),
+            waiting: Waiting::default(),
             imports: ImportWatcher::new(),
             failures: HistoryCursor::default(),
             history_checking: false,
@@ -452,8 +463,8 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        match self.snapshot.current() {
-            Some(item) => format!("{} — {}", item.song.title, item.song.artist_line()),
+        match self.snapshot.current_song() {
+            Some(song) => format!("{} — {}", song.title, song.artist_line()),
             None => "Desktop Player".into(),
         }
     }
@@ -492,13 +503,29 @@ impl App {
             subscriptions.push(window::frames().map(|_| Message::DragFrame));
         }
         if self.lidarr.is_some() {
-            subscriptions.push(iced::time::every(HISTORY_CHECK).map(|_| Message::HistoryTick));
-            let check = if self.watching_downloads() {
+            // An album waiting in the queue should play soon after it's there.
+            let waiting = self.snapshot.queue.waiting();
+            let arriving = waiting
+                .iter()
+                .any(|album| self.downloads.find(&album.mbid).is_some());
+            let (history, downloads) = match (arriving, waiting.is_empty()) {
+                (true, _) => (downloads::CHECK_OPEN, downloads::CHECK_OPEN),
+                (false, false) => (waiting::CHECK, waiting::CHECK),
+                (false, true) => (HISTORY_CHECK, downloads::CHECK),
+            };
+            let downloads = if self.watching_downloads() {
                 downloads::CHECK_OPEN
             } else {
-                downloads::CHECK
+                downloads
             };
-            subscriptions.push(iced::time::every(check).map(|_| Message::DownloadsTick));
+            subscriptions.push(iced::time::every(history).map(|_| Message::HistoryTick));
+            subscriptions.push(iced::time::every(downloads).map(|_| Message::DownloadsTick));
+            if !waiting.is_empty() {
+                subscriptions.push(
+                    iced::time::every(self.waiting.interval())
+                        .map(|_| Message::Waiting(waiting::Event::Tick)),
+                );
+            }
         }
         Subscription::batch(subscriptions)
     }
@@ -698,6 +725,8 @@ impl App {
                 Task::batch([toast, self.check_downloads(true)])
             }
 
+            Message::Waiting(event) => self.waiting_event(event),
+
             Message::ToggleStar(item, starred) => {
                 let Some(library) = self.library.clone() else {
                     return Task::none();
@@ -838,7 +867,7 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let playing = self.snapshot.current().map(|item| &item.song.id);
+        let playing = self.snapshot.current_song().map(|song| &song.id);
         let ctx = self.acquire_ctx();
         let content: Element<'_, Message> = match self.router.current() {
             None if self.form.status == Status::Connecting => {
@@ -895,6 +924,14 @@ impl App {
                     self.web_url(&state.mbid),
                     self.profiles.is_some(),
                 ),
+                Screen::RemoteAlbum(state) => {
+                    let album = &state.album;
+                    let lidarr = self.lidarr.as_ref().map(|lidarr| &lidarr.provider);
+                    let web_url = lidarr
+                        .filter(|_| album.state != AlbumAcquisitionState::NotTracked)
+                        .and_then(|provider| provider.web_url_for_album(&album.mbid));
+                    remote_album::view(page, state, &ctx, web_url, self.profiles.is_some())
+                }
                 Screen::Activity(state) => {
                     let provider = self.lidarr.as_ref().map(|lidarr| activity::Provider {
                         manage: lidarr.provider.capabilities().manage_downloads,
@@ -954,6 +991,9 @@ impl App {
             Route::RemoteArtist(mbid) => {
                 Screen::RemoteArtist(remote_artist::State::new(mbid.clone()))
             }
+            Route::RemoteAlbum(album) => {
+                Screen::RemoteAlbum(remote_album::State::new(album.clone()))
+            }
             Route::Activity => Screen::Activity(activity::State::default()),
         };
         // Refining a search replaces the results page instead of piling up history.
@@ -974,11 +1014,13 @@ impl App {
 
     /// Start whatever loading the page needs next (first load, next page, retry).
     fn load_page(&mut self, id: PageId) -> Task<Message> {
-        let library = self.load_library_page(id);
+        let library = self.load_library_page(id, false);
         Task::batch([library, self.load_remote(id, false)])
     }
 
-    fn load_library_page(&mut self, id: PageId) -> Task<Message> {
+    /// `reload` also loads again what an album that was just added may change: search results
+    /// and an artist's albums.
+    fn load_library_page(&mut self, id: PageId, reload: bool) -> Task<Message> {
         let Some(library) = self.library.clone() else {
             return Task::none();
         };
@@ -1052,7 +1094,7 @@ impl App {
                         move |result| to_page(PageMessage::ArtistLoaded(result)),
                     ));
                 }
-                if state.albums.is_none() {
+                if state.albums.is_none() || reload {
                     let (library, artist) = (library.clone(), state.id.clone());
                     tasks.push(Task::perform(
                         async move {
@@ -1086,7 +1128,7 @@ impl App {
                 )
             }
             Screen::Search(state) => {
-                if state.results.is_some() {
+                if state.results.is_some() && !reload {
                     return Task::none();
                 }
                 state.error = None;
@@ -1121,7 +1163,10 @@ impl App {
                     move |result| to_page(PageMessage::PlaylistLoaded(result)),
                 )
             }
-            Screen::Settings | Screen::RemoteArtist(_) | Screen::Activity(_) => Task::none(),
+            Screen::Settings
+            | Screen::RemoteArtist(_)
+            | Screen::RemoteAlbum(_)
+            | Screen::Activity(_) => Task::none(),
         }
     }
 
@@ -1165,7 +1210,9 @@ impl App {
                         }
                     }
                     Screen::Settings => {}
-                    Screen::RemoteArtist(_) => return self.load_remote(id, true),
+                    Screen::RemoteArtist(_) | Screen::RemoteAlbum(_) => {
+                        return self.load_remote(id, true);
+                    }
                     Screen::Activity(state) => state.error = None,
                 }
                 if let Screen::Artist(state) = screen
@@ -1285,6 +1332,17 @@ impl App {
                     Ok(profile) => Profile::Loaded(profile),
                     Err(error) => Profile::Failed(error),
                 };
+                Task::none()
+            }
+            (PageMessage::RemoteAlbumLoaded(result), Screen::RemoteAlbum(state)) => {
+                match result {
+                    Ok(found) => state.found(found),
+                    Err(error) => tracing::warn!(%error, "couldn't ask Lidarr about an album"),
+                }
+                Task::none()
+            }
+            (PageMessage::RemoteSongsLoaded(result), Screen::RemoteAlbum(state)) => {
+                state.songs_found(result);
                 Task::none()
             }
             (PageMessage::ToggleReleases, Screen::RemoteArtist(state)) => {
@@ -1645,6 +1703,9 @@ impl App {
             pending: &self.pending,
             requested: &self.requested,
             library: &self.library_artists,
+            queue: &self.snapshot.queue,
+            waiting: &self.waiting,
+            downloads: &self.downloads,
         }
     }
 
@@ -1739,6 +1800,29 @@ impl App {
                                 .map_err(|e| describe(&e))
                         },
                         move |result| to_page(PageMessage::ProfileLoaded(result)),
+                    ));
+                }
+            }
+            Screen::RemoteAlbum(state) => {
+                if (acquisition.is_some() || profiles.is_some()) && (force || state.wants_songs()) {
+                    if state.songs().is_empty() {
+                        state.songs = remote_album::Songs::Loading;
+                    }
+                    let mbid = state.album.mbid.clone();
+                    let acquisition = acquisition.clone();
+                    tasks.push(Task::perform(
+                        async move { remote_album::find_songs(&mbid, acquisition, profiles).await },
+                        move |result| to_page(PageMessage::RemoteSongsLoaded(result)),
+                    ));
+                }
+                if let Some(acquisition) = acquisition
+                    && (force || !state.looked_up)
+                {
+                    state.looked_up = true;
+                    let mbid = state.album.mbid.clone();
+                    tasks.push(Task::perform(
+                        async move { acquisition.album(&mbid).await.map_err(|e| describe(&e)) },
+                        move |result| to_page(PageMessage::RemoteAlbumLoaded(result)),
                     ));
                 }
             }
@@ -1963,6 +2047,7 @@ impl App {
     /// Forget what the last Lidarr connection reported.
     fn reset_acquisition(&mut self) {
         self.downloads.reset();
+        self.waiting.reset();
         self.imports = ImportWatcher::new();
         self.failures = HistoryCursor::default();
         self.history_checking = false;
@@ -2004,11 +2089,19 @@ impl App {
             Some(problem) => self.toast(problem, true),
             None => Task::none(),
         };
-        // Only for someone watching; the next check picks up what it finds.
-        let refresh = match self.acquisition() {
-            Some(acquisition)
-                if self.watching_downloads() && self.downloads.refresh_due(Instant::now()) =>
-            {
+        // Only for someone watching, or for an album waiting in the queue; the next check picks
+        // up what it finds.
+        let watching = self.watching_downloads();
+        let queue = &self.snapshot.queue;
+        let awaited = |item: &DownloadItem| {
+            watching
+                || item
+                    .albums
+                    .iter()
+                    .any(|album| queue.waiting_album(&album.mbid).is_some())
+        };
+        let refresh = match self.lidarr.as_ref().map(|lidarr| lidarr.provider.clone()) {
+            Some(acquisition) if self.downloads.refresh_due(Instant::now(), awaited) => {
                 Task::perform(
                     async move {
                         acquisition
@@ -2086,13 +2179,20 @@ impl App {
         failed: Result<Vec<FailedItem>, String>,
     ) -> Task<Message> {
         self.history_checking = false;
-        let imported = match imported {
+        let mut imported = match imported {
             Ok(items) => self.imports.advance(items),
             Err(error) => {
                 tracing::warn!(%error, "couldn't check Lidarr imports");
                 Vec::new()
             }
         };
+        let new_imports = !imported.is_empty();
+        imported.retain(|item| {
+            !item
+                .album_mbid
+                .as_ref()
+                .is_some_and(|album| self.waiting.already_arrived(album))
+        });
         let failed = match failed {
             Ok(items) => self.failures.advance(items, |item| &item.date),
             Err(error) => {
@@ -2100,18 +2200,45 @@ impl App {
                 Vec::new()
             }
         };
-        if imported.is_empty() && failed.is_empty() {
+        if !new_imports && failed.is_empty() {
             return Task::none();
+        }
+        let library = self
+            .library
+            .clone()
+            .filter(|library| library.capabilities().rescan);
+        let now = Instant::now();
+        let queue = self.snapshot.queue.clone();
+        let is_waiting = |album: &Option<Mbid>| {
+            album
+                .as_ref()
+                .filter(|album| queue.waiting_album(album).is_some())
+                .cloned()
+        };
+        for album in failed.iter().filter(|item| !item.by_user) {
+            if let Some(album) = is_waiting(&album.album_mbid) {
+                self.waiting.failed(&album);
+            }
+        }
+        for album in &imported {
+            if let Some(album) = is_waiting(&album.album_mbid) {
+                self.waiting.imported(&album, library.is_some(), now);
+            }
         }
         let mut tasks = Vec::new();
         if let Some(summary) = failure_summary(&failed) {
             tasks.push(self.toast(summary, true));
         }
         if !imported.is_empty() {
-            tasks.push(self.toast(import_summary(&imported), false));
-            if let Some(library) = self.library.clone()
-                && library.capabilities().rescan
-            {
+            // Those waiting in the queue are announced when they can play.
+            let others: Vec<&ImportedItem> = imported
+                .iter()
+                .filter(|item| is_waiting(&item.album_mbid).is_none())
+                .collect();
+            if !others.is_empty() {
+                tasks.push(self.toast(import_summary(&others), false));
+            }
+            if let Some(library) = library {
                 tasks.push(Task::perform(
                     async move { library.start_rescan().await.map_err(|e| describe(&e)) },
                     Message::Rescanned,
@@ -2126,6 +2253,261 @@ impl App {
         }
         tasks.push(self.refresh_acquisition());
         Task::batch(tasks)
+    }
+
+    // --- Albums that aren't in the library yet ---
+
+    fn waiting_event(&mut self, event: waiting::Event) -> Task<Message> {
+        match event {
+            waiting::Event::Queue { album, when } => self.queue_missing(&album, when),
+            waiting::Event::Requested {
+                album,
+                title,
+                result,
+            } => {
+                self.pending.remove(&album);
+                match result {
+                    Ok(()) => {
+                        self.waiting.requested(&album);
+                        self.requested.insert(album);
+                        Task::batch([
+                            self.refresh_acquisition(),
+                            self.check_downloads(true),
+                            self.check_waiting(),
+                        ])
+                    }
+                    Err(error) => {
+                        self.stop_waiting(&album);
+                        self.toast(format!("Couldn't request “{title}”: {error}"), true)
+                    }
+                }
+            }
+            waiting::Event::AskedAgain(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "couldn't ask Lidarr again for a waiting album");
+                }
+                Task::none()
+            }
+            waiting::Event::Change(album, when) => {
+                if let Some(album) = self.snapshot.queue.waiting_album(&album) {
+                    let mut album = album.clone();
+                    album.when = when;
+                    // Asked for anew, so it may interrupt for another while.
+                    album.requested_at = waiting::unix_now();
+                    self.send(PlayerCommand::Wait(album));
+                }
+                Task::none()
+            }
+            waiting::Event::Remove(album) => {
+                let title = self
+                    .snapshot
+                    .queue
+                    .waiting_album(&album)
+                    .map(|album| album.title.clone());
+                self.stop_waiting(&album);
+                match title {
+                    Some(title) => self.toast(
+                        format!("“{title}” won't be queued. Lidarr still gets it"),
+                        false,
+                    ),
+                    None => Task::none(),
+                }
+            }
+            waiting::Event::Tick => self.check_waiting(),
+            waiting::Event::Checked(check, reports) => {
+                if !self.waiting.finish(check) {
+                    return Task::none();
+                }
+                let tasks: Vec<_> = reports
+                    .into_iter()
+                    .map(|report| self.waiting_checked(report))
+                    .collect();
+                Task::batch(tasks)
+            }
+        }
+    }
+
+    /// Queue an album that isn't in the library, and have Lidarr get it unless it already has.
+    fn queue_missing(&mut self, album: &RemoteAlbum, when: When) -> Task<Message> {
+        if self.player.is_none() {
+            return self.toast(
+                "Audio playback isn't available (libmpv failed to start)",
+                true,
+            );
+        }
+        let Some(acquisition) = self.acquisition() else {
+            return self.toast("Connect Lidarr in Settings first", true);
+        };
+        let Some(artist) = album.artist_mbid.clone() else {
+            return Task::none();
+        };
+        let mbid = album.mbid.clone();
+        let title = album.title.clone();
+        let toast = self.toast(
+            match when {
+                When::Now => format!("“{title}” plays as soon as it's ready"),
+                When::Next => format!("“{title}” plays next when it's ready"),
+                When::InPlace => format!("“{title}” joins the queue when it's ready"),
+            },
+            false,
+        );
+        let known = self.snapshot.queue.waiting_album(&mbid).is_some();
+        self.send(PlayerCommand::Wait(waiting::entry(album, when)));
+        if known {
+            return toast;
+        }
+        let on_its_way = self.downloads.find(&mbid).is_some()
+            || matches!(
+                album.state,
+                AlbumAcquisitionState::Downloading { .. } | AlbumAcquisitionState::Available
+            );
+        self.waiting.add(album, !on_its_way);
+        if on_its_way {
+            return toast;
+        }
+        self.pending.insert(mbid.clone());
+        let request = self.request_for_queue(acquisition, mbid.clone(), artist, move |result| {
+            waiting::Event::Requested {
+                album: mbid.clone(),
+                title: title.clone(),
+                result,
+            }
+        });
+        Task::batch([toast, request])
+    }
+
+    /// Request an album and search for it now, whatever the setting for requests says: it's
+    /// wanted in the queue.
+    fn request_for_queue(
+        &self,
+        acquisition: Arc<dyn AcquisitionProvider>,
+        album: Mbid,
+        artist: Mbid,
+        done: impl Fn(Result<(), String>) -> waiting::Event + Send + 'static,
+    ) -> Task<Message> {
+        let mut options = self.settings.lidarr.request_options();
+        options.search_now = true;
+        let target = RequestTarget::Album {
+            mbid: album,
+            artist_mbid: artist,
+        };
+        Task::perform(
+            async move {
+                acquisition
+                    .request(&target, &options)
+                    .await
+                    .map_err(|e| describe(&e))
+            },
+            move |result| Message::Waiting(done(result)),
+        )
+    }
+
+    fn stop_waiting(&mut self, album: &Mbid) {
+        self.waiting.remove(album);
+        // Any of its rows stands for the whole album.
+        let row = self
+            .snapshot
+            .queue
+            .items()
+            .iter()
+            .find(|item| item.waiting().is_some_and(|track| &track.album == album));
+        if let Some(row) = row {
+            self.send(PlayerCommand::Remove(vec![row.uid]));
+        }
+    }
+
+    /// Look into every album that's waiting, unless that's already happening.
+    fn check_waiting(&mut self) -> Task<Message> {
+        let (Some(acquisition), Some(library)) = (self.acquisition(), self.library.clone()) else {
+            return Task::none();
+        };
+        let queue = self.snapshot.queue.clone();
+        let now = waiting::unix_now();
+        for album in queue.waiting() {
+            if waiting::overdue(album, now) {
+                let mut album = album.clone();
+                album.when = When::Next;
+                self.send(PlayerCommand::Wait(album));
+            }
+        }
+        let Some((check, jobs)) = self.waiting.start(&queue, Instant::now()) else {
+            return Task::none();
+        };
+        let jobs = jobs
+            .into_iter()
+            .map(|job| waiting::check(job, acquisition.clone(), library.clone()));
+        Task::perform(futures::future::join_all(jobs), move |reports| {
+            Message::Waiting(waiting::Event::Checked(check, reports))
+        })
+    }
+
+    fn waiting_checked(&mut self, report: waiting::Report) -> Task<Message> {
+        let queue = self.snapshot.queue.clone();
+        let Some(album) = queue.waiting_album(&report.mbid) else {
+            return Task::none();
+        };
+        let outcome = self.waiting.take(report, &self.downloads, Instant::now());
+        if !outcome.tracks.is_empty() {
+            self.send(PlayerCommand::WaitingTracks {
+                album: album.mbid.clone(),
+                tracks: outcome.tracks,
+            });
+        }
+        if let Some(detail) = outcome.arrived {
+            self.waiting.arrived(&album.mbid);
+            self.show_arrived(&album.mbid, &detail);
+            self.send(PlayerCommand::Arrived {
+                album: album.mbid.clone(),
+                songs: detail.songs,
+            });
+            let title = &album.title;
+            let held = self.snapshot.holds_arrivals();
+            let toast = self.toast(
+                match album.when {
+                    When::Now if held => format!("“{title}” is ready. Press play to start it"),
+                    When::Now => format!("“{title}” is ready"),
+                    When::Next => format!("“{title}” is ready and plays next"),
+                    When::InPlace => format!("“{title}” is ready in your queue"),
+                },
+                false,
+            );
+            let page = match self.router.current().map(|page| page.id) {
+                Some(id) => self.load_library_page(id, true),
+                None => Task::none(),
+            };
+            return Task::batch([
+                toast,
+                page,
+                self.refresh_acquisition(),
+                // Its artist may be new to the library.
+                self.load_library_artists(),
+            ]);
+        }
+        if outcome.ask_again
+            && let Some(acquisition) = self.acquisition()
+            && let Some(artist) = album.artist_mbid.clone()
+        {
+            tracing::info!(album = %album.mbid, "Lidarr isn't searching for a waiting album");
+            return self.request_for_queue(
+                acquisition,
+                album.mbid.clone(),
+                artist,
+                waiting::Event::AskedAgain,
+            );
+        }
+        Task::none()
+    }
+
+    /// Pages about an album that just arrived, also those further back, become its library page.
+    fn show_arrived(&mut self, album: &Mbid, detail: &AlbumDetail) {
+        for page in self.router.pages_mut() {
+            if let Screen::RemoteAlbum(state) = &page.screen
+                && &state.album.mbid == album
+            {
+                page.route = Route::Album(detail.album.id.clone());
+                page.screen = Screen::Album(album::State::loaded(detail.clone()));
+            }
+        }
     }
 
     // --- Player ---
@@ -2176,8 +2558,8 @@ impl App {
         }
         let seed = self
             .snapshot
-            .current()
-            .and_then(|item| suggestions::seed(&item.song, &self.library_artists));
+            .current_song()
+            .and_then(|song| suggestions::seed(song, &self.library_artists));
         let Some((artist, library_mbid)) = seed else {
             self.suggestions = None;
             return Task::none();
@@ -2249,7 +2631,7 @@ impl App {
         if !self.lyrics_visible() {
             return Task::none();
         }
-        let song = self.snapshot.current().map(|item| item.song.clone());
+        let song = self.snapshot.current_song().cloned();
         let lookup = if self
             .lyrics
             .show(song.as_ref().map(|song| &song.id), Instant::now())
@@ -2371,6 +2753,17 @@ impl App {
                 else {
                     return Vec::new();
                 };
+                let song = match (item.song(), item.waiting()) {
+                    (Some(song), _) => song,
+                    (None, Some(track)) => {
+                        if let Some(album) = queue.waiting_album(&track.album) {
+                            let about = Arc::new(self.waiting.describe(album));
+                            self.waiting_entries(&mut menu, album, &about);
+                        }
+                        return menu.build();
+                    }
+                    (None, None) => return Vec::new(),
+                };
                 let current = queue.current_index();
                 if current != Some(at) {
                     menu.item(
@@ -2395,7 +2788,7 @@ impl App {
                     "Remove from queue",
                     Message::Control(PlayerCommand::Remove(vec![*uid])),
                 );
-                self.song_entries(&mut menu, &item.song, None);
+                self.song_entries(&mut menu, song, None);
             }
             Target::Album(album) => {
                 let play = |placement| Message::PlayAlbum(album.id.clone(), placement);
@@ -2447,8 +2840,91 @@ impl App {
                     );
                 }
             }
+            Target::RemoteAlbum(album) => match self.snapshot.queue.waiting_album(&album.mbid) {
+                Some(waiting) => self.waiting_entries(&mut menu, waiting, album),
+                None => {
+                    if album.artist_mbid.is_some() && self.lidarr.is_some() {
+                        Self::when_entries(&mut menu, None, |when| waiting::Event::Queue {
+                            album: album.clone(),
+                            when,
+                        });
+                    }
+                    self.remote_entries(&mut menu, album);
+                }
+            },
         }
         menu.build()
+    }
+
+    /// What can be done with an album that's waiting in the queue.
+    fn waiting_entries(
+        &self,
+        menu: &mut menu::Builder,
+        album: &WaitingAlbum,
+        about: &Arc<RemoteAlbum>,
+    ) {
+        let mbid = album.mbid.clone();
+        Self::when_entries(menu, Some(album.when), |when| {
+            waiting::Event::Change(mbid.clone(), when)
+        });
+        self.remote_entries(menu, about);
+        menu.group().danger(
+            Icon::Close,
+            "Don't queue it",
+            Message::Waiting(waiting::Event::Remove(album.mbid.clone())),
+        );
+    }
+
+    /// The choices for when an album that isn't here yet should play, without the one it has.
+    fn when_entries(
+        menu: &mut menu::Builder,
+        current: Option<When>,
+        event: impl Fn(When) -> waiting::Event,
+    ) {
+        for (icon, when) in [
+            (Icon::Play, When::Now),
+            (Icon::PlayNext, When::Next),
+            (Icon::Add, When::InPlace),
+        ] {
+            if current != Some(when) {
+                menu.item(icon, waiting::label(when), Message::Waiting(event(when)));
+            }
+        }
+    }
+
+    /// What every menu of an album that isn't in the library has: request it, go to its page and
+    /// its artist's.
+    fn remote_entries(&self, menu: &mut menu::Builder, album: &Arc<RemoteAlbum>) {
+        if let Some(Action {
+            icon,
+            label,
+            message: Some(message),
+        }) = album_action(&self.acquire_ctx(), album)
+        {
+            menu.group().item(icon, label, message);
+        }
+        menu.group();
+        let on_its_page = matches!(
+            self.router.current_route(),
+            Some(Route::RemoteAlbum(open)) if open.mbid == album.mbid
+        );
+        if !on_its_page {
+            menu.item(
+                Icon::Album,
+                "Go to album",
+                Message::Navigate(Route::RemoteAlbum(album.clone())),
+            );
+        }
+        if let Some(artist) = &album.artist_mbid {
+            let route = artist_route(&self.library_artists, artist);
+            if self.router.current_route() != Some(&route) {
+                menu.item(
+                    Icon::Artist,
+                    format!("Go to {}", album.artist_name),
+                    Message::Navigate(route),
+                );
+            }
+        }
     }
 
     fn play_entries(menu: &mut menu::Builder, play: impl Fn(Placement) -> Message) {
@@ -2539,8 +3015,14 @@ impl App {
     fn draggable(&self, list: ListId, index: usize) -> Option<(Key, String)> {
         match list {
             ListId::Queue => {
-                let item = self.snapshot.queue.get(index)?;
-                Some((Key::Queue(item.uid), item.song.title.clone()))
+                let queue = &self.snapshot.queue;
+                let item = queue.get(index)?;
+                let label = match (item.song(), item.waiting()) {
+                    (Some(song), _) => song.title.clone(),
+                    // An album that isn't here yet moves as a whole.
+                    (None, track) => queue.waiting_album(&track?.album)?.title.clone(),
+                };
+                Some((Key::Queue(item.uid), label))
             }
             ListId::Page(page) => {
                 let Screen::Playlist(state) = &self.router.page(page)?.screen else {
@@ -2649,11 +3131,10 @@ impl App {
                 self.load_playlists()
             }
             PlaylistMessage::SaveQueue => {
-                let queue = &self.snapshot.queue;
-                let songs = queue.items().iter().map(|item| item.song.clone()).collect();
+                let songs: Vec<Song> = self.snapshot.queue.songs().cloned().collect();
                 let what = format!(
                     "The queue: {}",
-                    crate::format::count(queue.len() as u64, "song", "songs")
+                    crate::format::count(songs.len() as u64, "song", "songs")
                 );
                 self.playlist_message(PlaylistMessage::AddTo(SongSource::Songs(songs), what))
             }
@@ -2964,8 +3445,8 @@ impl App {
     fn track_cover(&mut self) -> Task<Message> {
         self.mpris_cover = self
             .snapshot
-            .current()
-            .and_then(|item| item.song.cover_art.as_ref())
+            .current_song()
+            .and_then(|song| song.cover_art.as_ref())
             .map(|id| ImageKey::cover(id, images::THUMB));
         match self.mpris_cover.clone() {
             Some(key) => self.load_image(key),
@@ -3133,7 +3614,7 @@ fn album_titles<'a>(titles: impl Iterator<Item = &'a Option<String>>) -> Vec<&'a
         .collect()
 }
 
-fn import_summary(imported: &[ImportedItem]) -> String {
+fn import_summary(imported: &[&ImportedItem]) -> String {
     match album_titles(imported.iter().map(|item| &item.album_title)).as_slice() {
         [] => "New music was imported".to_owned(),
         [one] => format!("Imported “{one}”"),

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use music_core::{DownloadItem, DownloadState};
+use music_core::{DownloadItem, DownloadState, Mbid};
 
 /// How often to check the queue in the background.
 pub const CHECK: Duration = Duration::from_secs(30);
@@ -45,6 +45,13 @@ impl Downloads {
     /// The queue, once loaded: what needs attention first, then by how far along it is.
     pub fn items(&self) -> Option<&[DownloadItem]> {
         self.items.as_deref()
+    }
+
+    /// The download that holds an album, if there is one.
+    pub fn find(&self, album: &Mbid) -> Option<&DownloadItem> {
+        self.items()?
+            .iter()
+            .find(|item| item.albums.iter().any(|held| &held.mbid == album))
     }
 
     /// How many downloads there are and whether any needs attention. `None` when there are none,
@@ -92,13 +99,14 @@ impl Downloads {
         problem
     }
 
-    /// Whether to ask the provider for fresh progress now, if the queue is being watched.
-    pub fn refresh_due(&mut self, now: Instant) -> bool {
+    /// Whether to ask the provider for fresh progress now: something that's `awaited` is
+    /// downloading.
+    pub fn refresh_due(&mut self, now: Instant, awaited: impl Fn(&DownloadItem) -> bool) -> bool {
         let downloading = self
             .items()
             .unwrap_or_default()
             .iter()
-            .any(|item| item.state == DownloadState::Downloading);
+            .any(|item| item.state == DownloadState::Downloading && awaited(item));
         let rested = self
             .refreshed
             .is_none_or(|at| now.saturating_duration_since(at) >= REFRESH);
@@ -166,6 +174,43 @@ pub fn name(item: &DownloadItem) -> String {
         Some(artist) if !item.albums.is_empty() => format!("{} — {artist}", album_line(item)),
         _ => album_line(item),
     }
+}
+
+/// What a download is doing, in plain words.
+pub fn state_label(item: &DownloadItem) -> String {
+    match &item.state {
+        DownloadState::ImportBlocked => "Can't be imported",
+        DownloadState::ImportPending | DownloadState::Importing if item.needs_attention() => {
+            "Can't be imported"
+        }
+        DownloadState::Queued => "Queued",
+        DownloadState::Delayed => "Held back in case a better release turns up",
+        DownloadState::ClientUnavailable => "Waiting for the download client",
+        DownloadState::Paused => "Paused",
+        DownloadState::Downloading => "Downloading",
+        DownloadState::Stalled => "Stalled",
+        DownloadState::ImportPending => "Waiting to be imported",
+        DownloadState::Importing => "Importing",
+        DownloadState::Failed => "Failed",
+        DownloadState::Other(state) => return humanize(state),
+    }
+    .to_owned()
+}
+
+/// `importPending` → "Import pending".
+fn humanize(status: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in status.chars().enumerate() {
+        if i == 0 {
+            out.extend(c.to_uppercase());
+        } else if c.is_uppercase() {
+            out.push(' ');
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// What can be done to a download, after asking.
@@ -316,21 +361,47 @@ mod tests {
     fn asks_for_progress_only_while_downloading_and_not_too_often() {
         let mut downloads = Downloads::default();
         let start = Instant::now();
-        assert!(!downloads.refresh_due(start));
+        let due = |downloads: &mut Downloads, at| downloads.refresh_due(at, |_| true);
+        assert!(!due(&mut downloads, start));
         check(
             &mut downloads,
             vec![item("1", "Queued", DownloadState::Queued)],
         );
-        assert!(!downloads.refresh_due(start));
+        assert!(!due(&mut downloads, start));
         check(
             &mut downloads,
             vec![item("1", "Now", DownloadState::Downloading)],
         );
         let after = |secs| start + Duration::from_secs(secs);
-        assert!(downloads.refresh_due(start));
-        assert!(!downloads.refresh_due(after(5)));
-        assert!(!downloads.refresh_due(after(10)));
-        assert!(downloads.refresh_due(after(15)));
-        assert!(!downloads.refresh_due(after(20)));
+        assert!(due(&mut downloads, start));
+        assert!(!due(&mut downloads, after(5)));
+        assert!(!due(&mut downloads, after(10)));
+        assert!(due(&mut downloads, after(15)));
+        assert!(!due(&mut downloads, after(20)));
+        assert!(
+            !downloads.refresh_due(after(60), |item| item.id == "2"),
+            "nothing awaited is downloading"
+        );
+    }
+
+    #[test]
+    fn finds_the_download_holding_an_album() {
+        let mut downloads = Downloads::default();
+        assert_eq!(downloads.find(&Mbid::new("1")), None);
+        let mut pack = item("1", "First", DownloadState::Downloading);
+        pack.albums.push(DownloadAlbum {
+            title: "Second".into(),
+            mbid: Mbid::new("second"),
+        });
+        check(&mut downloads, vec![pack]);
+        let found = downloads.find(&Mbid::new("second")).unwrap();
+        assert_eq!(found.id, "1");
+        assert_eq!(downloads.find(&Mbid::new("third")), None);
+    }
+
+    #[test]
+    fn unknown_states_are_made_readable() {
+        assert_eq!(humanize("importPending"), "Import pending");
+        assert_eq!(humanize("downloading"), "Downloading");
     }
 }

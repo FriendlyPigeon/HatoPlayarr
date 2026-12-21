@@ -1,9 +1,11 @@
 //! Right-click menus: a flat list of what can be done with a song, album, artist, queue entry
 //! or playlist, opened where the click happened.
 
+use std::sync::Arc;
+
 use iced::widget::{Space, button, column, container, mouse_area, opaque, pin, responsive, row};
 use iced::{Alignment, Element, Fill, Point, Size};
-use music_core::{Album, Artist, ArtistRef, Playlist};
+use music_core::{Album, Artist, ArtistRef, Playlist, RemoteAlbum};
 
 use crate::app::Message;
 use crate::icons::{Icon, tinted};
@@ -11,7 +13,7 @@ use crate::router::{PageId, Route};
 use crate::theme;
 use crate::widgets;
 
-const WIDTH: f32 = 230.0;
+const WIDTH: f32 = 250.0;
 const ITEM_HEIGHT: f32 = 32.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
 const PADDING: f32 = 6.0;
@@ -33,6 +35,8 @@ pub enum Target {
     Album(Album),
     Artist(Artist),
     Playlist(Playlist),
+    /// An album that isn't in the library.
+    RemoteAlbum(Arc<RemoteAlbum>),
 }
 
 pub enum Entry {

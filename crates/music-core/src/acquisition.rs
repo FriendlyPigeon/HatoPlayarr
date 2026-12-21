@@ -82,11 +82,16 @@ pub struct RemoteAlbum {
     pub cover_url: Option<String>,
     pub track_count: Option<u32>,
     pub state: AlbumAcquisitionState,
+    /// Whether the provider has looked for a download at least once. `false` also when it
+    /// doesn't say.
+    pub searched: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteTrack {
     pub title: String,
+    /// Which disc, counted from 1.
+    pub disc: Option<u32>,
     pub track_number: Option<String>,
     pub duration: Option<Duration>,
     pub has_file: bool,
@@ -308,6 +313,8 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     /// The artist's albums with their acquisition state. Empty if the artist isn't tracked.
     async fn discography(&self, artist_mbid: &Mbid) -> Result<Vec<RemoteAlbum>>;
     async fn album(&self, album_mbid: &Mbid) -> Result<Option<RemoteAlbum>>;
+    /// The album's tracks in order. Empty while the provider doesn't know them, such as before
+    /// the album is added and for a moment after.
     async fn album_tracks(&self, album_mbid: &Mbid) -> Result<Vec<RemoteTrack>>;
 
     async fn request(&self, target: &RequestTarget, options: &RequestOptions) -> Result<()>;
@@ -333,6 +340,8 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
 
     /// A link to open the artist in the provider's own web UI, if it has one.
     fn web_url_for_artist(&self, artist_mbid: &Mbid) -> Option<String>;
+    /// A link to open a tracked album in the provider's own web UI, if it has one.
+    fn web_url_for_album(&self, album_mbid: &Mbid) -> Option<String>;
     /// A link to open the download queue in the provider's own web UI, if it has one.
     fn web_url_for_downloads(&self) -> Option<String>;
 }

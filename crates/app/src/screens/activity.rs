@@ -214,29 +214,13 @@ fn download_row(item: &DownloadItem, manage: bool) -> Element<'_, Message> {
 
 /// What a download is doing, in plain words, and the color to say it in.
 fn state_label(item: &DownloadItem) -> (String, Color) {
-    let label = match &item.state {
-        DownloadState::ImportBlocked => "Can't be imported",
-        DownloadState::ImportPending | DownloadState::Importing if item.needs_attention() => {
-            "Can't be imported"
-        }
-        DownloadState::Queued => "Queued",
-        DownloadState::Delayed => "Held back in case a better release turns up",
-        DownloadState::ClientUnavailable => "Waiting for the download client",
-        DownloadState::Paused => "Paused",
-        DownloadState::Downloading => "Downloading",
-        DownloadState::Stalled => "Stalled",
-        DownloadState::ImportPending => "Waiting to be imported",
-        DownloadState::Importing => "Importing",
-        DownloadState::Failed => "Failed",
-        DownloadState::Other(state) => return (humanize(state), theme::MUTED),
-    };
     let color = match item.state {
         _ if item.needs_attention() => theme::WARNING,
         DownloadState::Stalled | DownloadState::ClientUnavailable => theme::WARNING,
         DownloadState::Downloading | DownloadState::Importing => theme::ACCENT,
         _ => theme::MUTED,
     };
-    (label.into(), color)
+    (downloads::state_label(item), color)
 }
 
 fn time_left(item: &DownloadItem) -> Option<String> {
@@ -285,22 +269,6 @@ fn recent_row(item: &Finished) -> Element<'_, Message> {
     .into()
 }
 
-/// `importPending` → "Import pending".
-fn humanize(status: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in status.chars().enumerate() {
-        if i == 0 {
-            out.extend(c.to_uppercase());
-        } else if c.is_uppercase() {
-            out.push(' ');
-            out.extend(c.to_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// `2026-01-03T10:00:00Z` → `2026-01-03 10:00`.
 fn short_date(date: &str) -> String {
     match date.get(..16) {
@@ -316,8 +284,6 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(humanize("importPending"), "Import pending");
-        assert_eq!(humanize("downloading"), "Downloading");
         assert_eq!(short_date("2026-01-03T10:00:00Z"), "2026-01-03 10:00");
         assert_eq!(short_date("soon"), "soon");
     }

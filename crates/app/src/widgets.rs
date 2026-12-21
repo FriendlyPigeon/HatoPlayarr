@@ -4,8 +4,8 @@ use std::ops::Range;
 use std::time::Duration;
 
 use iced::widget::{
-    Space, button, column, container, hover, image, mouse_area, responsive, row, scrollable,
-    sensor, text, tooltip,
+    Space, button, column, container, hover, image, mouse_area, opaque, responsive, row,
+    scrollable, sensor, stack, text, tooltip,
 };
 use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::{Album, ArtistRef, LibraryItemId};
@@ -22,6 +22,8 @@ use crate::theme;
 pub const MAIN_SCROLL: &str = "main-scroll";
 
 pub const PAGE_PADDING: f32 = 24.0;
+/// The cover size of album cards that don't stretch to fill a grid.
+pub const CARD_SIZE: f32 = 176.0;
 const CARD_MIN_WIDTH: f32 = 168.0;
 const CARD_GAP: f32 = 20.0;
 /// Title + subtitle under each card's cover.
@@ -33,12 +35,21 @@ const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
 
 /// Cover art (or a placeholder) that requests its image when scrolled into view.
 pub fn cover<'a>(images: &'a Images, key: Option<ImageKey>, size: f32) -> Element<'a, Message> {
-    picture(images, key, size, theme::RADIUS, Icon::Album)
+    picture(images, key, size, theme::RADIUS, Icon::Album, 1.0)
+}
+
+/// The cover of something that isn't there yet.
+pub fn faded_cover<'a>(
+    images: &'a Images,
+    key: Option<ImageKey>,
+    size: f32,
+) -> Element<'a, Message> {
+    picture(images, key, size, theme::RADIUS, Icon::Album, 0.35)
 }
 
 /// A round artist photo (or placeholder).
 pub fn portrait<'a>(images: &'a Images, key: Option<ImageKey>, size: f32) -> Element<'a, Message> {
-    picture(images, key, size, size / 2.0, Icon::Artist)
+    picture(images, key, size, size / 2.0, Icon::Artist, 1.0)
 }
 
 fn picture<'a>(
@@ -47,6 +58,7 @@ fn picture<'a>(
     size: f32,
     radius: f32,
     fallback: Icon,
+    opacity: f32,
 ) -> Element<'a, Message> {
     let art: Element<'a, Message> = match key.as_ref().and_then(|key| images.get(key)) {
         Some(handle) => image(handle.clone())
@@ -54,6 +66,7 @@ fn picture<'a>(
             .height(size)
             .content_fit(iced::ContentFit::Cover)
             .border_radius(radius)
+            .opacity(opacity)
             .into(),
         None => container(tinted(
             fallback,
@@ -94,6 +107,19 @@ pub fn muted_line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Elemen
     .into()
 }
 
+/// A line about something that isn't there yet: dimmer than [`muted_line`].
+pub fn faint_line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Element<'a, Message> {
+    container(
+        text(content)
+            .size(size)
+            .color(theme::FAINT)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Fill)
+    .clip(true)
+    .into()
+}
+
 pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Element<'a, Message> {
     let art = cover(
         images,
@@ -103,9 +129,8 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
             .map(|id| ImageKey::cover(id, images::THUMB)),
         size,
     );
-    let controls = art_controls(size, theme::RADIUS, |placement| {
-        Message::PlayAlbum(album.id.clone(), placement)
-    });
+    let play = play_buttons(|placement| Message::PlayAlbum(album.id.clone(), placement));
+    let controls = art_controls(size, theme::RADIUS, play, None);
     let subtitle = match album.year {
         Some(year) => format!("{} · {year}", album.artist_line()),
         None => album.artist_line(),
@@ -139,9 +164,8 @@ pub fn playlist_card<'a>(
             .map(|id| ImageKey::cover(id, images::THUMB)),
         size,
     );
-    let controls = art_controls(size, theme::RADIUS, |placement| {
-        Message::PlayPlaylist(playlist.id.clone(), placement)
-    });
+    let play = play_buttons(|placement| Message::PlayPlaylist(playlist.id.clone(), placement));
+    let controls = art_controls(size, theme::RADIUS, play, None);
     let mut subtitle = crate::format::count(playlist.song_count, "song", "songs");
     if !playlist.editable
         && let Some(owner) = &playlist.owner
@@ -163,13 +187,34 @@ pub fn playlist_card<'a>(
     with_menu(card, Target::Playlist(playlist.clone()))
 }
 
+/// What a button over a card's art says in its tooltip, and does.
+#[derive(Debug, Clone)]
+pub struct ArtButton {
+    pub tip: &'static str,
+    pub message: Message,
+}
+
+/// "Play next", "play" and "add to queue" for something in the library.
+fn play_buttons(play: impl Fn(Placement) -> Message) -> [ArtButton; 3] {
+    [
+        ("Play next", Placement::Next),
+        ("Play", Placement::Now),
+        ("Add to queue", Placement::Last),
+    ]
+    .map(|(tip, placement)| ArtButton {
+        tip,
+        message: play(placement),
+    })
+}
+
 /// Feishin-style controls over a card's art while it's hovered: the art dims and "play next",
 /// "play" and "add to queue" sit across its middle at a quarter, half and three quarters of the
-/// width. `play` builds the message for each placement.
-fn art_controls<'a>(
+/// width. `corner` is one more for the top right.
+pub fn art_controls<'a>(
     size: f32,
     radius: f32,
-    play: impl Fn(Placement) -> Message,
+    [next, now, last]: [ArtButton; 3],
+    corner: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let primary = (size * 0.25).clamp(32.0, 56.0);
     let secondary = (size * 0.16).clamp(24.0, 36.0);
@@ -178,33 +223,55 @@ fn art_controls<'a>(
         slot(round_button(
             Icon::PlayNext,
             secondary,
-            "Play next",
+            next.tip,
             true,
-            play(Placement::Next)
+            Some(next.message)
         )),
         slot(round_button(
             Icon::Play,
             primary,
-            "Play",
+            now.tip,
             false,
-            play(Placement::Now)
+            Some(now.message)
         )),
         slot(round_button(
             Icon::Add,
             secondary,
-            "Add to queue",
+            last.tip,
             true,
-            play(Placement::Last)
+            Some(last.message)
         )),
     ]
     .width(Fill)
     .align_y(Alignment::Center)
     // Three equal slots across the middle 3/4 put the centers at 25%, 50% and 75%.
     .padding([0.0, size / 8.0]);
-    container(buttons)
+    let middle = container(buttons)
         .center(Fill)
-        .style(theme::art_overlay(radius))
-        .into()
+        .style(theme::art_overlay(radius));
+    match corner {
+        Some(corner) => stack![
+            middle,
+            container(corner)
+                .width(Fill)
+                .align_x(Alignment::End)
+                .padding(8)
+        ]
+        .into(),
+        None => middle.into(),
+    }
+}
+
+/// The small light button for the corner of a card's art. Without a message it's dimmed, and
+/// pressing it doesn't press the card behind it either.
+pub fn corner_button<'a>(
+    kind: Icon,
+    tip: &'a str,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = message.is_some();
+    let control = round_button(kind, 28.0, tip, true, message);
+    if enabled { control } else { opaque(control) }
 }
 
 /// A round icon button with a tooltip: the accent play button, or a smaller light one.
@@ -213,7 +280,7 @@ fn round_button<'a>(
     diameter: f32,
     tip: &'a str,
     light: bool,
-    message: Message,
+    message: Option<Message>,
 ) -> Element<'a, Message> {
     let (style, ink): (fn(&iced::Theme, button::Status) -> button::Style, _) = if light {
         (theme::light_round, Some(theme::BACKGROUND))
@@ -225,13 +292,37 @@ fn round_button<'a>(
         .height(diameter)
         .padding(0)
         .style(style)
-        .on_press(message);
+        .on_press_maybe(message);
+    with_tip(control, tip)
+}
+
+/// Name something in a tooltip above it.
+pub fn with_tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    tip_at(tooltip::Position::Top, content, tip)
+}
+
+/// Name something in a tooltip below it, where one above would cover what's being read.
+pub fn with_tip_below<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    tip_at(tooltip::Position::Bottom, content, tip)
+}
+
+fn tip_at<'a>(
+    position: tooltip::Position,
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+) -> Element<'a, Message> {
     tooltip(
-        control,
+        content,
         container(text(tip).size(12))
             .padding([4, 8])
             .style(theme::tooltip),
-        tooltip::Position::Top,
+        position,
     )
     .gap(6)
     .delay(TOOLTIP_DELAY)
@@ -390,16 +481,7 @@ pub fn icon_tip<'a>(
     tip: &'a str,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    tooltip(
-        icon_button(icon_kind, size, message),
-        container(text(tip).size(12))
-            .padding([4, 8])
-            .style(theme::tooltip),
-        tooltip::Position::Top,
-    )
-    .gap(4)
-    .delay(TOOLTIP_DELAY)
-    .into()
+    with_tip(icon_button(icon_kind, size, message), tip)
 }
 
 /// Favorite toggle: a filled accent heart when starred.
@@ -499,9 +581,8 @@ pub fn artist_card<'a>(
         crate::format::count(n, "album", "albums")
     });
     let art = portrait(images, artist_image_key(artist, images::THUMB), size);
-    let controls = art_controls(size, size / 2.0, |placement| {
-        Message::PlayArtist(artist.id.clone(), placement)
-    });
+    let play = play_buttons(|placement| Message::PlayArtist(artist.id.clone(), placement));
+    let controls = art_controls(size, size / 2.0, play, None);
     let card: Element<'a, Message> = button(
         column![
             hover(art, controls),

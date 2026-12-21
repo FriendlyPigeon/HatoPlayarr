@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode};
-use music_core::{LibraryProvider, SimilarityProvider, Song, SongId, StreamOptions};
+use music_core::{LibraryProvider, Mbid, SimilarityProvider, Song, SongId, StreamOptions};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
-use crate::queue::{Origin, Queue, QueueItem, Repeat};
+use crate::queue::{Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 use crate::scrobble::ScrobbleTracker;
 
 /// Pressing "previous" this far into a track restarts it instead.
@@ -40,11 +40,31 @@ pub struct PlayerSnapshot {
     pub muted: bool,
     pub buffering: bool,
     pub auto_dj: AutoDjSettings,
+    /// The queue is from the last session and nothing has been played since.
+    pub restored: bool,
 }
 
 impl PlayerSnapshot {
     pub fn current(&self) -> Option<&QueueItem> {
         self.queue.current()
+    }
+
+    pub fn current_song(&self) -> Option<&Song> {
+        self.queue.current_song()
+    }
+
+    /// Whether an arriving album waits for the user to press play, even one that's meant to
+    /// play as soon as it's ready.
+    pub fn holds_arrivals(&self) -> bool {
+        holds_arrivals(self.status, self.restored)
+    }
+}
+
+fn holds_arrivals(status: PlaybackStatus, restored: bool) -> bool {
+    match status {
+        PlaybackStatus::Paused => true,
+        PlaybackStatus::Stopped => restored,
+        PlaybackStatus::Playing => false,
     }
 }
 
@@ -74,6 +94,18 @@ pub enum PlayerCommand {
     },
     PlayNext(Vec<Song>),
     AddLast(Vec<Song>),
+    /// Queue an album that isn't in the library yet, or change when a waiting one plays.
+    Wait(WaitingAlbum),
+    /// Show a waiting album's tracks, once they're known.
+    WaitingTracks {
+        album: Mbid,
+        tracks: Vec<WaitingTrack>,
+    },
+    /// A waiting album is in the library now. Ignored if it's no longer waited for.
+    Arrived {
+        album: Mbid,
+        songs: Vec<Song>,
+    },
     Remove(Vec<u64>),
     Move {
         uid: u64,
@@ -113,6 +145,11 @@ impl std::fmt::Debug for PlayerCommand {
             Self::PlayNow { songs, start } => write!(f, "PlayNow({} songs, {start})", songs.len()),
             Self::PlayNext(s) => write!(f, "PlayNext({})", s.len()),
             Self::AddLast(s) => write!(f, "AddLast({})", s.len()),
+            Self::Wait(album) => write!(f, "Wait({}, {:?})", album.mbid, album.when),
+            Self::WaitingTracks { album, tracks } => {
+                write!(f, "WaitingTracks({album}, {})", tracks.len())
+            }
+            Self::Arrived { album, songs } => write!(f, "Arrived({album}, {})", songs.len()),
             Self::SetLibrary(l) => write!(f, "SetLibrary({})", l.name()),
             Self::SetSimilarity(s) => {
                 write!(
@@ -243,6 +280,8 @@ pub fn spawn(
         buffering: false,
         loaded: None,
         preloaded: None,
+        ran_out: false,
+        restored: false,
         stream: config.stream,
         scrobble_enabled: config.scrobble,
         scrobble: ScrobbleTracker::default(),
@@ -291,6 +330,11 @@ struct Controller {
     loaded: Option<u64>,
     /// Queue item the engine has preloaded as its next source.
     preloaded: Option<u64>,
+    /// Playback reached the end with only waiting albums left: go on when one arrives.
+    ran_out: bool,
+    /// The queue is from the last session and nothing has been played since: an arriving album
+    /// mustn't start making sound by itself.
+    restored: bool,
     stream: StreamOptions,
 
     scrobble_enabled: bool,
@@ -351,6 +395,17 @@ impl Controller {
                 self.queue.add_last(songs, Origin::User);
                 self.after_queue_edit();
             }
+            PlayerCommand::Wait(album) => {
+                // Asked for just now, so it may start by itself again.
+                self.restored = false;
+                self.queue.wait(album);
+                self.after_queue_edit();
+            }
+            PlayerCommand::WaitingTracks { album, tracks } => {
+                self.queue.set_waiting_tracks(&album, tracks);
+                self.after_queue_edit();
+            }
+            PlayerCommand::Arrived { album, songs } => self.arrived(&album, songs),
             PlayerCommand::Remove(uids) => {
                 let current_removed = self.queue.remove(&uids);
                 self.queue_changed();
@@ -394,6 +449,7 @@ impl Controller {
                 PlaybackStatus::Playing => {}
             },
             PlayerCommand::Pause => {
+                self.ran_out = false;
                 if self.status == PlaybackStatus::Playing {
                     self.set_paused(true);
                 }
@@ -453,6 +509,7 @@ impl Controller {
             PlayerCommand::SetSimilarity(similarity) => self.similarity = similarity,
             PlayerCommand::Restore { queue, position } => {
                 self.queue = queue;
+                self.restored = true;
                 self.queue_changed();
                 if self.queue.current().is_some() {
                     self.load_current(false);
@@ -516,6 +573,7 @@ impl Controller {
                 self.position = Duration::ZERO;
                 self.loaded = None;
                 self.preloaded = None;
+                self.ran_out = !self.queue.waiting().is_empty();
                 self.publish();
             }
             EngineEvent::Error(message) => {
@@ -560,6 +618,29 @@ impl Controller {
         self.maybe_auto_dj();
     }
 
+    fn arrived(&mut self, album: &Mbid, songs: Vec<Song>) {
+        let Some((when, first)) = self.queue.arrive(album, songs) else {
+            return;
+        };
+        let stopped = self.status == PlaybackStatus::Stopped;
+        let moved = if when == When::Now {
+            self.queue.jump_to(first)
+        } else if self.ran_out && stopped {
+            // Not straight to the album: other songs may have been queued before it meanwhile.
+            self.queue.advance(false)
+        } else {
+            None
+        };
+        if moved.is_none() {
+            self.after_queue_edit();
+            return;
+        }
+        // Music that was paused stays paused.
+        let hold = holds_arrivals(self.status, self.restored);
+        self.queue_changed();
+        self.load_current(!hold);
+    }
+
     fn on_auto_dj(&mut self, result: AutoDjResult) {
         let AutoDjResult {
             seed,
@@ -585,21 +666,26 @@ impl Controller {
 
     /// Load the current queue item into the engine.
     fn load_current(&mut self, play: bool) {
-        let Some(item) = self.queue.current().cloned() else {
+        self.ran_out = false;
+        let current = self.queue.current().map(|item| item.uid);
+        let (Some(uid), Some(song)) = (current, self.queue.current_song()) else {
             self.stop();
             return;
         };
-        match self.library.stream_source(&item.song, &self.stream) {
+        match self.library.stream_source(song, &self.stream) {
             Ok(source) => self.engine_call("load", |e| e.load(&source, !play)),
             Err(error) => {
                 self.send(PlayerEvent::Error(format!(
                     "can't play {}: {error}",
-                    item.song.title
+                    song.title
                 )));
                 return;
             }
         }
-        self.loaded = Some(item.uid);
+        if play {
+            self.restored = false;
+        }
+        self.loaded = Some(uid);
         self.preloaded = None;
         self.status = if play {
             PlaybackStatus::Playing
@@ -618,11 +704,13 @@ impl Controller {
         let Some(item) = self.queue.current().cloned() else {
             return;
         };
+        let Some(song) = item.song() else {
+            return;
+        };
         self.position = Duration::ZERO;
-        self.duration = item.song.duration;
-        self.scrobble
-            .start(item.song.id.clone(), item.song.duration);
-        self.history.push_back(item.song.id.clone());
+        self.duration = song.duration;
+        self.scrobble.start(song.id.clone(), song.duration);
+        self.history.push_back(song.id.clone());
         while self.history.len() > self.auto_dj.history.max(1) {
             self.history.pop_front();
         }
@@ -644,8 +732,8 @@ impl Controller {
         if next_uid == self.preloaded && next_uid != self.loaded {
             return;
         }
-        let source = match &next {
-            Some(item) => match self.library.stream_source(&item.song, &self.stream) {
+        let source = match next.as_ref().and_then(QueueItem::song) {
+            Some(song) => match self.library.stream_source(song, &self.stream) {
                 Ok(source) => Some(source),
                 Err(error) => {
                     tracing::warn!(%error, "can't preload next track");
@@ -678,6 +766,9 @@ impl Controller {
     }
 
     fn set_paused(&mut self, paused: bool) {
+        if !paused {
+            self.restored = false;
+        }
         self.engine_call("pause", |e| e.set_paused(paused));
         self.status = if paused {
             PlaybackStatus::Paused
@@ -692,6 +783,7 @@ impl Controller {
 
     fn stop(&mut self) {
         self.engine_call("stop", |e| e.stop());
+        self.ran_out = false;
         self.status = PlaybackStatus::Stopped;
         self.position = Duration::ZERO;
         self.loaded = None;
@@ -717,37 +809,36 @@ impl Controller {
         if !self.auto_dj.enabled || self.auto_dj_in_flight {
             return;
         }
-        let Some(seed) = self.queue.current().cloned() else {
+        let current = self.queue.current().map(|item| item.uid);
+        let (Some(seed), Some(seed_song)) = (current, self.queue.current_song()) else {
             return;
         };
         let remaining = self.queue.remaining();
         if remaining >= self.auto_dj.timing || self.queue.repeat() != Repeat::Off {
             return;
         }
-        if self.auto_dj_last_attempt == Some((seed.uid, remaining)) {
+        if self.auto_dj_last_attempt == Some((seed, remaining)) {
             return;
         }
-        self.auto_dj_last_attempt = Some((seed.uid, remaining));
-        self.auto_dj_in_flight = true;
-
         let mut exclude: HashSet<SongId> = self.history.iter().cloned().collect();
-        exclude.extend(self.queue.items().iter().map(|item| item.song.id.clone()));
+        exclude.extend(self.queue.songs().map(|song| song.id.clone()));
         let request = AutoDjRequest {
             exclude,
             exclude_albums: self
                 .queue
-                .items()
-                .iter()
-                .filter_map(|item| item.song.album_id.clone())
+                .songs()
+                .filter_map(|song| song.album_id.clone())
                 .collect(),
             previous_artist: self
                 .queue
-                .items()
-                .last()
-                .and_then(|item| item.song.artists.first())
+                .songs()
+                .next_back()
+                .and_then(|song| song.artists.first())
                 .map(|artist| artist.name.clone()),
-            seed: seed.song,
+            seed: seed_song.clone(),
         };
+        self.auto_dj_last_attempt = Some((seed, remaining));
+        self.auto_dj_in_flight = true;
         let library = self.library.clone();
         let similarity = self.similarity.clone();
         let settings = self.auto_dj.clone();
@@ -780,7 +871,7 @@ impl Controller {
             )
             .await;
             let _ = results.send(AutoDjResult {
-                seed: seed.uid,
+                seed,
                 outcome,
                 built_index,
             });
@@ -791,8 +882,8 @@ impl Controller {
         if !self.scrobble_enabled || self.status != PlaybackStatus::Playing {
             return;
         }
-        if let Some(item) = self.queue.current() {
-            self.spawn_scrobble(item.song.id.clone(), false);
+        if let Some(song) = self.queue.current_song() {
+            self.spawn_scrobble(song.id.clone(), false);
         }
     }
 
@@ -831,6 +922,7 @@ impl Controller {
         let snapshot = Arc::new(PlayerSnapshot {
             queue: self.queue_arc.clone(),
             status: self.status,
+            restored: self.restored,
             position: self.position,
             duration: self.duration,
             volume: self.volume,
