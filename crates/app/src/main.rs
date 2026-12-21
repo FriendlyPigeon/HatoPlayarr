@@ -21,6 +21,7 @@ mod source;
 mod suggestions;
 mod theme;
 mod ui;
+mod viewer;
 mod waiting;
 mod widgets;
 

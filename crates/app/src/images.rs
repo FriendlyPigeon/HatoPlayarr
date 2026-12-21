@@ -21,6 +21,8 @@ const CONCURRENT_FETCHES: usize = 6;
 /// Thumbnail size requested for cards and lists; detail headers use [`LARGE`].
 pub const THUMB: u32 = 300;
 pub const LARGE: u32 = 600;
+/// A picture enlarged over the window. Not kept in memory once it's closed.
+pub const FULL: u32 = 1600;
 pub const TINY: u32 = 96;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -113,6 +115,11 @@ impl Images {
                 self.slots.put(key, Slot::Failed);
             }
         }
+    }
+
+    /// Drop a decoded image from memory; it stays on disk.
+    pub fn forget(&mut self, key: &ImageKey) {
+        self.slots.pop(key);
     }
 
     /// The cached file for an image, if it has been downloaded (MPRIS wants a local file).

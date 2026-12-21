@@ -186,7 +186,12 @@ pub fn header<'a>(images: &'a Images, header: Header<'a>) -> Element<'a, Message
     if let Some(actions) = header.actions {
         about = about.push(Space::new().height(8)).push(actions);
     }
-    row![cover(images, header.cover, COVER_SIZE), about]
+    let picture = widgets::enlargeable(
+        images,
+        header.cover.as_ref(),
+        cover(images, header.cover.clone(), COVER_SIZE),
+    );
+    row![picture, about]
         .spacing(28)
         .align_y(Alignment::End)
         .into()

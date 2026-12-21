@@ -21,7 +21,6 @@ use crate::widgets::{
     self, CARD_SIZE, Place, album_card, artist_card, card_wrap, page_scroll, portrait, song_row,
 };
 
-const PORTRAIT_SIZE: f32 = 200.0;
 const BIO_PREVIEW_CHARS: usize = 360;
 pub const TOP_SONGS: u32 = 10;
 
@@ -228,7 +227,11 @@ pub fn view<'a>(
         _ => {}
     }
     let header = row![
-        portrait(images, image_key, PORTRAIT_SIZE),
+        widgets::enlargeable(
+            images,
+            image_key.as_ref(),
+            portrait(images, image_key.clone(), widgets::PORTRAIT_SIZE),
+        ),
         details.push(Space::new().height(8)).push(actions),
     ]
     .spacing(28)

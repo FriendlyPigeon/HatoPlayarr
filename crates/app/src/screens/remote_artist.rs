@@ -16,7 +16,6 @@ use crate::screens::profile::{self, Profile};
 use crate::theme;
 use crate::widgets::{self, Place, page_scroll, portrait};
 
-const PORTRAIT_SIZE: f32 = 180.0;
 const OVERVIEW_PREVIEW_CHARS: usize = 480;
 /// Release groups shown before "Show more"; the rest (singles, live, compilations, ...) can run
 /// into the hundreds.
@@ -151,7 +150,7 @@ fn header<'a>(
     };
     let mut details = column![
         widgets::kind_row("ARTIST", Some(place), sources(lidarr_artist, profile)),
-        text(name).size(38).font(widgets::bold()),
+        text(name).size(40).font(widgets::bold()),
     ]
     .spacing(6);
     if let Some(disambiguation) = lidarr_artist.and_then(|a| a.disambiguation.as_ref()) {
@@ -175,13 +174,14 @@ fn header<'a>(
         in_library,
     ));
 
+    let image_key = lidarr_artist
+        .and_then(|artist| artist.image_url.as_deref())
+        .map(|url| ImageKey::url(url, images::LARGE));
     row![
-        portrait(
+        widgets::enlargeable(
             ctx.images,
-            lidarr_artist
-                .and_then(|artist| artist.image_url.as_deref())
-                .map(|url| ImageKey::url(url, images::LARGE)),
-            PORTRAIT_SIZE
+            image_key.as_ref(),
+            portrait(ctx.images, image_key.clone(), widgets::PORTRAIT_SIZE),
         ),
         details,
     ]

@@ -7,7 +7,7 @@ use iced::widget::{
     Space, button, column, container, hover, image, mouse_area, opaque, responsive, row,
     scrollable, sensor, stack, text, tooltip,
 };
-use iced::{Alignment, Element, Fill, Length, Size};
+use iced::{Alignment, Element, Fill, Length, Size, mouse};
 use music_core::{Album, ArtistRef, LibraryItemId};
 
 use crate::app::{Message, PageMessage, Placement};
@@ -45,6 +45,24 @@ pub fn faded_cover<'a>(
     size: f32,
 ) -> Element<'a, Message> {
     picture(images, key, size, theme::RADIUS, Icon::Album, 0.35)
+}
+
+/// The artist photo on artist pages.
+pub const PORTRAIT_SIZE: f32 = 200.0;
+
+/// A picture that opens enlarged when clicked, once it has loaded.
+pub fn enlargeable<'a>(
+    images: &Images,
+    key: Option<&ImageKey>,
+    picture: Element<'a, Message>,
+) -> Element<'a, Message> {
+    match key.filter(|key| images.get(key).is_some()) {
+        Some(key) => mouse_area(picture)
+            .interaction(mouse::Interaction::ZoomIn)
+            .on_press(Message::ViewImage(key.clone()))
+            .into(),
+        None => picture,
+    }
 }
 
 /// A round artist photo (or placeholder).

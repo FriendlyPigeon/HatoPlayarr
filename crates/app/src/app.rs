@@ -54,6 +54,7 @@ use crate::source::{self, Added, SongSource};
 use crate::suggestions::{self, Suggestions};
 use crate::theme;
 use crate::ui;
+use crate::viewer::{self, Viewer};
 use crate::waiting::{self, Waiting};
 use crate::widgets::{self, MAIN_SCROLL};
 
@@ -144,6 +145,9 @@ pub enum Message {
     CloseMenu,
 
     ImageWanted(ImageKey),
+    /// Enlarge a picture that's on screen.
+    ViewImage(ImageKey),
+    CloseImage,
     ImageLoaded(ImageKey, Result<Handle, String>),
 
     Player(PlayerEvent),
@@ -352,6 +356,8 @@ pub struct App {
     pub playlists: Option<Vec<Playlist>>,
     pub playlists_error: Option<String>,
     pub dialog: Option<Dialog>,
+    /// A picture enlarged over the window.
+    pub viewer: Option<Viewer>,
     /// Where the last press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
@@ -428,6 +434,7 @@ impl App {
             playlists: None,
             playlists_error: None,
             dialog: None,
+            viewer: None,
             pointer: Point::ORIGIN,
             menu: None,
             drag: None,
@@ -588,6 +595,7 @@ impl App {
             }
             Message::Navigate(route) => self.navigate(route),
             Message::Back => {
+                self.close_viewer();
                 if self.router.back() {
                     Task::batch([self.restore_scroll(), self.load_current()])
                 } else {
@@ -595,6 +603,7 @@ impl App {
                 }
             }
             Message::Forward => {
+                self.close_viewer();
                 if self.router.forward() {
                     Task::batch([self.restore_scroll(), self.load_current()])
                 } else {
@@ -755,7 +764,23 @@ impl App {
             Message::Playlist(message) => self.playlist_message(message),
             Message::Dialog(event) => self.dialog_event(event),
             Message::ImageWanted(key) => self.load_image(key),
+            Message::ViewImage(key) => {
+                self.close_viewer();
+                let viewer = Viewer::new(key);
+                let load = self.load_image(viewer.full().clone());
+                self.viewer = Some(viewer);
+                load
+            }
+            Message::CloseImage => {
+                self.close_viewer();
+                Task::none()
+            }
             Message::ImageLoaded(key, result) => {
+                // A full-size picture is only kept while it's open.
+                if key.size == images::FULL && self.viewer.as_ref().map(Viewer::full) != Some(&key)
+                {
+                    return Task::none();
+                }
                 let refresh_mpris = self.mpris_cover.as_ref() == Some(&key);
                 self.images.loaded(key, result);
                 if refresh_mpris {
@@ -960,6 +985,9 @@ impl App {
         if let Some(open) = &self.menu {
             layers.push(menu::view(open));
         }
+        if let Some(open) = &self.viewer {
+            layers.push(viewer::view(open, &self.images));
+        }
         if let Some(drag) = &self.drag {
             layers.push(reorder::label(drag));
         }
@@ -974,6 +1002,7 @@ impl App {
     // --- Navigation ---
 
     fn navigate(&mut self, route: Route) -> Task<Message> {
+        self.close_viewer();
         // An artist the library has opens on their library page.
         let route = match route {
             Route::RemoteArtist(mbid) => match self.library_artists.id_of(&mbid) {
@@ -1527,6 +1556,7 @@ impl App {
         self.playlists = None;
         self.playlists_error = None;
         self.dialog = None;
+        self.viewer = None;
         let was_on_settings = matches!(self.router.current_route(), Some(Route::Settings));
         self.router.clear();
         let open = if was_on_settings && previous.is_configured() {
@@ -3564,6 +3594,13 @@ impl App {
 
     // --- Images ---
 
+    /// Close the enlarged picture, letting go of its full-size copy.
+    fn close_viewer(&mut self) {
+        if let Some(viewer) = self.viewer.take() {
+            self.images.forget(viewer.full());
+        }
+    }
+
     fn load_image(&mut self, key: ImageKey) -> Task<Message> {
         let url = match &key.source {
             ImageSource::Cover(id) => match &self.library {
@@ -3596,6 +3633,7 @@ impl App {
         match key.as_ref() {
             keyboard::Key::Named(Named::Escape) if self.drag.is_some() => self.drag = None,
             keyboard::Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
+            keyboard::Key::Named(Named::Escape) if self.viewer.is_some() => self.close_viewer(),
             keyboard::Key::Named(Named::Escape) if self.dialog.is_some() => self.dialog = None,
             keyboard::Key::Named(Named::Space) if modifiers.is_empty() => {
                 self.send(PlayerCommand::TogglePause);
