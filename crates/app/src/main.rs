@@ -1,5 +1,8 @@
 //! HatoPlayarr, a desktop music player: Navidrome for the library, Lidarr for getting new music.
 
+// Without this, Windows opens a console next to the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod dialog;
 mod downloads;
@@ -39,6 +42,7 @@ fn main() -> iced::Result {
         .title(app::App::title)
         .subscription(app::App::subscription)
         .theme(app::App::theme)
+        .default_font(theme::FONT)
         .window_size((1320.0, 860.0))
         // Closing goes through `Message::CloseRequested`, which saves the queue first.
         .exit_on_close_request(false)

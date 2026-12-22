@@ -112,20 +112,32 @@ pub async fn connect_lidarr(url: String, api_key: String) -> Result<LidarrConnec
     })
 }
 
+/// Only web addresses: others could start programs, and some links come from ListenBrainz.
+/// Parsing also escapes spaces and quotes.
+fn web_page(url: &str) -> Result<Url, String> {
+    let url = Url::parse(url).map_err(|error| format!("bad link: {error}"))?;
+    match url.scheme() {
+        "http" | "https" => Ok(url),
+        scheme => Err(format!("not a web page: {scheme} link")),
+    }
+}
+
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) -> Result<(), String> {
+    let url = web_page(url)?;
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", ""]);
+        // Not `cmd /C start`: it runs whatever follows an `&` in the address.
+        let mut command = std::process::Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
         command
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut command = std::process::Command::new("xdg-open");
     let mut child = command
-        .arg(url)
+        .arg(url.as_str())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -239,5 +251,22 @@ mod tests {
         );
         assert!(parse_server_url("").is_err());
         assert!(parse_server_url("ftp://x").is_err());
+    }
+
+    #[test]
+    fn only_web_pages_open() {
+        let page = "https://music.example.com/search?q=a&calc.exe";
+        assert_eq!(web_page(page).unwrap().as_str(), page);
+        assert_eq!(
+            web_page("https://example.com/a b\"c").unwrap().as_str(),
+            "https://example.com/a%20b%22c"
+        );
+        for other in [
+            "file:///C:/Windows/System32/calc.exe",
+            "calc.exe",
+            "ms-settings:",
+        ] {
+            assert!(web_page(other).is_err(), "{other}");
+        }
     }
 }

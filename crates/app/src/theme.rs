@@ -3,7 +3,7 @@
 use iced::border::Radius;
 use iced::theme::Palette;
 use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Border, Color, Shadow, Theme, Vector};
+use iced::{Border, Color, Font, Shadow, Theme, Vector};
 
 pub const ACCENT: Color = Color::from_rgb(0.42, 0.55, 1.0);
 /// The window background; also the ink on light buttons.
@@ -19,6 +19,13 @@ pub const SUCCESS: Color = Color::from_rgb(0.35, 0.78, 0.53);
 pub const WARNING: Color = Color::from_rgb(0.98, 0.72, 0.30);
 
 pub const RADIUS: f32 = 6.0;
+
+/// The text library's own default is Open Sans, which Windows doesn't have.
+pub const FONT: Font = if cfg!(windows) {
+    Font::with_name("Segoe UI")
+} else {
+    Font::DEFAULT
+};
 
 pub fn theme() -> Theme {
     Theme::custom(

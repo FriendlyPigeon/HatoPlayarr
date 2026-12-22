@@ -23,11 +23,13 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 - **Lyrics:** synced lyrics from your server or [LRCLIB](https://lrclib.net). Click a line to
   jump to it.
 - **Desktop integration:** media keys, `playerctl` and desktop widgets work through MPRIS.
-  The queue is still there after a restart.
+  On Windows, media keys use the system's own media controls. The queue is still there after
+  a restart.
 
 ## Requirements
 
-- Linux. It's developed on NixOS with sway; other platforms are untested.
+- Linux; it's developed on NixOS with sway. There's also an **experimental** version for
+  64-bit Windows 10 and newer, tested in Wine but not yet on a real Windows PC.
 - A Navidrome server. Other OpenSubsonic servers mostly work too.
 - Lidarr, only if you want to find and download missing music.
 
@@ -49,6 +51,19 @@ With direnv, `direnv allow` replaces the first step. The finished program is
 Without Nix, install a C compiler, CMake, pkg-config, and the development files for libmpv
 and D-Bus, then run the same `cargo` command.
 
+### For Windows
+
+The Windows version is built on Linux too, with Nix and [rustup](https://rustup.rs):
+
+```sh
+rustup target add x86_64-pc-windows-gnu
+nix-shell windows.nix --run scripts/package-windows.sh
+```
+
+This makes a zip in `target`. Unpack it anywhere on the Windows PC and start
+`hatoplayarr.exe`; nothing needs installing. The program isn't signed, so Windows may ask for
+confirmation the first time.
+
 ## Setting up
 
 Everything is under **Settings** in the app:
@@ -66,7 +81,10 @@ Auto DJ is off until you turn it on, in Settings or with the button in the playe
 | `~/.local/share/hatoplayarr/queue.json` | The play queue and position |
 | `~/.cache/hatoplayarr/covers` | Cover images |
 
-`secrets.toml` can only be read by your user, but it is **not encrypted**.
+On Windows these are in `%APPDATA%\hatoplayarr`, with covers in `%LOCALAPPDATA%\hatoplayarr`.
+
+`secrets.toml` can only be read by your user, but it is **not encrypted**. On Windows, that
+protection comes from your user folder's permissions.
 
 ## Keyboard shortcuts
 
@@ -99,7 +117,11 @@ cargo clippy --workspace --all-targets
 cargo fmt --check
 ```
 
-The tests need no servers and make no sound.
+The tests need no servers and make no sound. To run them as Windows programs, in Wine:
+
+```sh
+nix-shell windows.nix --run "cargo test --workspace"
+```
 
 Every outside service sits behind a trait in `music-core`, so it can be swapped without
 touching the player: a Jellyfin library or a Soulseek downloader would each be one new crate.

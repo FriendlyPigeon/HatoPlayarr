@@ -581,7 +581,7 @@ pub fn section_title<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Mess
 pub fn bold() -> iced::Font {
     iced::Font {
         weight: iced::font::Weight::Bold,
-        ..iced::Font::DEFAULT
+        ..theme::FONT
     }
 }
 

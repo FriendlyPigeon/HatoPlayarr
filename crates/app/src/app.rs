@@ -32,7 +32,7 @@ use crate::downloads::{self, Downloads};
 use crate::icons::Icon;
 use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
-use crate::media_controls::Mpris;
+use crate::media_controls::{self, Mpris};
 use crate::menu::{self, Menu, Target};
 use crate::persist::{self, Session};
 use crate::player_bridge;
@@ -176,6 +176,9 @@ pub enum Message {
     SaveTick,
     Saved(Result<(), String>),
     CloseRequested(window::Id),
+    /// Only sent where media keys need the window, see [`media_controls::NEEDS_WINDOW`].
+    WindowOpened(window::Id),
+    WindowHandle(Option<isize>),
 }
 
 /// Messages for one routed page, addressed by its id so late responses can't hit the wrong page.
@@ -388,10 +391,11 @@ impl App {
         let engine = services::create_engine(&settings.playback)
             .inspect_err(|error| problems.push(error.clone()))
             .ok();
-        // Media keys are a nicety: without a session bus, carry on quietly.
-        let mpris = Mpris::start()
-            .inspect_err(|error| tracing::warn!(%error, "media keys (MPRIS) unavailable"))
-            .ok();
+        let mpris = if media_controls::NEEDS_WINDOW {
+            None
+        } else {
+            start_media_keys(None)
+        };
 
         let mut app = Self {
             paths,
@@ -504,6 +508,8 @@ impl App {
         }
         if let Some(mpris) = &self.mpris {
             subscriptions.push(mpris.events().map(Message::MediaKey));
+        } else if media_controls::NEEDS_WINDOW {
+            subscriptions.push(window::open_events().map(Message::WindowOpened));
         }
         if self.lyrics.animating() {
             subscriptions
@@ -880,6 +886,14 @@ impl App {
                     Task::none()
                 }
             },
+            Message::WindowOpened(id) => {
+                window::run(id, media_controls::window_handle).map(Message::WindowHandle)
+            }
+            Message::WindowHandle(handle) => {
+                self.mpris = start_media_keys(handle);
+                self.update_mpris();
+                Task::none()
+            }
             Message::CloseRequested(id) => {
                 // Save synchronously: the process is about to exit.
                 if let Some(session) = self.session()
@@ -3711,6 +3725,13 @@ fn failure_summary(failed: &[FailedItem]) -> Option<String> {
         Some(message) => format!("{summary}: {message}"),
         None => summary,
     })
+}
+
+/// Media keys are a nicety: where the system has none to offer, carry on quietly.
+fn start_media_keys(window: Option<isize>) -> Option<Mpris> {
+    Mpris::start(window)
+        .inspect_err(|error| tracing::warn!(%error, "media keys unavailable"))
+        .ok()
 }
 
 fn scroll_to_top() -> Task<Message> {
