@@ -1,0 +1,136 @@
+# HatoPlayarr
+
+A desktop music player for [Navidrome](https://www.navidrome.org) that can also get the
+albums you're missing, through [Lidarr](https://lidarr.audio). Native, written in Rust.
+
+![An artist page: albums in the library, an album missing from it, and that album downloading in the play queue](docs/screenshot.png)
+
+*Hato* (鳩) is Japanese for pigeon, and *Playarr* is a nod to the \*arr apps.
+
+## Features
+
+- **Your library:** albums, artists, songs, favorites and playlists from Navidrome, with
+  gapless playback, ReplayGain and scrobbling.
+- **Queue albums you don't have yet:** artist pages and search also show what's missing from
+  your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
+  the queue, showing its progress, until its songs arrive.
+- **Auto DJ:** adds fitting songs when the queue is about to run out. It only picks from your
+  library and never downloads anything.
+- **Suggestions:** artists similar to the one playing that you don't have, ready to add to
+  Lidarr.
+- **Downloads:** the Activity page follows Lidarr's queue, warns about failed downloads and
+  stuck imports, and can remove a download or search for another release.
+- **Lyrics:** synced lyrics from your server or [LRCLIB](https://lrclib.net). Click a line to
+  jump to it.
+- **Desktop integration:** media keys, `playerctl` and desktop widgets work through MPRIS.
+  The queue is still there after a restart.
+
+## Requirements
+
+- Linux. It's developed on NixOS with sway; other platforms are untested.
+- A Navidrome server. Other OpenSubsonic servers mostly work too.
+- Lidarr, only if you want to find and download missing music.
+
+Music tagged with MusicBrainz IDs (for example by [Picard](https://picard.musicbrainz.org))
+gives the best results, because those IDs tie your library, Lidarr and ListenBrainz together.
+
+## Build and run
+
+You need Rust 1.90 or newer. On NixOS, or anywhere with Nix, `shell.nix` provides the rest:
+
+```sh
+nix-shell
+cargo run --release -p app
+```
+
+With direnv, `direnv allow` replaces the first step. The finished program is
+`target/release/hatoplayarr`; on NixOS, start it from the same shell so it finds its libraries.
+
+Without Nix, install a C compiler, CMake, pkg-config, and the development files for libmpv
+and D-Bus, then run the same `cargo` command.
+
+## Setting up
+
+Everything is under **Settings** in the app:
+
+1. **Library server:** your Navidrome address, username and password.
+2. **Lidarr** (optional): its address and API key, found in Lidarr under Settings → General →
+   Security. You can then choose the root folder and profiles for new music.
+
+Auto DJ is off until you turn it on, in Settings or with the button in the player bar.
+
+| File | What's in it |
+|---|---|
+| `~/.config/hatoplayarr/settings.toml` | Settings, without passwords, so it's safe in dotfiles |
+| `~/.config/hatoplayarr/secrets.toml` | Navidrome password and Lidarr API key |
+| `~/.local/share/hatoplayarr/queue.json` | The play queue and position |
+| `~/.cache/hatoplayarr/covers` | Cover images |
+
+`secrets.toml` can only be read by your user, but it is **not encrypted**.
+
+## Keyboard shortcuts
+
+| Keys | Action |
+|---|---|
+| Space | Play or pause |
+| Ctrl+← / Ctrl+→ | Previous or next song |
+| Alt+← / Alt+→ | Back or forward a page |
+| Ctrl+K or `/` | Search |
+| Escape | Close a menu, dialog or enlarged cover, or cancel a drag |
+
+## What gets sent where
+
+Besides your own Navidrome and Lidarr servers, the app contacts:
+
+| Service | What it's for | What it's sent | Turn it off |
+|---|---|---|---|
+| [ListenBrainz](https://listenbrainz.org) | Similar artists, genres, links, discographies | MusicBrainz IDs of artists and albums | Settings → Discovery |
+| [LRCLIB](https://lrclib.net) | Lyrics your server doesn't have, while lyrics are open | Title, artist, album and length | Settings → Lyrics |
+| Image hosts such as the [Cover Art Archive](https://coverartarchive.org) | Covers for music you don't have, and some artist photos | The image's address | – |
+
+Neither ListenBrainz nor LRCLIB needs an account. Scrobbles go only to your Navidrome server,
+which may pass them on if you've set that up there.
+
+## Development
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --check
+```
+
+The tests need no servers and make no sound.
+
+Every outside service sits behind a trait in `music-core`, so it can be swapped without
+touching the player: a Jellyfin library or a Soulseek downloader would each be one new crate.
+Only `app` knows which services are in use.
+
+| Crate | What it does |
+|---|---|
+| `music-core` | The shared types and the traits each service implements |
+| `library-subsonic` | Library: Navidrome and OpenSubsonic |
+| `acquire-lidarr` | Getting music: Lidarr |
+| `similar-listenbrainz` | Similar artists and artist details: ListenBrainz |
+| `lyrics-lrclib` | Lyrics: LRCLIB |
+| `audio-engine` | Playback through libmpv |
+| `player` | The queue, playback control, scrobbling and Auto DJ |
+| `discovery` | Works out what's missing from the library and when it arrives |
+| `app` | The interface, built with [iced](https://iced.rs) |
+
+These environment variables help with testing:
+
+| Variable | Meaning |
+|---|---|
+| `HATOPLAYARR_AO` | mpv audio output; `null` plays silently |
+| `HATOPLAYARR_LISTENBRAINZ_URL` | Another similar-artists endpoint |
+| `HATOPLAYARR_LISTENBRAINZ_API_URL` | Another ListenBrainz API root |
+| `HATOPLAYARR_LRCLIB_URL` | Another LRCLIB API root |
+| `RUST_LOG` | Log filter, for example `info,hatoplayarr=debug` |
+
+## Credits and license
+
+The Lidarr support, similar artists and much of how the player behaves come from a fork of
+[Feishin](https://github.com/jeffvli/feishin). Icons are Google's Material Design icons
+(Apache 2.0). HatoPlayarr isn't affiliated with Navidrome or Lidarr.
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
