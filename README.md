@@ -1,7 +1,7 @@
 # HatoPlayarr
 
 A desktop music player for [Navidrome](https://www.navidrome.org) that can also get the
-albums you're missing, through [Lidarr](https://lidarr.audio). Native, written in Rust.
+albums you're missing via [Lidarr](https://lidarr.audio).
 
 ![An artist page: albums in the library, an album missing from it, and that album downloading in the play queue](docs/screenshot.png)
 
