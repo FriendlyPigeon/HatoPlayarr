@@ -49,7 +49,7 @@ use crate::screens::{
     remote_artist, search, songs,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
-use crate::settings::{NavidromeSettings, Paths, Settings};
+use crate::settings::{self, NavidromeSettings, Paths, Settings};
 use crate::source::{self, Added, SongSource};
 use crate::suggestions::{self, Suggestions};
 use crate::theme;
@@ -368,6 +368,9 @@ pub struct App {
 impl App {
     pub fn boot() -> (Self, Task<Message>) {
         let mut problems = Vec::new();
+        if let Err(error) = settings::move_old_folders() {
+            problems.push(format!("Couldn't bring your old settings along: {error:#}"));
+        }
         let paths = Paths::new()
             .inspect_err(|error| problems.push(format!("Settings won't be saved: {error:#}")))
             .ok();
@@ -379,7 +382,7 @@ impl App {
             None => Settings::default(),
         };
         let cover_cache = paths.as_ref().map_or_else(
-            || std::env::temp_dir().join("desktop-player-covers"),
+            || std::env::temp_dir().join("hatoplayarr-covers"),
             |paths| paths.cover_cache.clone(),
         );
         let engine = services::create_engine(&settings.playback)
@@ -472,7 +475,7 @@ impl App {
     pub fn title(&self) -> String {
         match self.snapshot.current_song() {
             Some(song) => format!("{} — {}", song.title, song.artist_line()),
-            None => "Desktop Player".into(),
+            None => "HatoPlayarr".into(),
         }
     }
 

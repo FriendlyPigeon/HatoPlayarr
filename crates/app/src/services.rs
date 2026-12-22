@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::settings::{NavidromeSettings, PlaybackSettings};
 
-const CLIENT_NAME: &str = "desktop-player";
+const CLIENT_NAME: &str = "hatoplayarr";
 
 /// A verified connection to the library server.
 #[derive(Clone)]
@@ -137,13 +137,13 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 /// Similar-artist data for Auto DJ and artist pages; `None` when turned off.
-/// `DESKTOP_PLAYER_LISTENBRAINZ_URL` points at another similar-artists endpoint (a mirror, or a
+/// `HATOPLAYARR_LISTENBRAINZ_URL` points at another similar-artists endpoint (a mirror, or a
 /// mock in tests).
 pub fn similarity(enabled: bool) -> Option<Arc<dyn SimilarityProvider>> {
     if !enabled {
         return None;
     }
-    let provider = match std::env::var("DESKTOP_PLAYER_LISTENBRAINZ_URL")
+    let provider = match std::env::var("HATOPLAYARR_LISTENBRAINZ_URL")
         .ok()
         .and_then(|url| url.parse().ok())
     {
@@ -154,13 +154,13 @@ pub fn similarity(enabled: bool) -> Option<Arc<dyn SimilarityProvider>> {
 }
 
 /// Genres, links and releases for artist pages; `None` when ListenBrainz is turned off.
-/// `DESKTOP_PLAYER_LISTENBRAINZ_API_URL` points at another ListenBrainz API root (a mirror, or a
+/// `HATOPLAYARR_LISTENBRAINZ_API_URL` points at another ListenBrainz API root (a mirror, or a
 /// mock in tests).
 pub fn artist_profiles(enabled: bool) -> Option<Arc<dyn ArtistProfileProvider>> {
     if !enabled {
         return None;
     }
-    let provider = match std::env::var("DESKTOP_PLAYER_LISTENBRAINZ_API_URL")
+    let provider = match std::env::var("HATOPLAYARR_LISTENBRAINZ_API_URL")
         .ok()
         .and_then(|url| url.parse().ok())
     {
@@ -171,13 +171,13 @@ pub fn artist_profiles(enabled: bool) -> Option<Arc<dyn ArtistProfileProvider>> 
 }
 
 /// Online lyrics for songs the library has none (or no synced ones) for; `None` when turned
-/// off. `DESKTOP_PLAYER_LRCLIB_URL` points at another LRCLIB API root (self-hosted, or a mock in
+/// off. `HATOPLAYARR_LRCLIB_URL` points at another LRCLIB API root (self-hosted, or a mock in
 /// tests).
 pub fn online_lyrics(enabled: bool) -> Option<Arc<dyn LyricsProvider>> {
     if !enabled {
         return None;
     }
-    let provider = match std::env::var("DESKTOP_PLAYER_LRCLIB_URL")
+    let provider = match std::env::var("HATOPLAYARR_LRCLIB_URL")
         .ok()
         .and_then(|url| url.parse().ok())
     {
@@ -190,8 +190,8 @@ pub fn online_lyrics(enabled: bool) -> Option<Arc<dyn LyricsProvider>> {
 pub fn create_engine(settings: &PlaybackSettings) -> Result<Arc<dyn PlaybackEngine>, String> {
     let engine = MpvEngine::new(MpvOptions {
         audio_device: settings.audio_device.clone(),
-        // e.g. `DESKTOP_PLAYER_AO=null` for silent test runs.
-        audio_output: std::env::var("DESKTOP_PLAYER_AO").ok(),
+        // e.g. `HATOPLAYARR_AO=null` for silent test runs.
+        audio_output: std::env::var("HATOPLAYARR_AO").ok(),
         replay_gain: settings.replay_gain.into(),
         volume: settings.volume,
         ..MpvOptions::default()

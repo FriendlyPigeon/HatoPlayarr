@@ -1,13 +1,13 @@
 [package]
 name = "app"
-description = "The desktop music player (iced UI)"
+description = "HatoPlayarr, the desktop music player (iced UI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "desktop-player"
+name = "hatoplayarr"
 path = "src/main.rs"
 
 [dependencies]

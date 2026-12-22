@@ -49,8 +49,7 @@ mod tests {
         let library = music_core::memory::MemoryLibrary::generate(1, 1, 3, &["Rock"]);
         let mut queue = Queue::new();
         queue.replace(library.songs.clone(), 1);
-        let dir =
-            std::env::temp_dir().join(format!("desktop-player-persist-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hatoplayarr-persist-{}", std::process::id()));
         let path = dir.join("queue.json");
         let session = Session {
             server: server_key("https://music.example.com/", "alice"),

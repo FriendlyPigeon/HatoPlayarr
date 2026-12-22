@@ -26,8 +26,8 @@ pub struct Mpris {
 impl Mpris {
     pub fn start() -> Result<Self, String> {
         let mut controls = MediaControls::new(PlatformConfig {
-            display_name: "Desktop Player",
-            dbus_name: "desktop_player",
+            display_name: "HatoPlayarr",
+            dbus_name: "hatoplayarr",
             hwnd: None,
         })
         .map_err(|error| format!("{error:?}"))?;

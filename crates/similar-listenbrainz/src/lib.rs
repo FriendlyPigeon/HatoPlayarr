@@ -29,7 +29,7 @@ pub use profile::{DEFAULT_API_URL, ListenBrainzProfiles};
 /// The HTTP client both providers use.
 pub(crate) fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
-        .user_agent(concat!("desktop-player/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("hatoplayarr/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .build()

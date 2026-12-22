@@ -1,4 +1,4 @@
-//! Desktop music player: Navidrome for the library, Lidarr for getting new music.
+//! HatoPlayarr, a desktop music player: Navidrome for the library, Lidarr for getting new music.
 
 mod app;
 mod dialog;

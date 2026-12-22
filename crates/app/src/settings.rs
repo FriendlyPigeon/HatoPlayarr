@@ -157,6 +157,10 @@ struct Secrets {
     lidarr_api_key: String,
 }
 
+const FOLDER: &str = "hatoplayarr";
+/// The app's folders before it was called HatoPlayarr.
+const OLD_FOLDER: &str = "desktop-player";
+
 /// Where the app keeps its files.
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -168,8 +172,8 @@ pub struct Paths {
 
 impl Paths {
     pub fn new() -> Result<Self> {
-        let dirs = ProjectDirs::from("", "", "desktop-player")
-            .context("no home directory to store settings in")?;
+        let dirs =
+            ProjectDirs::from("", "", FOLDER).context("no home directory to store settings in")?;
         Ok(Self {
             settings: dirs.config_dir().join("settings.toml"),
             secrets: dirs.config_dir().join("secrets.toml"),
@@ -177,6 +181,32 @@ impl Paths {
             cover_cache: dirs.cache_dir().join("covers"),
         })
     }
+}
+
+/// Brings settings, passwords, queue and covers saved under the app's old name along to the new
+/// one. Does nothing once that's done.
+pub fn move_old_folders() -> Result<()> {
+    let (Some(old), Some(new)) = (
+        ProjectDirs::from("", "", OLD_FOLDER),
+        ProjectDirs::from("", "", FOLDER),
+    ) else {
+        return Ok(());
+    };
+    move_folder(old.config_dir(), new.config_dir())?;
+    move_folder(old.data_dir(), new.data_dir())?;
+    move_folder(old.cache_dir(), new.cache_dir())
+}
+
+/// Never touches a `new` folder that already exists.
+fn move_folder(old: &Path, new: &Path) -> Result<()> {
+    if !old.is_dir() || new.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = new.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::rename(old, new)
+        .with_context(|| format!("can't move {} to {}", old.display(), new.display()))
 }
 
 impl Settings {
@@ -231,9 +261,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_folder_moves_once_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("hatoplayarr-move-{}", std::process::id()));
+        let (old, new) = (dir.join("old"), dir.join("not/there/yet/new"));
+        let read = |folder: &Path| std::fs::read_to_string(folder.join("settings.toml")).unwrap();
+
+        // Nothing to move on a fresh install.
+        move_folder(&old, &new).unwrap();
+        assert!(!new.exists());
+
+        write_file(&old.join("settings.toml"), "mine", true).unwrap();
+        move_folder(&old, &new).unwrap();
+        assert_eq!(read(&new), "mine");
+        assert!(!old.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(new.join("settings.toml")).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
+
+        // An old build that ran again left a folder behind: both stay as they are.
+        write_file(&old.join("settings.toml"), "stale", false).unwrap();
+        move_folder(&old, &new).unwrap();
+        assert_eq!(read(&new), "mine");
+        assert_eq!(read(&old), "stale");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn secrets_stay_out_of_settings_file() {
-        let dir =
-            std::env::temp_dir().join(format!("desktop-player-settings-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hatoplayarr-settings-{}", std::process::id()));
         let paths = Paths {
             settings: dir.join("settings.toml"),
             secrets: dir.join("secrets.toml"),

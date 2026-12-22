@@ -21,7 +21,7 @@ async fn main() -> Result<()> {
             .parse()?,
         username: std::env::var("NAVIDROME_USER").context("set NAVIDROME_USER")?,
         password: std::env::var("NAVIDROME_PASS").context("set NAVIDROME_PASS")?,
-        client_name: "desktop-player-smoke".into(),
+        client_name: "hatoplayarr-smoke".into(),
     })?;
 
     let hello = provider.hello().await?;

@@ -22,7 +22,7 @@ pub const RADIUS: f32 = 6.0;
 
 pub fn theme() -> Theme {
     Theme::custom(
-        "Desktop Player",
+        "HatoPlayarr",
         Palette {
             background: BACKGROUND,
             text: TEXT,

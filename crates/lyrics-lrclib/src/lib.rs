@@ -66,7 +66,7 @@ impl LrcLib {
     /// For tests or a self-hosted instance; `base` is the API root, ending in `/api/`.
     pub fn with_url(base: Url) -> Self {
         let http = reqwest::Client::builder()
-            .user_agent(concat!("desktop-player/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("hatoplayarr/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             // `/get` may consult other sources before answering.
             .timeout(Duration::from_secs(20))

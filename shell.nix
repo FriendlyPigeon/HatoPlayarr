@@ -28,5 +28,5 @@ pkgs.mkShell {
   ] ++ runtimeLibs;
 
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (runtimeLibs ++ [ pkgs.mpv-unwrapped ]);
-  RUST_LOG = "info,desktop_player=debug";
+  RUST_LOG = "info,hatoplayarr=debug";
 }
