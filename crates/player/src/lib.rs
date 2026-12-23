@@ -13,3 +13,4 @@ pub use controller::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, spawn,
 };
 pub use queue::{Content, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
+pub use transition::Crossfade;

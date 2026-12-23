@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use audio_engine::ReplayGainMode;
 use directories::ProjectDirs;
-use player::AutoDjSettings;
+use player::{AutoDjSettings, Crossfade};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -105,9 +105,11 @@ impl From<ReplayGain> for ReplayGainMode {
 pub struct PlaybackSettings {
     pub volume: f32,
     pub replay_gain: ReplayGain,
-    /// Fade songs into each other, except where an album goes on.
+    /// Fade songs into each other.
     pub crossfade: bool,
     pub crossfade_seconds: u32,
+    /// Also where an album goes on to its next song.
+    pub crossfade_albums: bool,
     /// Ask the server to transcode down to this bitrate; `None` streams originals.
     pub max_bitrate_kbps: Option<u32>,
     pub scrobble: bool,
@@ -118,11 +120,14 @@ pub struct PlaybackSettings {
 impl PlaybackSettings {
     pub const CROSSFADE_SECONDS: std::ops::RangeInclusive<u32> = 1..=12;
 
-    /// How long songs fade into each other, if they do.
-    pub fn crossfade(&self) -> Option<Duration> {
+    /// How songs fade into each other, if they do.
+    pub fn crossfade(&self) -> Option<Crossfade> {
         let (shortest, longest) = Self::CROSSFADE_SECONDS.into_inner();
-        self.crossfade
-            .then(|| Duration::from_secs(self.crossfade_seconds.clamp(shortest, longest).into()))
+        let seconds = self.crossfade_seconds.clamp(shortest, longest);
+        self.crossfade.then_some(Crossfade {
+            length: Duration::from_secs(seconds.into()),
+            within_albums: self.crossfade_albums,
+        })
     }
 }
 
@@ -133,6 +138,7 @@ impl Default for PlaybackSettings {
             replay_gain: ReplayGain::Off,
             crossfade: false,
             crossfade_seconds: 5,
+            crossfade_albums: true,
             max_bitrate_kbps: None,
             scrobble: true,
             audio_device: None,
@@ -318,7 +324,11 @@ mod tests {
             crossfade_seconds: seconds,
             ..PlaybackSettings::default()
         };
-        let fade = |seconds| edited(seconds).crossfade().map(|length| length.as_secs());
+        let fade = |seconds| {
+            edited(seconds)
+                .crossfade()
+                .map(|fade| fade.length.as_secs())
+        };
         assert_eq!([fade(0), fade(5), fade(99)], [Some(1), Some(5), Some(12)]);
     }
 

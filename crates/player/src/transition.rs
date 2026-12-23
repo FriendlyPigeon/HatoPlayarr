@@ -5,13 +5,21 @@ use std::time::Duration;
 use audio_engine::Transition;
 use music_core::Song;
 
+/// How songs fade into each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Crossfade {
+    pub length: Duration,
+    /// Also between songs that follow each other on the same album, which may have been made to
+    /// play without a break.
+    pub within_albums: bool,
+}
+
 /// Fades shorter than this sound like a mistake.
 const SHORTEST: Duration = Duration::from_millis(500);
 
-/// How to get from `current` to `next` when `current` ends by itself, with crossfades of
-/// `length` turned on.
-pub(crate) fn between(current: &Song, next: &Song, length: Duration) -> Transition {
-    if follows_on_album(current, next) {
+/// How to get from `current` to `next` when `current` ends by itself.
+pub(crate) fn between(current: &Song, next: &Song, crossfade: Crossfade) -> Transition {
+    if !crossfade.within_albums && follows_on_album(current, next) {
         return Transition::Gapless;
     }
     // Most of a short song should still be heard by itself.
@@ -19,7 +27,7 @@ pub(crate) fn between(current: &Song, next: &Song, length: Duration) -> Transiti
         .into_iter()
         .flatten()
         .map(|duration| duration / 3)
-        .fold(length, Duration::min);
+        .fold(crossfade.length, Duration::min);
     if length < SHORTEST {
         Transition::Gapless
     } else {
@@ -27,8 +35,7 @@ pub(crate) fn between(current: &Song, next: &Song, length: Duration) -> Transiti
     }
 }
 
-/// Whether `next` comes right after `current` on the same album, which may have been made to
-/// play without a break.
+/// Whether `next` comes right after `current` on the same album.
 fn follows_on_album(current: &Song, next: &Song) -> bool {
     if current.album_id.is_none() || current.album_id != next.album_id {
         return false;
@@ -51,6 +58,14 @@ mod tests {
     use super::*;
 
     const FIVE: Duration = Duration::from_secs(5);
+    const EVERYWHERE: Crossfade = Crossfade {
+        length: FIVE,
+        within_albums: true,
+    };
+    const NOT_IN_ALBUMS: Crossfade = Crossfade {
+        length: FIVE,
+        within_albums: false,
+    };
 
     /// Songs 1 to 3 of one album and song 1 of another, four minutes each.
     fn songs() -> Vec<Song> {
@@ -63,9 +78,16 @@ mod tests {
     }
 
     #[test]
-    fn albums_play_gaplessly_in_order_only() {
+    fn albums_can_be_left_gapless() {
         let songs = songs();
-        let gapless = |a: &Song, b: &Song| between(a, b, FIVE) == Transition::Gapless;
+        for next in &songs {
+            assert_eq!(
+                between(&songs[0], next, EVERYWHERE),
+                Transition::Crossfade(FIVE)
+            );
+        }
+
+        let gapless = |a: &Song, b: &Song| between(a, b, NOT_IN_ALBUMS) == Transition::Gapless;
         assert!(gapless(&songs[0], &songs[1]));
         assert!(!gapless(&songs[0], &songs[2]), "skips a song");
         assert!(!gapless(&songs[1], &songs[0]), "shuffled");
@@ -90,8 +112,8 @@ mod tests {
         let mut fade = |seconds| {
             short.duration = seconds;
             let ways = [
-                between(&songs[0], &short, FIVE),
-                between(&short, &songs[0], FIVE),
+                between(&songs[0], &short, EVERYWHERE),
+                between(&short, &songs[0], EVERYWHERE),
             ];
             assert_eq!(ways[0], ways[1]);
             ways[0]

@@ -1637,6 +1637,10 @@ impl App {
                 Task::none()
             }
             FormMessage::CrossfadeCommit => self.apply_crossfade(),
+            FormMessage::CrossfadeAlbums(on) => {
+                self.settings.playback.crossfade_albums = on;
+                self.apply_crossfade()
+            }
             FormMessage::Bitrate(bitrate) => {
                 self.settings.playback.max_bitrate_kbps = bitrate.0;
                 self.send(PlayerCommand::SetStreamOptions(self.stream_options()));

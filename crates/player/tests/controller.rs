@@ -8,8 +8,8 @@ use audio_engine::{EngineEvent, Transition};
 use music_core::memory::MemoryLibrary;
 use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
-    AutoDjSettings, Origin, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle,
-    PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
+    AutoDjSettings, Crossfade, Origin, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent,
+    PlayerHandle, PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
 };
 
 struct Harness {
@@ -537,12 +537,18 @@ fn transitions(calls: &[FakeCall]) -> Vec<(String, Transition)> {
 }
 
 #[tokio::test]
-async fn crossfade_is_for_songs_from_different_albums() {
+async fn crossfade_can_leave_albums_alone() {
     let fade = Transition::Crossfade(Duration::from_secs(5));
+    let crossfade = |within_albums| {
+        Some(Crossfade {
+            length: Duration::from_secs(5),
+            within_albums,
+        })
+    };
     let h = harness(
         MemoryLibrary::generate(1, 2, 2, &["Rock"]),
         PlayerConfig {
-            crossfade: Some(Duration::from_secs(5)),
+            crossfade: crossfade(false),
             ..PlayerConfig::default()
         },
     );
@@ -563,11 +569,9 @@ async fn crossfade_is_for_songs_from_different_albums() {
 
     // Turning it off and on applies to the song that's playing.
     h.player.send(PlayerCommand::SetCrossfade(None));
-    h.player
-        .send(PlayerCommand::SetCrossfade(Some(Duration::from_secs(5))));
+    h.player.send(PlayerCommand::SetCrossfade(crossfade(false)));
     // The same again changes nothing, and neither do edits further down the queue.
-    h.player
-        .send(PlayerCommand::SetCrossfade(Some(Duration::from_secs(5))));
+    h.player.send(PlayerCommand::SetCrossfade(crossfade(false)));
     h.player
         .send(PlayerCommand::AddLast(h.library.songs[..1].to_vec()));
     until(&h.player, |s| s.queue.len() == 5).await;
@@ -586,5 +590,42 @@ async fn crossfade_is_for_songs_from_different_albums() {
     assert_eq!(
         transitions(&h.engine.take_calls()),
         [("so1.2.2".to_owned(), fade)]
+    );
+}
+
+#[tokio::test]
+async fn crossfade_works_within_an_album() {
+    let crossfade = Crossfade {
+        length: Duration::from_secs(5),
+        within_albums: true,
+    };
+    let h = harness(
+        MemoryLibrary::generate(1, 1, 3, &["Rock"]),
+        PlayerConfig {
+            crossfade: Some(crossfade),
+            ..PlayerConfig::default()
+        },
+    );
+    h.player.send(PlayerCommand::PlayNow {
+        songs: album(&h.library),
+        start: 0,
+    });
+    until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    // Leaving albums alone from now on counts for the song that's playing.
+    h.player.send(PlayerCommand::SetCrossfade(Some(Crossfade {
+        within_albums: false,
+        ..crossfade
+    })));
+    h.player.send(PlayerCommand::SetVolume(0.5));
+    until(&h.player, |s| s.volume == 0.5).await;
+    assert_eq!(
+        transitions(&h.engine.take_calls()),
+        [
+            (
+                "so1.1.2".to_owned(),
+                Transition::Crossfade(Duration::from_secs(5))
+            ),
+            ("so1.1.2".to_owned(), Transition::Gapless)
+        ]
     );
 }

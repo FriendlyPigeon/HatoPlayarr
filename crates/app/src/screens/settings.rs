@@ -66,6 +66,7 @@ pub enum FormMessage {
     Crossfade(bool),
     CrossfadeSeconds(u32),
     CrossfadeCommit,
+    CrossfadeAlbums(bool),
     Bitrate(Bitrate),
     Scrobble(bool),
     AutoDj(bool),
@@ -209,6 +210,11 @@ pub fn view<'a>(
             .into(),
         )
     });
+    let crossfade_albums = playback.crossfade.then(|| {
+        checkbox(playback.crossfade_albums)
+            .label("Also crossfade from song to song within an album")
+            .on_toggle(|v| Message::Settings(FormMessage::CrossfadeAlbums(v)))
+    });
     let playback_card = card(
         "Playback",
         "",
@@ -222,19 +228,14 @@ pub fn view<'a>(
                 )
                 .into()
             ),
-            column![
-                setting(
-                    "Crossfade between songs",
-                    toggler(playback.crossfade)
-                        .on_toggle(|v| Message::Settings(FormMessage::Crossfade(v)))
-                        .into()
-                ),
-                text("Albums played in order still go from song to song without a fade.")
-                    .size(13)
-                    .color(theme::MUTED),
-            ]
-            .spacing(4),
+            setting(
+                "Crossfade between songs",
+                toggler(playback.crossfade)
+                    .on_toggle(|v| Message::Settings(FormMessage::Crossfade(v)))
+                    .into()
+            ),
             crossfade_length,
+            crossfade_albums,
             setting(
                 "Streaming quality",
                 pick_list(BITRATES, Some(Bitrate(playback.max_bitrate_kbps)), |v| {

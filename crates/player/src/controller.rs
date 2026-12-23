@@ -15,7 +15,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
 use crate::queue::{Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 use crate::scrobble::ScrobbleTracker;
-use crate::transition;
+use crate::transition::{self, Crossfade};
 
 /// Pressing "previous" this far into a track restarts it instead.
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
@@ -127,8 +127,8 @@ pub enum PlayerCommand {
     SetRepeat(Repeat),
     SetShuffle(bool),
     SetReplayGain(ReplayGainMode),
-    /// How long songs fade into each other; `None` plays them one after the other.
-    SetCrossfade(Option<Duration>),
+    /// How songs fade into each other; `None` plays them one after the other.
+    SetCrossfade(Option<Crossfade>),
     SetStreamOptions(StreamOptions),
     SetAutoDj(AutoDjSettings),
     SetScrobbling(bool),
@@ -201,7 +201,7 @@ pub struct PlayerConfig {
     pub stream: StreamOptions,
     pub volume: f32,
     pub replay_gain: ReplayGainMode,
-    pub crossfade: Option<Duration>,
+    pub crossfade: Option<Crossfade>,
     pub scrobble: bool,
     pub auto_dj: AutoDjSettings,
 }
@@ -343,7 +343,7 @@ struct Controller {
     /// mustn't start making sound by itself.
     restored: bool,
     stream: StreamOptions,
-    crossfade: Option<Duration>,
+    crossfade: Option<Crossfade>,
 
     scrobble_enabled: bool,
     scrobble: ScrobbleTracker,
@@ -499,8 +499,8 @@ impl Controller {
             PlayerCommand::SetReplayGain(mode) => {
                 self.engine_call("replaygain", |e| e.set_replay_gain(mode));
             }
-            PlayerCommand::SetCrossfade(length) => {
-                self.crossfade = length;
+            PlayerCommand::SetCrossfade(crossfade) => {
+                self.crossfade = crossfade;
                 self.sync_preload();
             }
             PlayerCommand::SetStreamOptions(options) => self.stream = options,
@@ -766,7 +766,9 @@ impl Controller {
             self.queue.current_song(),
             next.and_then(QueueItem::song),
         ) {
-            (Some(length), Some(current), Some(next)) => transition::between(current, next, length),
+            (Some(crossfade), Some(current), Some(next)) => {
+                transition::between(current, next, crossfade)
+            }
             _ => Transition::Gapless,
         }
     }
