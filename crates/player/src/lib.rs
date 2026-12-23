@@ -6,6 +6,7 @@ pub mod auto_dj;
 mod controller;
 pub mod queue;
 pub mod scrobble;
+mod transition;
 
 pub use auto_dj::{AutoDjMode, AutoDjSettings, AutoDjStrategy};
 pub use controller::{

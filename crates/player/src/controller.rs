@@ -8,13 +8,14 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode};
+use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode, Transition};
 use music_core::{LibraryProvider, Mbid, SimilarityProvider, Song, SongId, StreamOptions};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
 use crate::queue::{Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 use crate::scrobble::ScrobbleTracker;
+use crate::transition;
 
 /// Pressing "previous" this far into a track restarts it instead.
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
@@ -126,6 +127,8 @@ pub enum PlayerCommand {
     SetRepeat(Repeat),
     SetShuffle(bool),
     SetReplayGain(ReplayGainMode),
+    /// How long songs fade into each other; `None` plays them one after the other.
+    SetCrossfade(Option<Duration>),
     SetStreamOptions(StreamOptions),
     SetAutoDj(AutoDjSettings),
     SetScrobbling(bool),
@@ -185,6 +188,7 @@ fn command_name(command: &PlayerCommand) -> &'static str {
         PlayerCommand::SetRepeat(_) => "SetRepeat",
         PlayerCommand::SetShuffle(_) => "SetShuffle",
         PlayerCommand::SetReplayGain(_) => "SetReplayGain",
+        PlayerCommand::SetCrossfade(_) => "SetCrossfade",
         PlayerCommand::SetStreamOptions(_) => "SetStreamOptions",
         PlayerCommand::SetAutoDj(_) => "SetAutoDj",
         PlayerCommand::SetScrobbling(_) => "SetScrobbling",
@@ -197,6 +201,7 @@ pub struct PlayerConfig {
     pub stream: StreamOptions,
     pub volume: f32,
     pub replay_gain: ReplayGainMode,
+    pub crossfade: Option<Duration>,
     pub scrobble: bool,
     pub auto_dj: AutoDjSettings,
 }
@@ -207,6 +212,7 @@ impl Default for PlayerConfig {
             stream: StreamOptions::default(),
             volume: 1.0,
             replay_gain: ReplayGainMode::Off,
+            crossfade: None,
             scrobble: true,
             auto_dj: AutoDjSettings::default(),
         }
@@ -283,6 +289,7 @@ pub fn spawn(
         ran_out: false,
         restored: false,
         stream: config.stream,
+        crossfade: config.crossfade,
         scrobble_enabled: config.scrobble,
         scrobble: ScrobbleTracker::default(),
         auto_dj: config.auto_dj,
@@ -328,14 +335,15 @@ struct Controller {
     buffering: bool,
     /// Queue item the engine has as its current source.
     loaded: Option<u64>,
-    /// Queue item the engine has preloaded as its next source.
-    preloaded: Option<u64>,
+    /// Queue item the engine has preloaded as its next source, and how it gets there.
+    preloaded: Option<(u64, Transition)>,
     /// Playback reached the end with only waiting albums left: go on when one arrives.
     ran_out: bool,
     /// The queue is from the last session and nothing has been played since: an arriving album
     /// mustn't start making sound by itself.
     restored: bool,
     stream: StreamOptions,
+    crossfade: Option<Duration>,
 
     scrobble_enabled: bool,
     scrobble: ScrobbleTracker,
@@ -491,6 +499,10 @@ impl Controller {
             PlayerCommand::SetReplayGain(mode) => {
                 self.engine_call("replaygain", |e| e.set_replay_gain(mode));
             }
+            PlayerCommand::SetCrossfade(length) => {
+                self.crossfade = length;
+                self.sync_preload();
+            }
             PlayerCommand::SetStreamOptions(options) => self.stream = options,
             PlayerCommand::SetAutoDj(settings) => {
                 self.auto_dj = settings;
@@ -588,9 +600,9 @@ impl Controller {
         }
     }
 
-    /// The engine moved to the preloaded item on its own (gapless).
+    /// The engine moved to the preloaded item on its own.
     fn on_advanced(&mut self) {
-        let Some(expected) = self.preloaded.take() else {
+        let Some((expected, _)) = self.preloaded.take() else {
             return;
         };
         let matches = self
@@ -727,9 +739,11 @@ impl Controller {
             .peek_next(true)
             .and_then(|i| self.queue.get(i))
             .cloned();
+        let transition = self.transition_to(next.as_ref());
         let next_uid = next.as_ref().map(|item| item.uid);
+        let wanted = next_uid.map(|uid| (uid, transition));
         // Repeat-one preloads the current item again; the engine consumes each preload.
-        if next_uid == self.preloaded && next_uid != self.loaded {
+        if wanted == self.preloaded && next_uid != self.loaded {
             return;
         }
         let source = match next.as_ref().and_then(QueueItem::song) {
@@ -742,8 +756,19 @@ impl Controller {
             },
             None => None,
         };
-        self.engine_call("preload", |e| e.set_next(source.as_ref()));
-        self.preloaded = source.and(next_uid);
+        self.engine_call("preload", |e| e.set_next(source.as_ref(), transition));
+        self.preloaded = source.and(wanted);
+    }
+
+    fn transition_to(&self, next: Option<&QueueItem>) -> Transition {
+        match (
+            self.crossfade,
+            self.queue.current_song(),
+            next.and_then(QueueItem::song),
+        ) {
+            (Some(length), Some(current), Some(next)) => transition::between(current, next, length),
+            _ => Transition::Gapless,
+        }
     }
 
     fn after_queue_edit(&mut self) {

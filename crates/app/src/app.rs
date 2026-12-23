@@ -1627,6 +1627,16 @@ impl App {
                 self.send(PlayerCommand::SetReplayGain(mode.into()));
                 self.save_settings()
             }
+            FormMessage::Crossfade(on) => {
+                self.settings.playback.crossfade = on;
+                self.apply_crossfade()
+            }
+            FormMessage::CrossfadeSeconds(seconds) => {
+                // Applied once the slider is let go.
+                self.settings.playback.crossfade_seconds = seconds;
+                Task::none()
+            }
+            FormMessage::CrossfadeCommit => self.apply_crossfade(),
             FormMessage::Bitrate(bitrate) => {
                 self.settings.playback.max_bitrate_kbps = bitrate.0;
                 self.send(PlayerCommand::SetStreamOptions(self.stream_options()));
@@ -1743,11 +1753,19 @@ impl App {
         }
     }
 
+    fn apply_crossfade(&mut self) -> Task<Message> {
+        self.send(PlayerCommand::SetCrossfade(
+            self.settings.playback.crossfade(),
+        ));
+        self.save_settings()
+    }
+
     fn player_config(&self) -> PlayerConfig {
         PlayerConfig {
             stream: self.stream_options(),
             volume: self.settings.playback.volume,
             replay_gain: self.settings.playback.replay_gain.into(),
+            crossfade: self.settings.playback.crossfade(),
             scrobble: self.settings.playback.scrobble,
             auto_dj: self.settings.auto_dj.clone(),
         }

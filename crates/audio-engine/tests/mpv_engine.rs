@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use audio_engine::{EngineEvent, MediaSource, MpvEngine, MpvOptions, PlaybackEngine};
+use audio_engine::{EngineEvent, MediaSource, MpvEngine, MpvOptions, PlaybackEngine, Transition};
 
 /// Write a mono 16-bit sine wave WAV and return its path.
 fn sine_wav(name: &str, seconds: f32) -> PathBuf {
@@ -75,7 +75,9 @@ fn plays_then_advances_gaplessly_then_ends() {
     let events = engine.events();
 
     engine.load(&source(&first), false).unwrap();
-    engine.set_next(Some(&source(&second))).unwrap();
+    engine
+        .set_next(Some(&source(&second)), Transition::Gapless)
+        .unwrap();
 
     let seen = collect_until(&events, Duration::from_secs(10), |e| {
         *e == EngineEvent::Ended
@@ -149,5 +151,200 @@ fn pause_and_seek_are_reported() {
     assert!(
         seen.contains(&EngineEvent::Paused(false)),
         "events: {seen:?}"
+    );
+}
+
+const FADE: Transition = Transition::Crossfade(Duration::from_millis(600));
+
+/// The events that say where playback is, without positions and the like.
+fn milestones(events: &[EngineEvent]) -> Vec<&EngineEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                EngineEvent::Started
+                    | EngineEvent::AdvancedToNext
+                    | EngineEvent::Ended
+                    | EngineEvent::Error(_)
+            )
+        })
+        .collect()
+}
+
+/// Play `first`, crossfading into `second`, and return once the fade has begun.
+fn into_a_fade(engine: &MpvEngine, first: &std::path::Path, second: &std::path::Path) {
+    let events = engine.events();
+    engine.load(&source(first), false).unwrap();
+    engine.set_next(Some(&source(second)), FADE).unwrap();
+    let seen = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::AdvancedToNext
+    });
+    assert_eq!(
+        milestones(&seen),
+        [&EngineEvent::Started, &EngineEvent::AdvancedToNext],
+        "events: {seen:?}"
+    );
+}
+
+#[test]
+fn crossfaded_songs_overlap() {
+    let songs = ["fade-1.wav", "fade-2.wav", "fade-3.wav", "fade-4.wav"]
+        .map(|name| source(&sine_wav(name, 1.5)));
+    let engine = engine();
+    let events = engine.events();
+    let advanced = |e: &EngineEvent| *e == EngineEvent::AdvancedToNext;
+
+    engine.load(&songs[0], false).unwrap();
+    engine.set_next(Some(&songs[1]), FADE).unwrap();
+    collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Started
+    });
+    let start = std::time::Instant::now();
+    collect_until(&events, Duration::from_secs(10), advanced);
+    // Set while the first song is still fading out, so both players are busy.
+    engine.set_next(Some(&songs[2]), FADE).unwrap();
+    let second = collect_until(&events, Duration::from_secs(10), advanced);
+    engine
+        .set_next(Some(&songs[3]), Transition::Gapless)
+        .unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+
+    // Six seconds of music with two overlaps of 0.6 s. The last two songs don't overlap.
+    let took = start.elapsed().as_secs_f32();
+    assert!((4.4..5.4).contains(&took), "took {took} s");
+    // The new song counts from its beginning, and reports how long it is.
+    let position = second.iter().find_map(|e| match e {
+        EngineEvent::Position(position) => Some(*position),
+        _ => None,
+    });
+    assert!(position.unwrap() < Duration::from_millis(500), "{second:?}");
+    assert!(
+        second.iter().any(|e| matches!(e, EngineEvent::Duration(_))),
+        "{second:?}"
+    );
+    assert_eq!(
+        milestones(&rest),
+        [&EngineEvent::AdvancedToNext, &EngineEvent::Ended]
+    );
+}
+
+#[test]
+fn pausing_holds_a_fade() {
+    let (first, second) = (sine_wav("hold-1.wav", 1.2), sine_wav("hold-2.wav", 1.2));
+    let engine = engine();
+    let events = engine.events();
+    into_a_fade(&engine, &first, &second);
+
+    engine.set_paused(true).unwrap();
+    let paused = collect_until(&events, Duration::from_millis(900), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert!(milestones(&paused).is_empty(), "went on: {paused:?}");
+    assert!(paused.contains(&EngineEvent::Paused(true)), "{paused:?}");
+
+    engine.set_paused(false).unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert_eq!(milestones(&rest), [&EngineEvent::Ended]);
+}
+
+#[test]
+fn seeking_or_skipping_ends_a_fade() {
+    let (first, second) = (sine_wav("cut-1.wav", 1.2), sine_wav("cut-2.wav", 2.0));
+    let third = sine_wav("cut-3.wav", 0.8);
+    let engine = engine();
+    let events = engine.events();
+
+    into_a_fade(&engine, &first, &second);
+    engine.seek(Duration::from_millis(1500)).unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert_eq!(milestones(&rest), [&EngineEvent::Ended]);
+
+    into_a_fade(&engine, &first, &second);
+    engine.load(&source(&third), false).unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert_eq!(
+        milestones(&rest),
+        [&EngineEvent::Started, &EngineEvent::Ended]
+    );
+
+    into_a_fade(&engine, &first, &second);
+    engine.stop().unwrap();
+    let rest = collect_until(&events, Duration::from_millis(900), |_| false);
+    assert!(milestones(&rest).is_empty(), "{rest:?}");
+}
+
+#[test]
+fn seeking_into_the_fade_shortens_it() {
+    let (first, second) = (sine_wav("late-1.wav", 3.0), sine_wav("late-2.wav", 0.8));
+    let engine = engine();
+    let events = engine.events();
+    engine.load(&source(&first), false).unwrap();
+    engine.set_next(Some(&source(&second)), FADE).unwrap();
+    collect_until(
+        &events,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::Position(p) if *p > Duration::from_millis(100)),
+    );
+
+    engine.seek(Duration::from_millis(2800)).unwrap();
+    let start = std::time::Instant::now();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert_eq!(
+        milestones(&rest),
+        [&EngineEvent::AdvancedToNext, &EngineEvent::Ended]
+    );
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn an_unplayable_song_does_not_stop_the_music() {
+    let (first, last) = (sine_wav("bad-1.wav", 1.2), sine_wav("bad-3.wav", 0.8));
+    let missing = first.with_file_name("not-there.wav");
+    let engine = engine();
+    let events = engine.events();
+    engine.load(&source(&first), false).unwrap();
+    engine.set_next(Some(&source(&missing)), FADE).unwrap();
+    let seen = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::AdvancedToNext
+    });
+    assert_eq!(
+        milestones(&seen),
+        [&EngineEvent::Started, &EngineEvent::AdvancedToNext]
+    );
+
+    // What the player does then: preload the song after it.
+    engine.set_next(Some(&source(&last)), FADE).unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    let rest = milestones(&rest);
+    assert_eq!(rest.len(), 3, "{rest:?}");
+    assert!(rest.iter().any(|e| matches!(e, EngineEvent::Error(_))));
+    assert!(rest.contains(&&EngineEvent::AdvancedToNext));
+    assert_eq!(rest.last(), Some(&&EngineEvent::Ended));
+}
+
+#[test]
+fn an_unplayable_song_is_reported() {
+    let missing = sine_wav("missing-1.wav", 0.1).with_file_name("not-there-either.wav");
+    let engine = engine();
+    engine.load(&source(&missing), false).unwrap();
+    let seen = collect_until(&engine.events(), Duration::from_secs(10), |e| {
+        matches!(e, EngineEvent::Error(_))
+    });
+    assert!(
+        matches!(seen.last(), Some(EngineEvent::Error(_))),
+        "{seen:?}"
     );
 }

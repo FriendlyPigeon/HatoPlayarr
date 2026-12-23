@@ -3,7 +3,7 @@
 use std::fmt;
 
 use iced::widget::{
-    Space, button, checkbox, column, container, pick_list, row, text, text_input, toggler,
+    Space, button, checkbox, column, container, pick_list, row, slider, text, text_input, toggler,
 };
 use iced::{Alignment, Element, Fill};
 use music_core::{AcquisitionOptions, NamedOption};
@@ -11,7 +11,7 @@ use player::{AutoDjMode, AutoDjStrategy};
 
 use crate::app::Message;
 use crate::router::PageId;
-use crate::settings::{ReplayGain, Settings};
+use crate::settings::{PlaybackSettings, ReplayGain, Settings};
 use crate::theme;
 use crate::widgets::{self, page_scroll};
 
@@ -63,6 +63,9 @@ pub enum FormMessage {
     Password(String),
     Connect,
     ReplayGain(ReplayGain),
+    Crossfade(bool),
+    CrossfadeSeconds(u32),
+    CrossfadeCommit,
     Bitrate(Bitrate),
     Scrobble(bool),
     AutoDj(bool),
@@ -185,6 +188,27 @@ pub fn view<'a>(
     );
 
     let playback = &settings.playback;
+    let crossfade_length = playback.crossfade.then(|| {
+        setting(
+            "Crossfade length",
+            row![
+                slider(
+                    PlaybackSettings::CROSSFADE_SECONDS,
+                    playback.crossfade_seconds,
+                    |v| Message::Settings(FormMessage::CrossfadeSeconds(v))
+                )
+                .on_release(Message::Settings(FormMessage::CrossfadeCommit))
+                .width(180)
+                .style(theme::seek_slider),
+                text(format!("{} s", playback.crossfade_seconds))
+                    .width(36)
+                    .align_x(Alignment::End)
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        )
+    });
     let playback_card = card(
         "Playback",
         "",
@@ -198,6 +222,19 @@ pub fn view<'a>(
                 )
                 .into()
             ),
+            column![
+                setting(
+                    "Crossfade between songs",
+                    toggler(playback.crossfade)
+                        .on_toggle(|v| Message::Settings(FormMessage::Crossfade(v)))
+                        .into()
+                ),
+                text("Albums played in order still go from song to song without a fade.")
+                    .size(13)
+                    .color(theme::MUTED),
+            ]
+            .spacing(4),
+            crossfade_length,
             setting(
                 "Streaming quality",
                 pick_list(BITRATES, Some(Bitrate(playback.max_bitrate_kbps)), |v| {

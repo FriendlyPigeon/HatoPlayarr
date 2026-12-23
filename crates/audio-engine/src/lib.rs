@@ -2,13 +2,15 @@
 //! pure-Rust engine later).
 //!
 //! The engine holds at most two sources: the current one and a preloaded "next" one. When the
-//! current source ends, the engine moves to the next without a gap and reports
-//! [`EngineEvent::AdvancedToNext`]; the owner then preloads the following track.
+//! current source ends, the engine moves to the next, without a gap or over a crossfade, and
+//! reports [`EngineEvent::AdvancedToNext`]; the owner then preloads the following track.
 
 use std::time::Duration;
 
 pub use music_core::MediaSource;
 
+#[cfg(feature = "mpv")]
+mod fade;
 pub mod fake;
 #[cfg(feature = "mpv")]
 mod mpv;
@@ -31,7 +33,7 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 pub enum EngineEvent {
     /// The source passed to [`PlaybackEngine::load`] started playing.
     Started,
-    /// The current source ended and the preloaded next source took over, gaplessly.
+    /// The preloaded next source took over: the current one ended, or began to fade into it.
     AdvancedToNext,
     /// Playback position, a few times per second while playing.
     Position(Duration),
@@ -54,14 +56,25 @@ pub enum ReplayGainMode {
     Album,
 }
 
+/// How the engine gets from the current source to the next one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Transition {
+    #[default]
+    Gapless,
+    /// The next source fades in over the last moments of the current one.
+    Crossfade(Duration),
+}
+
 /// An audio backend.
 pub trait PlaybackEngine: Send + Sync {
     /// Replace everything and start (or prepare, if `paused`) this source.
     fn load(&self, source: &MediaSource, paused: bool) -> Result<()>;
-    /// Preload what plays after the current source (`None` clears it).
-    fn set_next(&self, source: Option<&MediaSource>) -> Result<()>;
+    /// Preload what plays after the current source (`None` clears it). `transition` only applies
+    /// when the current source ends by itself.
+    fn set_next(&self, source: Option<&MediaSource>, transition: Transition) -> Result<()>;
     fn set_paused(&self, paused: bool) -> Result<()>;
     fn stop(&self) -> Result<()>;
+    /// Seek in the current source. Ends a crossfade.
     fn seek(&self, position: Duration) -> Result<()>;
     /// 0.0 to 1.0, perceptual.
     fn set_volume(&self, volume: f32) -> Result<()>;

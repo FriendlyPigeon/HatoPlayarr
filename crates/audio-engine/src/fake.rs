@@ -3,12 +3,12 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::{EngineEvent, MediaSource, PlaybackEngine, ReplayGainMode, Result};
+use crate::{EngineEvent, MediaSource, PlaybackEngine, ReplayGainMode, Result, Transition};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FakeCall {
     Load { url: String, paused: bool },
-    SetNext(Option<String>),
+    SetNext(Option<String>, Transition),
     SetPaused(bool),
     Stop,
     Seek(Duration),
@@ -66,8 +66,11 @@ impl PlaybackEngine for FakeEngine {
         })
     }
 
-    fn set_next(&self, source: Option<&MediaSource>) -> Result<()> {
-        self.record(FakeCall::SetNext(source.map(|s| s.url.to_string())))
+    fn set_next(&self, source: Option<&MediaSource>, transition: Transition) -> Result<()> {
+        self.record(FakeCall::SetNext(
+            source.map(|s| s.url.to_string()),
+            transition,
+        ))
     }
 
     fn set_paused(&self, paused: bool) -> Result<()> {

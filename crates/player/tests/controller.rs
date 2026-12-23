@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use audio_engine::EngineEvent;
 use audio_engine::fake::{FakeCall, FakeEngine};
+use audio_engine::{EngineEvent, Transition};
 use music_core::memory::MemoryLibrary;
 use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
@@ -64,8 +64,8 @@ fn loads_and_preloads(calls: &[FakeCall]) -> Vec<String> {
         .iter()
         .filter_map(|call| match call {
             FakeCall::Load { url, .. } => Some(format!("load {}", url.rsplit('/').next()?)),
-            FakeCall::SetNext(Some(url)) => Some(format!("next {}", url.rsplit('/').next()?)),
-            FakeCall::SetNext(None) => Some("next -".into()),
+            FakeCall::SetNext(Some(url), _) => Some(format!("next {}", url.rsplit('/').next()?)),
+            FakeCall::SetNext(None, _) => Some("next -".into()),
             _ => None,
         })
         .collect()
@@ -521,4 +521,70 @@ async fn auto_dj_tops_up_while_an_album_is_waiting() {
         "still ahead of what was added"
     );
     assert_eq!(items[2].origin, Origin::AutoDj);
+}
+
+/// The songs preloaded, and how the engine is to get to them.
+fn transitions(calls: &[FakeCall]) -> Vec<(String, Transition)> {
+    calls
+        .iter()
+        .filter_map(|call| match call {
+            FakeCall::SetNext(Some(url), transition) => {
+                Some((url.rsplit('/').next()?.to_owned(), *transition))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn crossfade_is_for_songs_from_different_albums() {
+    let fade = Transition::Crossfade(Duration::from_secs(5));
+    let h = harness(
+        MemoryLibrary::generate(1, 2, 2, &["Rock"]),
+        PlayerConfig {
+            crossfade: Some(Duration::from_secs(5)),
+            ..PlayerConfig::default()
+        },
+    );
+    h.player.send(PlayerCommand::PlayNow {
+        songs: album(&h.library),
+        start: 0,
+    });
+    until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    h.engine.emit(EngineEvent::AdvancedToNext);
+    until(&h.player, |s| s.queue.current_index() == Some(1)).await;
+    assert_eq!(
+        transitions(&h.engine.take_calls()),
+        [
+            ("so1.1.2".to_owned(), Transition::Gapless),
+            ("so1.2.1".to_owned(), fade)
+        ]
+    );
+
+    // Turning it off and on applies to the song that's playing.
+    h.player.send(PlayerCommand::SetCrossfade(None));
+    h.player
+        .send(PlayerCommand::SetCrossfade(Some(Duration::from_secs(5))));
+    // The same again changes nothing, and neither do edits further down the queue.
+    h.player
+        .send(PlayerCommand::SetCrossfade(Some(Duration::from_secs(5))));
+    h.player
+        .send(PlayerCommand::AddLast(h.library.songs[..1].to_vec()));
+    until(&h.player, |s| s.queue.len() == 5).await;
+    assert_eq!(
+        transitions(&h.engine.take_calls()),
+        [
+            ("so1.2.1".to_owned(), Transition::Gapless),
+            ("so1.2.1".to_owned(), fade)
+        ]
+    );
+
+    // Editing the queue changes what comes next, and with it how to get there.
+    let next = h.player.snapshot().queue.items()[2].uid;
+    h.player.send(PlayerCommand::Remove(vec![next]));
+    until(&h.player, |s| s.queue.len() == 4).await;
+    assert_eq!(
+        transitions(&h.engine.take_calls()),
+        [("so1.2.2".to_owned(), fade)]
+    );
 }

@@ -2,6 +2,7 @@
 //! permissions, so `settings.toml` can be shared or committed to dotfiles safely.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use audio_engine::ReplayGainMode;
@@ -104,6 +105,9 @@ impl From<ReplayGain> for ReplayGainMode {
 pub struct PlaybackSettings {
     pub volume: f32,
     pub replay_gain: ReplayGain,
+    /// Fade songs into each other, except where an album goes on.
+    pub crossfade: bool,
+    pub crossfade_seconds: u32,
     /// Ask the server to transcode down to this bitrate; `None` streams originals.
     pub max_bitrate_kbps: Option<u32>,
     pub scrobble: bool,
@@ -111,11 +115,24 @@ pub struct PlaybackSettings {
     pub audio_device: Option<String>,
 }
 
+impl PlaybackSettings {
+    pub const CROSSFADE_SECONDS: std::ops::RangeInclusive<u32> = 1..=12;
+
+    /// How long songs fade into each other, if they do.
+    pub fn crossfade(&self) -> Option<Duration> {
+        let (shortest, longest) = Self::CROSSFADE_SECONDS.into_inner();
+        self.crossfade
+            .then(|| Duration::from_secs(self.crossfade_seconds.clamp(shortest, longest).into()))
+    }
+}
+
 impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
             volume: 0.8,
             replay_gain: ReplayGain::Off,
+            crossfade: false,
+            crossfade_seconds: 5,
             max_bitrate_kbps: None,
             scrobble: true,
             audio_device: None,
@@ -287,6 +304,22 @@ mod tests {
         assert_eq!(read(&new), "mine");
         assert_eq!(read(&old), "stale");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn crossfade_is_off_until_turned_on() {
+        // A file from before there was a crossfade.
+        let old: Settings = toml::from_str("[playback]\nvolume = 0.35\n").unwrap();
+        assert_eq!(old.playback.volume, 0.35);
+        assert_eq!(old.playback.crossfade(), None);
+
+        let edited = |seconds| PlaybackSettings {
+            crossfade: true,
+            crossfade_seconds: seconds,
+            ..PlaybackSettings::default()
+        };
+        let fade = |seconds| edited(seconds).crossfade().map(|length| length.as_secs());
+        assert_eq!([fade(0), fade(5), fade(99)], [Some(1), Some(5), Some(12)]);
     }
 
     #[test]

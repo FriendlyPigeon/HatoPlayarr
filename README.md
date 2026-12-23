@@ -10,7 +10,7 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 ## Features
 
 - **Your library:** albums, artists, songs, favorites and playlists from Navidrome, with
-  gapless playback, ReplayGain and scrobbling.
+  gapless playback, optional crossfade, ReplayGain and scrobbling.
 - **Queue albums you don't have yet:** artist pages and search also show what's missing from
   your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
   the queue, showing its progress, until its songs arrive.
