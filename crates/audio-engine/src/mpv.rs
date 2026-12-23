@@ -65,6 +65,11 @@ const OBS_PAUSE: u64 = 4;
 const OBS_CACHE_PAUSE: u64 = 5;
 const OBS_IDLE: u64 = 6;
 
+/// Loud songs peak a few dB above full scale once they are decoded and converted to the sound
+/// card's sample rate. Windows squashes anything above it, which distorts, so everything is
+/// turned down a little to leave room for those peaks.
+const WINDOWS_HEADROOM_DB: f64 = -4.0;
+
 fn mpv_err(context: &str) -> impl Fn(libmpv2::Error) -> EngineError + '_ {
     move |e| EngineError::Command(format!("{context}: {e}"))
 }
@@ -95,6 +100,9 @@ impl MpvEngine {
             init.set_option("demuxer-max-bytes", "64MiB")?;
             init.set_option("replaygain", replay_gain_value(options.replay_gain))?;
             init.set_option("volume", f64::from(options.volume.clamp(0.0, 1.0) * 100.0))?;
+            if cfg!(windows) {
+                init.set_option("volume-gain", WINDOWS_HEADROOM_DB)?;
+            }
             if let Some(device) = &options.audio_device {
                 init.set_option("audio-device", device.as_str())?;
             }
