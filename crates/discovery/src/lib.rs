@@ -631,6 +631,7 @@ mod tests {
         ImportedItem {
             id: date.into(),
             artist_name: None,
+            artist_mbid: None,
             album_title: None,
             album_mbid: None,
             date: date.into(),

@@ -288,7 +288,14 @@ pub fn view<'a>(
     if !state.top_songs.is_empty() {
         let mut songs = column![widgets::section_title("Top songs")].spacing(2);
         for (i, song) in state.top_songs.iter().enumerate() {
-            songs = songs.push(song_row(images, id, i, song, playing == Some(&song.id)));
+            songs = songs.push(song_row(
+                images,
+                id,
+                i,
+                song,
+                playing == Some(&song.id),
+                Some(&state.id),
+            ));
         }
         content = content.push(songs);
     }
@@ -300,11 +307,12 @@ pub fn view<'a>(
                 content = content.push(
                     column![
                         widgets::section_title(title),
-                        card_wrap(
-                            group
-                                .into_iter()
-                                .map(|album| album_card(images, album, CARD_SIZE))
-                        )
+                        card_wrap(group.into_iter().map(|album| album_card(
+                            images,
+                            album,
+                            CARD_SIZE,
+                            Some(&state.id)
+                        )))
                     ]
                     .spacing(14),
                 );

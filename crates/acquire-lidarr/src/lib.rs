@@ -619,6 +619,7 @@ fn download_item(records: &[wire::QueueItem]) -> DownloadItem {
             .to_string(),
         title: item.title.clone().unwrap_or_default(),
         artist_name: item.artist.as_ref().map(|a| a.artist_name.clone()),
+        artist_mbid: item.artist.as_ref().and_then(wire::Artist::mbid),
         albums: records
             .iter()
             .filter_map(|record| record.album.as_ref())
@@ -638,6 +639,7 @@ fn download_item(records: &[wire::QueueItem]) -> DownloadItem {
 fn imported_item(item: wire::HistoryItem) -> ImportedItem {
     ImportedItem {
         id: item.id.to_string(),
+        artist_mbid: item.artist.as_ref().and_then(wire::Artist::mbid),
         artist_name: item.artist.map(|a| a.artist_name),
         album_title: item.album.as_ref().map(|a| a.title.clone()),
         album_mbid: item.album.map(|a| Mbid::new(a.foreign_album_id)),
@@ -657,6 +659,7 @@ fn failed_item(item: wire::HistoryItem) -> FailedItem {
         .filter(|m| !m.is_empty() && m != FAILED_WITHOUT_REASON);
     FailedItem {
         id: item.id.to_string(),
+        artist_mbid: item.artist.as_ref().and_then(wire::Artist::mbid),
         artist_name: item.artist.map(|a| a.artist_name),
         // Without the album, the release's name says what it was.
         album_title: item

@@ -12,7 +12,7 @@ use crate::menu::Target;
 use crate::router::Page;
 use crate::source::SongSource;
 use crate::theme;
-use crate::widgets::{self, artist_links, cover, page_scroll};
+use crate::widgets::{self, Ink, artist_line, artist_links, cover, credits, page_scroll};
 
 const COVER_SIZE: f32 = 220.0;
 pub const TRACK_ROW_HEIGHT: f32 = 48.0;
@@ -125,7 +125,7 @@ pub fn view<'a>(
                 .cover_art
                 .as_ref()
                 .map(|id| ImageKey::cover(id, images::LARGE)),
-            artists: artist_links(&album.artists, 15.0),
+            artists: artist_links(credits(&album.artists, None), 15.0, Ink::Bright).into(),
             facts,
             status: None,
             actions: Some(actions.into()),
@@ -255,7 +255,12 @@ pub fn track_row<'a>(
             .any(|(artist, name)| artist.name != *name);
     let mut title = column![widgets::line(&song.title, 14.0)].spacing(2);
     if differs && !song.artists.is_empty() {
-        title = title.push(widgets::muted_line(song.artist_line(), 12.0));
+        title = title.push(artist_line(
+            credits(&song.artists, None),
+            None,
+            12.0,
+            Ink::Muted,
+        ));
     }
     let duration = song.duration.map_or(String::new(), format::clock);
 

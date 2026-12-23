@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 
+use music_core::Mbid;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -43,6 +44,10 @@ pub struct Artist {
 }
 
 impl Artist {
+    pub fn mbid(&self) -> Option<Mbid> {
+        (!self.foreign_artist_id.is_empty()).then(|| Mbid::new(self.foreign_artist_id.clone()))
+    }
+
     pub fn tracked_id(&self) -> Option<i64> {
         self.id.filter(|id| *id > 0)
     }

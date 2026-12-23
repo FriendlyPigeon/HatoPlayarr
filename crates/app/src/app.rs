@@ -1007,7 +1007,13 @@ impl App {
                         manage: lidarr.provider.capabilities().manage_downloads,
                         web_url: lidarr.provider.web_url_for_downloads(),
                     });
-                    activity::view(page, state, &self.downloads, provider)
+                    activity::view(
+                        page,
+                        state,
+                        &self.downloads,
+                        provider,
+                        &self.library_artists,
+                    )
                 }
             },
         };
@@ -3952,6 +3958,7 @@ mod tests {
         let failed = |album: &str, message: &str, by_user| FailedItem {
             id: album.into(),
             artist_name: None,
+            artist_mbid: None,
             album_title: Some(album.into()),
             album_mbid: None,
             date: "2026-01-01T00:00:00Z".into(),

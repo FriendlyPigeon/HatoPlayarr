@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, column, container, responsive, row, scrollable, slider, text, text_input,
+    Space, button, column, container, responsive, rich_text, row, scrollable, slider, span, text,
+    text_input,
 };
 use iced::{Alignment, Element, Fill, Length, Size};
 use music_core::LibraryItemId;
@@ -19,11 +20,12 @@ use crate::lyrics;
 use crate::menu::Target;
 use crate::reorder::{self, ListId};
 use crate::router::Route;
+use crate::screens::lidarr::{artist_route, credit};
 use crate::screens::settings::FormMessage;
 use crate::suggestions::Status;
 use crate::theme;
 use crate::waiting;
-use crate::widgets::{self, artist_links, cover, icon_button};
+use crate::widgets::{self, Ink, artist_line, cover, credits, icon_button};
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
 pub const QUEUE_WIDTH: f32 = 360.0;
@@ -182,7 +184,11 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
                         .map(|id| ImageKey::cover(id, images::TINY)),
                     56.0
                 ),
-                column![title, artist_links(&song.artists, 12.0)].spacing(4),
+                column![
+                    title,
+                    artist_line(credits(&song.artists, None), None, 12.0, Ink::Bright)
+                ]
+                .spacing(4),
                 widgets::heart_button(
                     LibraryItemId::Song(song.id.clone()),
                     app.is_starred(&LibraryItemId::Song(song.id.clone()), song.starred),
@@ -502,20 +508,17 @@ fn queue_list(app: &App) -> Element<'_, Message> {
                 }
             };
 
-            let mut details = column![
-                widgets::line(&song.title, 13.0),
-                widgets::muted_line(song.artist_line(), 12.0),
+            let title = if played {
+                widgets::muted_line(&song.title, 13.0)
+            } else {
+                widgets::line(&song.title, 13.0)
+            };
+            let details = column![
+                title,
+                artist_line(credits(&song.artists, None), None, 12.0, Ink::Muted),
             ]
             .spacing(2)
             .width(Fill);
-            if played {
-                details = column![
-                    widgets::muted_line(&song.title, 13.0),
-                    widgets::muted_line(song.artist_line(), 12.0),
-                ]
-                .spacing(2)
-                .width(Fill);
-            }
             let mut line = row![
                 cover(
                     &app.images,
@@ -611,7 +614,12 @@ fn waiting_row<'a>(
         .clip(true)
         .into()
     } else {
-        widgets::faint_line(&album.artist, 12.0)
+        let artist = credit(
+            &app.library_artists,
+            &album.artist,
+            album.artist_mbid.as_ref(),
+        );
+        artist_line(vec![artist], None, 12.0, Ink::Faint)
     };
     let cover_url = app.waiting.cover_url(&album.mbid);
     let line = row![
@@ -696,15 +704,25 @@ fn suggestions(app: &App) -> Element<'_, Message> {
             .into();
     }
     let connected = app.lidarr.is_some();
-    let caption = if connected {
-        format!("Similar to {artist} and not in your library.")
-    } else {
-        format!(
-            "Similar to {artist} and not in your library. Connect Lidarr in Settings to add them."
-        )
-    };
-    let mut list =
-        column![container(text(caption).size(12).color(theme::MUTED)).padding([4, 12])].spacing(2);
+    let page = open
+        .mbid
+        .as_ref()
+        .map(|mbid| artist_route(&app.library_artists, mbid, artist));
+    let caption = rich_text![
+        span("Similar to "),
+        span(artist)
+            .color_maybe(page.is_some().then_some(theme::TEXT))
+            .link_maybe(page),
+        span(if connected {
+            " and not in your library."
+        } else {
+            " and not in your library. Connect Lidarr in Settings to add them."
+        }),
+    ]
+    .size(12)
+    .color(theme::MUTED)
+    .on_link_click(Message::Navigate);
+    let mut list = column![container(caption).padding([4, 12])].spacing(2);
     for artist in missing {
         let mut entry = row![
             button(

@@ -1,5 +1,6 @@
 //! Acquisition activity: what's downloading, and what was imported or failed recently.
 
+use discovery::LibraryArtists;
 use iced::widget::{Space, column, container, progress_bar, row, text};
 use iced::{Alignment, Color, Element, Fill};
 use music_core::{DownloadItem, DownloadState, FailedItem, ImportedItem};
@@ -11,7 +12,7 @@ use crate::icons::{Icon, tinted};
 use crate::router::Page;
 use crate::screens::lidarr;
 use crate::theme;
-use crate::widgets::{self, line, muted_line, page_scroll};
+use crate::widgets::{self, Ink, artist_line, line, muted_line, page_scroll};
 
 /// How many past downloads to list.
 const RECENT: usize = 30;
@@ -98,6 +99,7 @@ pub fn view<'a>(
     state: &'a State,
     downloads: &'a Downloads,
     provider: Option<Provider>,
+    library: &LibraryArtists,
 ) -> Element<'a, Message> {
     let Some(provider) = provider else {
         return widgets::empty("Connect Lidarr in Settings to see downloads and imports.");
@@ -130,7 +132,7 @@ pub fn view<'a>(
         Some([]) => queue = queue.push(text("Nothing is downloading.").color(theme::MUTED)),
         Some(items) => {
             for item in items {
-                queue = queue.push(download_row(item, provider.manage));
+                queue = queue.push(download_row(item, provider.manage, library));
             }
         }
     }
@@ -144,7 +146,7 @@ pub fn view<'a>(
         }
         Some(items) => {
             for item in items {
-                recent = recent.push(recent_row(item));
+                recent = recent.push(recent_row(item, library));
             }
         }
     }
@@ -153,14 +155,18 @@ pub fn view<'a>(
     page_scroll(page.id, content.push(Space::new().height(24)).width(Fill))
 }
 
-fn download_row(item: &DownloadItem, manage: bool) -> Element<'_, Message> {
+fn download_row<'a>(
+    item: &'a DownloadItem,
+    manage: bool,
+    library: &LibraryArtists,
+) -> Element<'a, Message> {
     let (state, color) = state_label(item);
     let mut status = row![text(state).size(12).color(color)].spacing(4);
     if let Some(left) = time_left(item) {
         status = status.push(muted_line(format!("· {left}"), 12.0));
     }
     let mut head = row![
-        line(downloads::name(item), 14.0),
+        download_name(item, library),
         text(format!("{:.0}%", item.progress * 100.0))
             .size(13)
             .color(theme::MUTED)
@@ -212,6 +218,24 @@ fn download_row(item: &DownloadItem, manage: bool) -> Element<'_, Message> {
         .into()
 }
 
+/// "Album — Artist", or just the release's name when Lidarr doesn't know the album.
+fn download_name<'a>(item: &'a DownloadItem, library: &LibraryArtists) -> Element<'a, Message> {
+    let album = downloads::album_line(item);
+    match &item.artist_name {
+        Some(artist) if !item.albums.is_empty() => {
+            let artist = lidarr::credit(library, artist, item.artist_mbid.as_ref());
+            let album = text(format!("{album} — "))
+                .size(14)
+                .wrapping(text::Wrapping::None);
+            row![album, artist_line(vec![artist], None, 14.0, Ink::Bright)]
+                .width(Fill)
+                .clip(true)
+                .into()
+        }
+        _ => line(album, 14.0),
+    }
+}
+
 /// What a download is doing, in plain words, and the color to say it in.
 fn state_label(item: &DownloadItem) -> (String, Color) {
     let color = match item.state {
@@ -233,25 +257,30 @@ fn time_left(item: &DownloadItem) -> Option<String> {
     }
 }
 
-fn recent_row(item: &Finished) -> Element<'_, Message> {
-    let (artist, album, date, color) = match item {
+fn recent_row<'a>(item: &'a Finished, library: &LibraryArtists) -> Element<'a, Message> {
+    let (artist, artist_mbid, album, date, color) = match item {
         Finished::Imported(item) => (
             &item.artist_name,
+            &item.artist_mbid,
             &item.album_title,
             &item.date,
             theme::SUCCESS,
         ),
         Finished::Failed(item) => (
             &item.artist_name,
+            &item.artist_mbid,
             &item.album_title,
             &item.date,
             theme::DANGER,
         ),
     };
     let title = album.as_deref().unwrap_or("Unknown album");
-    let mut details: Vec<String> = artist.iter().cloned().collect();
-    details.push(short_date(date));
-    let mut lines = column![line(title, 14.0), muted_line(details.join(" · "), 12.0)].spacing(2);
+    let artists = artist
+        .iter()
+        .map(|artist| lidarr::credit(library, artist, artist_mbid.as_ref()))
+        .collect();
+    let details = artist_line(artists, Some(short_date(date)), 12.0, Ink::Muted);
+    let mut lines = column![line(title, 14.0), details].spacing(2);
     if let Finished::Failed(item) = item {
         let reason = match &item.message {
             _ if item.by_user => "Blocked by hand".to_owned(),
@@ -294,6 +323,7 @@ mod tests {
             id: "1".into(),
             title: "Release".into(),
             artist_name: None,
+            artist_mbid: None,
             albums: Vec::new(),
             progress: 0.5,
             state: DownloadState::Downloading,
@@ -322,6 +352,7 @@ mod tests {
         let imported = |date: &str| ImportedItem {
             id: date.into(),
             artist_name: None,
+            artist_mbid: None,
             album_title: None,
             album_mbid: None,
             date: date.into(),
@@ -329,6 +360,7 @@ mod tests {
         let failed = FailedItem {
             id: "f".into(),
             artist_name: None,
+            artist_mbid: None,
             album_title: None,
             album_mbid: None,
             date: "2026-01-02T00:00:00Z".into(),

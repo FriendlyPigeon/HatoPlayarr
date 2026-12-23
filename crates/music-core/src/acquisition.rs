@@ -243,6 +243,7 @@ pub struct DownloadItem {
     /// The release's name.
     pub title: String,
     pub artist_name: Option<String>,
+    pub artist_mbid: Option<Mbid>,
     pub albums: Vec<DownloadAlbum>,
     /// 0.0 to 1.0.
     pub progress: f32,
@@ -271,6 +272,7 @@ impl DownloadItem {
 pub struct ImportedItem {
     pub id: String,
     pub artist_name: Option<String>,
+    pub artist_mbid: Option<Mbid>,
     pub album_title: Option<String>,
     pub album_mbid: Option<Mbid>,
     /// RFC 3339 timestamp from the provider.
@@ -282,6 +284,7 @@ pub struct ImportedItem {
 pub struct FailedItem {
     pub id: String,
     pub artist_name: Option<String>,
+    pub artist_mbid: Option<Mbid>,
     pub album_title: Option<String>,
     pub album_mbid: Option<Mbid>,
     /// RFC 3339 timestamp from the provider.
@@ -363,6 +366,7 @@ mod tests {
             id: "1".into(),
             title: "Release".into(),
             artist_name: None,
+            artist_mbid: None,
             albums: Vec::new(),
             progress: 0.0,
             state,

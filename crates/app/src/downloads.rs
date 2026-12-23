@@ -168,8 +168,8 @@ pub fn album_line(item: &DownloadItem) -> String {
     }
 }
 
-/// "Album — Artist".
-pub fn name(item: &DownloadItem) -> String {
+/// "Album — Artist", as the Activity page shows it, to sort by.
+fn name(item: &DownloadItem) -> String {
     match &item.artist_name {
         Some(artist) if !item.albums.is_empty() => format!("{} — {artist}", album_line(item)),
         _ => album_line(item),
@@ -232,6 +232,7 @@ mod tests {
             id: id.into(),
             title: format!("{album}.FLAC-GROUP"),
             artist_name: Some("Somebody".into()),
+            artist_mbid: None,
             albums: vec![DownloadAlbum {
                 title: album.into(),
                 mbid: Mbid::new(id),

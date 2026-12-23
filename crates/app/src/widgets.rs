@@ -4,11 +4,11 @@ use std::ops::Range;
 use std::time::Duration;
 
 use iced::widget::{
-    Space, button, column, container, hover, image, mouse_area, opaque, responsive, row,
+    Row, Space, button, column, container, hover, image, mouse_area, opaque, responsive, row,
     scrollable, sensor, stack, text, tooltip,
 };
-use iced::{Alignment, Element, Fill, Length, Size, mouse};
-use music_core::{Album, ArtistRef, LibraryItemId};
+use iced::{Alignment, Color, Element, Fill, Length, Size, mouse};
+use music_core::{Album, ArtistId, ArtistRef, LibraryItemId};
 
 use crate::app::{Message, PageMessage, Placement};
 use crate::icons::{Icon, icon, tinted};
@@ -176,7 +176,13 @@ pub fn faint_line<'a>(content: impl text::IntoFragment<'a>, size: f32) -> Elemen
     .into()
 }
 
-pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Element<'a, Message> {
+/// An album in a grid. `here` is the artist whose page it's on, if it's on one.
+pub fn album_card<'a>(
+    images: &'a Images,
+    album: &'a Album,
+    size: f32,
+    here: Option<&ArtistId>,
+) -> Element<'a, Message> {
     let art = cover(
         images,
         album
@@ -187,14 +193,16 @@ pub fn album_card<'a>(images: &'a Images, album: &'a Album, size: f32) -> Elemen
     );
     let play = play_buttons(|placement| Message::PlayAlbum(album.id.clone(), placement));
     let controls = art_controls(size, theme::RADIUS, play, None);
-    let subtitle = match album.year {
-        Some(year) => format!("{} · {year}", album.artist_line()),
-        None => album.artist_line(),
-    };
+    let subtitle = artist_line(
+        credits(&album.artists, here),
+        album.year.map(|year| year.to_string()),
+        12.0,
+        Ink::Muted,
+    );
     let card: Element<'a, Message> = button(
         column![
             hover(art, controls),
-            column![line(&album.name, 14.0), muted_line(subtitle, 12.0)].spacing(2)
+            column![line(&album.name, 14.0), subtitle].spacing(2)
         ]
         .spacing(8)
         .width(size),
@@ -498,24 +506,97 @@ pub fn page_scroll<'a>(
         .into()
 }
 
-/// "Artist A, Artist B" where each name links to its page.
-pub fn artist_links<'a>(artists: &'a [ArtistRef], size: f32) -> Element<'a, Message> {
-    let mut links = row![].align_y(Alignment::Center);
-    for (i, artist) in artists.iter().enumerate() {
-        if i > 0 {
-            links = links.push(text(", ").size(size).color(theme::MUTED));
+/// An artist's name, and their page if there's one to open.
+pub type Credit<'a> = (&'a str, Option<Route>);
+
+/// The artists of something in the library. `here` is the artist whose page they're shown on:
+/// a link to it would go nowhere.
+pub fn credits<'a>(artists: &'a [ArtistRef], here: Option<&ArtistId>) -> Vec<Credit<'a>> {
+    artists
+        .iter()
+        .map(|artist| {
+            let id = artist.id.as_ref().filter(|id| Some(*id) != here);
+            (artist.name.as_str(), id.cloned().map(Route::Artist))
+        })
+        .collect()
+}
+
+/// How strongly a line of artists stands out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    /// Names as bright as titles.
+    Bright,
+    Muted,
+    /// For something that isn't there yet.
+    Faint,
+}
+
+impl Ink {
+    /// The color of everything that isn't a link.
+    fn plain(self) -> Color {
+        match self {
+            Ink::Bright | Ink::Muted => theme::MUTED,
+            Ink::Faint => theme::FAINT,
         }
-        let label = text(&artist.name).size(size);
-        links = links.push(match &artist.id {
-            Some(id) => button(label)
+    }
+
+    fn link(self) -> fn(&iced::Theme, button::Status) -> button::Style {
+        match self {
+            Ink::Bright => theme::link,
+            Ink::Muted => theme::muted_link,
+            Ink::Faint => theme::faint_link,
+        }
+    }
+}
+
+/// "Artist A, Artist B" where each name links to its page.
+pub fn artist_links<'a>(artists: Vec<Credit<'a>>, size: f32, ink: Ink) -> Row<'a, Message> {
+    names(artists, size, ink, text::Wrapping::default())
+}
+
+/// [`artist_links`] on one line that never wraps, with `rest` (a year) after them. Works inside
+/// a card or a row that does something else when clicked: a name takes its own clicks.
+pub fn artist_line<'a>(
+    artists: Vec<Credit<'a>>,
+    rest: Option<String>,
+    size: f32,
+    ink: Ink,
+) -> Element<'a, Message> {
+    let separator = if artists.is_empty() { "" } else { " · " };
+    let mut line = names(artists, size, ink, text::Wrapping::None);
+    if let Some(rest) = rest {
+        line = line.push(
+            text(format!("{separator}{rest}"))
+                .size(size)
+                .color(ink.plain())
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    container(line).width(Fill).clip(true).into()
+}
+
+fn names<'a>(
+    artists: Vec<Credit<'a>>,
+    size: f32,
+    ink: Ink,
+    wrapping: text::Wrapping,
+) -> Row<'a, Message> {
+    let mut names = row![].align_y(Alignment::Center);
+    for (i, (name, page)) in artists.into_iter().enumerate() {
+        if i > 0 {
+            names = names.push(text(", ").size(size).color(ink.plain()).wrapping(wrapping));
+        }
+        let name = text(name).size(size).wrapping(wrapping);
+        names = names.push(match page {
+            Some(page) => button(name)
                 .padding(0)
-                .style(theme::link)
-                .on_press(Message::Navigate(Route::Artist(id.clone())))
+                .style(ink.link())
+                .on_press(Message::Navigate(page))
                 .into(),
-            None => Element::from(label.color(theme::MUTED)),
+            None => Element::from(name.color(ink.plain())),
         });
     }
-    links.into()
+    names
 }
 
 pub fn icon_button<'a>(
@@ -684,12 +765,14 @@ pub fn carousel<'a>(cards: impl IntoIterator<Item = Element<'a, Message>>) -> El
 pub const SONG_ROW_HEIGHT: f32 = 56.0;
 
 /// A song in a general list (songs page, search, top songs): cover, title, artists, album.
+/// `here` is the artist whose page it's on, if it's on one.
 pub fn song_row<'a>(
     images: &'a Images,
     page: PageId,
     index: usize,
     song: &'a music_core::Song,
     is_playing: bool,
+    here: Option<&ArtistId>,
 ) -> Element<'a, Message> {
     let number: Element<'a, Message> = if is_playing {
         tinted(Icon::Note, 16.0, Some(theme::ACCENT)).into()
@@ -717,7 +800,7 @@ pub fn song_row<'a>(
             ),
             column![
                 line(&song.title, 14.0),
-                muted_line(song.artist_line(), 12.0)
+                artist_line(credits(&song.artists, here), None, 12.0, Ink::Muted)
             ]
             .spacing(2)
             .width(Length::FillPortion(3)),
@@ -858,6 +941,34 @@ mod tests {
         assert!((used - 1000.0).abs() < 0.01);
         // Narrower than one card still gives one column.
         assert_eq!(GridMetrics::for_width(100.0).columns, 1);
+    }
+
+    #[test]
+    fn artists_link_to_their_pages() {
+        let artist = |id: Option<&str>, name: &str| ArtistRef {
+            id: id.map(ArtistId::from),
+            name: name.into(),
+            mbid: None,
+        };
+        let artists = [
+            artist(Some("a"), "First"),
+            artist(None, "Unknown"),
+            artist(Some("b"), "Second"),
+        ];
+        let page = |id: &str| Some(Route::Artist(ArtistId::from(id)));
+        assert_eq!(
+            credits(&artists, None),
+            [
+                ("First", page("a")),
+                ("Unknown", None),
+                ("Second", page("b"))
+            ]
+        );
+        // On First's own page, only the others lead somewhere.
+        assert_eq!(
+            credits(&artists, Some(&ArtistId::from("a"))),
+            [("First", None), ("Unknown", None), ("Second", page("b"))]
+        );
     }
 
     #[test]

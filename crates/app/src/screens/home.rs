@@ -62,7 +62,7 @@ pub fn view<'a>(page: &'a Page, state: &'a State, images: &'a Images) -> Element
             Some(Ok(albums)) => carousel(
                 albums
                     .iter()
-                    .map(|album| album_card(images, album, CARD_SIZE)),
+                    .map(|album| album_card(images, album, CARD_SIZE, None)),
             ),
         };
         any = true;

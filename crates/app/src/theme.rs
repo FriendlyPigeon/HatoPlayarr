@@ -10,7 +10,7 @@ pub const ACCENT: Color = Color::from_rgb(0.42, 0.55, 1.0);
 pub const BACKGROUND: Color = Color::from_rgb(0.071, 0.075, 0.086);
 const SURFACE: Color = Color::from_rgb(0.102, 0.106, 0.122);
 const SURFACE_RAISED: Color = Color::from_rgb(0.141, 0.149, 0.169);
-const TEXT: Color = Color::from_rgb(0.92, 0.93, 0.95);
+pub const TEXT: Color = Color::from_rgb(0.92, 0.93, 0.95);
 pub const MUTED: Color = Color::from_rgb(0.60, 0.62, 0.67);
 /// For what isn't there yet.
 pub const FAINT: Color = Color::from_rgb(0.42, 0.44, 0.49);
@@ -325,6 +325,17 @@ pub fn muted_link(_theme: &Theme, status: button::Status) -> button::Style {
         text_color: match status {
             button::Status::Hovered | button::Status::Pressed => TEXT,
             _ => MUTED,
+        },
+        ..link(_theme, status)
+    }
+}
+
+/// Like [`muted_link`], on a line about something that isn't there yet.
+pub fn faint_link(_theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        text_color: match status {
+            button::Status::Hovered | button::Status::Pressed => TEXT,
+            _ => FAINT,
         },
         ..link(_theme, status)
     }

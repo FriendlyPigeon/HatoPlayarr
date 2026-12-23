@@ -158,7 +158,7 @@ pub fn view<'a>(page: &'a Page, state: &'a State, images: &'a Images) -> Element
             state
                 .albums
                 .get(i)
-                .map(|album| album_card(images, album, size))
+                .map(|album| album_card(images, album, size, None))
         })
     };
     column![header, body].into()

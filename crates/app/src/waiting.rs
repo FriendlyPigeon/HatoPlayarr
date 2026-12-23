@@ -597,6 +597,7 @@ mod tests {
                 id: "1".into(),
                 title: "Release".into(),
                 artist_name: None,
+                artist_mbid: None,
                 albums: vec![DownloadAlbum {
                     title: "Album 1.1".into(),
                     mbid: mbid(),

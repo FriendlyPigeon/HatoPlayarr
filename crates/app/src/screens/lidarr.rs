@@ -19,7 +19,10 @@ use crate::menu::Target;
 use crate::router::Route;
 use crate::theme;
 use crate::waiting::{self, Waiting};
-use crate::widgets::{self, ArtButton, CARD_SIZE, card_wrap, cover, line, muted_line, portrait};
+use crate::widgets::{
+    self, ArtButton, CARD_SIZE, Credit, Ink, artist_line, card_wrap, cover, line, muted_line,
+    portrait,
+};
 
 /// What the acquisition views need from the app.
 #[derive(Clone, Copy)]
@@ -214,16 +217,18 @@ pub fn album_card<'a>(
     if let Some(year) = album.year {
         details.insert(0, year.to_string());
     }
-    if with_artist && !album.artist_name.is_empty() {
-        details.insert(0, album.artist_name.clone());
-    }
+    let artists = if with_artist {
+        album_credits(ctx, album)
+    } else {
+        Vec::new()
+    };
     let (status, color) = status(ctx, album);
     let card = button(
         column![
             art,
             column![
                 line(&album.title, 14.0),
-                muted_line(details.join(" · "), 12.0),
+                artist_line(artists, Some(details.join(" · ")), 12.0, Ink::Muted),
                 text(status).size(12).color(color),
             ]
             .spacing(2)
@@ -245,21 +250,16 @@ pub fn artist_route(library: &LibraryArtists, artist: &Mbid, name: &str) -> Rout
     }
 }
 
-/// The album's artist, linking to their page.
-pub fn artist_link<'a>(ctx: &Ctx<'a>, album: &'a RemoteAlbum, size: f32) -> Element<'a, Message> {
-    let name = text(&album.artist_name).size(size);
-    match &album.artist_mbid {
-        Some(artist) => button(name)
-            .padding(0)
-            .style(theme::link)
-            .on_press(Message::Navigate(artist_route(
-                ctx.library,
-                artist,
-                &album.artist_name,
-            )))
-            .into(),
-        None => name.color(theme::MUTED).into(),
-    }
+/// An artist by name, and their page if their MusicBrainz ID is known.
+pub fn credit<'a>(library: &LibraryArtists, name: &'a str, artist: Option<&Mbid>) -> Credit<'a> {
+    (name, artist.map(|mbid| artist_route(library, mbid, name)))
+}
+
+/// The album's artist, for a line of artists; nobody if their name isn't known.
+pub fn album_credits<'a>(ctx: &Ctx<'_>, album: &'a RemoteAlbum) -> Vec<Credit<'a>> {
+    let artist = credit(ctx.library, &album.artist_name, album.artist_mbid.as_ref());
+    let known = !album.artist_name.is_empty();
+    known.then_some(artist).into_iter().collect()
 }
 
 /// "Add to Lidarr" for an artist, reflecting pending/done state.

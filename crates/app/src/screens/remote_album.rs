@@ -159,7 +159,12 @@ pub fn view<'a>(
             place: Some(widgets::Place::Missing),
             title: &album.title,
             cover: cover_url.map(|url| ImageKey::url(url, images::LARGE)),
-            artists: lidarr::artist_link(ctx, album, 15.0),
+            artists: widgets::artist_links(
+                lidarr::album_credits(ctx, album),
+                15.0,
+                widgets::Ink::Bright,
+            )
+            .into(),
             facts: facts(album, state.songs()),
             status: Some(lidarr::long_status(ctx, album)),
             actions: actions(state, ctx, web_url),

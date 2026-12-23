@@ -442,7 +442,8 @@ fn two_downloads() -> Value {
         {
             "id": 31, "downloadId": "ABC", "title": "Somebody - Discography", "albumId": 12,
             "size": 100.0, "sizeleft": 60.0, "status": "downloading",
-            "album": { "title": "Second", "foreignAlbumId": "rg-2" }
+            "album": { "title": "Second", "foreignAlbumId": "rg-2" },
+            "artist": { "artistName": "Somebody", "foreignArtistId": "artist-1" }
         },
         { "id": 40, "downloadId": "DEF", "title": "Other", "albumId": 20, "status": "queued" },
         {
@@ -463,7 +464,9 @@ async fn a_release_with_several_albums_is_one_download() {
     let titles: Vec<_> = items[0].albums.iter().map(|a| a.title.as_str()).collect();
     assert_eq!(titles, ["Second", "First"]);
     assert_eq!(items[0].progress, 0.4);
+    assert_eq!(items[0].artist_mbid, Some(Mbid::new("artist-1")));
     assert_eq!(items[1].id, "40");
+    assert_eq!(items[1].artist_mbid, None);
 }
 
 #[tokio::test]
@@ -579,7 +582,7 @@ async fn recent_failures_say_why() {
               "sourceTitle": "Somebody.New.One",
               "data": { "message": "Encrypted download detected", "releaseGroup": null },
               "album": { "title": "New One", "foreignAlbumId": "rg-new" },
-              "artist": { "artistName": "Somebody" } }
+              "artist": { "artistName": "Somebody", "foreignArtistId": "artist-1" } }
         ]})))
         .mount(&server)
         .await;
@@ -597,6 +600,7 @@ async fn recent_failures_say_why() {
 
     let latest = lidarr.recent_failures(None).await.unwrap();
     assert_eq!(latest[0].album_title.as_deref(), Some("New One"));
+    assert_eq!(latest[0].artist_mbid, Some(Mbid::new("artist-1")));
     assert_eq!(
         latest[0].message.as_deref(),
         Some("Encrypted download detected")
@@ -623,7 +627,8 @@ async fn recent_imports_since_a_date() {
             { "id": 5, "date": "2026-01-02T10:00:00Z", "eventType": "downloadImported",
               "album": { "title": "Older", "foreignAlbumId": "rg-1" } },
             { "id": 6, "date": "2026-01-03T10:00:00Z", "eventType": "downloadImported",
-              "album": { "title": "Newer", "foreignAlbumId": "rg-2" } },
+              "album": { "title": "Newer", "foreignAlbumId": "rg-2" },
+              "artist": { "artistName": "Somebody", "foreignArtistId": "artist-1" } },
             { "id": 7, "date": "2026-01-03T11:00:00Z", "eventType": "grabbed" }
         ])))
         .mount(&server)
@@ -637,6 +642,8 @@ async fn recent_imports_since_a_date() {
         .filter_map(|i| i.album_title.as_deref())
         .collect();
     assert_eq!(titles, ["Newer", "Older"]);
+    let artists: Vec<_> = imports.iter().map(|i| i.artist_mbid.clone()).collect();
+    assert_eq!(artists, [Some(Mbid::new("artist-1")), None]);
 }
 
 #[tokio::test]

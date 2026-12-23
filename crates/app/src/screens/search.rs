@@ -75,6 +75,7 @@ pub fn view<'a>(
                 i,
                 song,
                 playing == Some(&song.id),
+                None,
             ));
         }
         content = content.push(songs);
@@ -101,7 +102,7 @@ pub fn view<'a>(
                     results
                         .albums
                         .iter()
-                        .map(|a| album_card(images, a, CARD_SIZE))
+                        .map(|a| album_card(images, a, CARD_SIZE, None))
                 )
             ]
             .spacing(14),

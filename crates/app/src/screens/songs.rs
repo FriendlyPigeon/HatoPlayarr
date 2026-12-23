@@ -160,7 +160,7 @@ pub fn view<'a>(
                 state
                     .songs
                     .get(i)
-                    .map(|song| song_row(images, id, i, song, playing == Some(&song.id)))
+                    .map(|song| song_row(images, id, i, song, playing == Some(&song.id), None))
             },
         )
     };
