@@ -675,7 +675,7 @@ impl LibraryProvider for NavidromeProvider {
             url,
             headers: Vec::new(),
             duration_hint: song.duration,
-            replay_gain: song.replay_gain,
+            gain_db: None,
         })
     }
 

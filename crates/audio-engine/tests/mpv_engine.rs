@@ -2,9 +2,13 @@
 #![cfg(feature = "mpv")]
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use audio_engine::{EngineEvent, MediaSource, MpvEngine, MpvOptions, PlaybackEngine, Transition};
+use audio_engine::{
+    EngineEvent, LoudnessMeter, MediaSource, MpvEngine, MpvMeter, MpvOptions, PlaybackEngine,
+    Transition,
+};
 
 /// Write a mono 16-bit sine wave WAV and return its path.
 fn sine_wav(name: &str, seconds: f32) -> PathBuf {
@@ -347,4 +351,41 @@ fn an_unplayable_song_is_reported() {
         matches!(seen.last(), Some(EngineEvent::Error(_))),
         "{seen:?}"
     );
+}
+
+fn measure(source: &MediaSource) -> audio_engine::Result<audio_engine::Loudness> {
+    MpvMeter.measure(source, &AtomicBool::new(false))
+}
+
+#[test]
+fn measures_a_song_without_playing_it() {
+    let path = sine_wav("loudness.wav", 30.0);
+    let begun = std::time::Instant::now();
+    let loudness = measure(&source(&path)).unwrap();
+    assert!(
+        begun.elapsed() < Duration::from_secs(10),
+        "not in real time"
+    );
+    // 8000 of 32768 is -12.2 dB. A 440 Hz tone at 0 dB on one channel is about -3.7 LUFS.
+    assert!((loudness.peak - 0.244).abs() < 0.002, "{loudness:?}");
+    assert!((loudness.lufs + 16.0).abs() < 1.0, "{loudness:?}");
+}
+
+#[test]
+fn only_whole_songs_are_measured() {
+    let path = sine_wav("half.wav", 10.0);
+    let whole = MediaSource {
+        duration_hint: Some(Duration::from_secs(10)),
+        ..source(&path)
+    };
+    measure(&whole).unwrap();
+    let half = MediaSource {
+        duration_hint: Some(Duration::from_secs(20)),
+        ..source(&path)
+    };
+    measure(&half).unwrap_err();
+    measure(&source(&path.with_file_name("missing.wav"))).unwrap_err();
+    MpvMeter
+        .measure(&whole, &AtomicBool::new(true))
+        .unwrap_err();
 }

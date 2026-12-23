@@ -1,5 +1,5 @@
-//! libmpv backend: HTTP streaming, caching, every codec, gapless playback, crossfade and
-//! ReplayGain.
+//! libmpv backend: HTTP streaming, caching, every codec, gapless playback, crossfade and a level
+//! for each song.
 //!
 //! One mpv player ("deck") does everything as long as songs play gaplessly: its playlist is
 //! kept as `[current, next?]` and mpv joins them. mpv can't overlap two songs, so for a
@@ -17,9 +17,7 @@ use std::time::{Duration, Instant};
 use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason};
 
-use crate::{
-    EngineError, EngineEvent, MediaSource, PlaybackEngine, ReplayGainMode, Result, Transition, fade,
-};
+use crate::{EngineError, EngineEvent, MediaSource, PlaybackEngine, Result, Transition, fade};
 
 /// Startup settings for [`MpvEngine`].
 #[derive(Debug, Clone)]
@@ -28,7 +26,6 @@ pub struct MpvOptions {
     pub audio_device: Option<String>,
     /// mpv `ao` driver override, e.g. `"null"` for tests. `None` lets mpv pick.
     pub audio_output: Option<String>,
-    pub replay_gain: ReplayGainMode,
     /// 0.0 to 1.0.
     pub volume: f32,
     /// How often position events are sent while playing.
@@ -40,7 +37,6 @@ impl Default for MpvOptions {
         Self {
             audio_device: None,
             audio_output: None,
-            replay_gain: ReplayGainMode::Off,
             volume: 1.0,
             position_interval: Duration::from_millis(250),
         }
@@ -73,14 +69,6 @@ fn mpv_err(context: &str) -> impl Fn(libmpv2::Error) -> EngineError + '_ {
     move |e| EngineError::Command(format!("{context}: {e}"))
 }
 
-fn replay_gain_value(mode: ReplayGainMode) -> &'static str {
-    match mode {
-        ReplayGainMode::Off => "no",
-        ReplayGainMode::Track => "track",
-        ReplayGainMode::Album => "album",
-    }
-}
-
 fn volume_value(volume: f32) -> f64 {
     // mpv's volume curve is already cubic (perceptual), so map linearly.
     f64::from(volume.clamp(0.0, 1.0) * 100.0)
@@ -102,6 +90,7 @@ enum Standby {
 #[derive(Debug)]
 struct Next {
     url: String,
+    gain_db: Option<f32>,
     duration_hint: Option<Duration>,
     /// Only with [`Transition::Crossfade`].
     fade: Option<Duration>,
@@ -134,7 +123,6 @@ struct State {
     paused: bool,
     volume: f32,
     muted: bool,
-    replay_gain: ReplayGainMode,
 }
 
 struct Shared {
@@ -168,7 +156,6 @@ impl MpvEngine {
             paused: false,
             volume: options.volume,
             muted: false,
-            replay_gain: options.replay_gain,
         };
         let shared = Arc::new(Shared {
             options,
@@ -213,8 +200,7 @@ impl PlaybackEngine for MpvEngine {
             deck.set_property("pause", paused)
                 .map_err(mpv_err("pause"))?;
         }
-        deck.command("loadfile", &[&url, "replace"])
-            .map_err(mpv_err("loadfile"))?;
+        load_file(deck, &url, "replace", source.gain_db).map_err(mpv_err("loadfile"))?;
         if was_fading {
             deck.set_property("pause", paused)
                 .map_err(mpv_err("pause"))?;
@@ -243,8 +229,7 @@ impl PlaybackEngine for MpvEngine {
             state.duration_hint = source.duration_hint;
             state.announced = true;
             state.failed = false;
-            deck.command("loadfile", &[&url, "replace"])
-                .map_err(mpv_err("loadfile"))?;
+            load_file(deck, &url, "replace", source.gain_db).map_err(mpv_err("loadfile"))?;
             self.shared.send(EngineEvent::AdvancedToNext);
             return Ok(());
         }
@@ -262,12 +247,12 @@ impl PlaybackEngine for MpvEngine {
         let standby = if fade.is_some() {
             Standby::Queued
         } else {
-            deck.command("loadfile", &[&url, "append"])
-                .map_err(mpv_err("loadfile append"))?;
+            load_file(deck, &url, "append", source.gain_db).map_err(mpv_err("loadfile append"))?;
             Standby::InPlaylist
         };
         state.next = Some(Next {
             url,
+            gain_db: source.gain_db,
             duration_hint: source.duration_hint,
             fade,
             standby,
@@ -330,10 +315,12 @@ impl PlaybackEngine for MpvEngine {
         self.shared.set_on_decks("mute", muted)
     }
 
-    fn set_replay_gain(&self, mode: ReplayGainMode) -> Result<()> {
-        self.shared.lock().replay_gain = mode;
+    fn set_gain(&self, gain_db: Option<f32>) -> Result<()> {
+        let state = self.shared.lock();
         self.shared
-            .set_on_decks("replaygain", replay_gain_value(mode))
+            .deck(state.active)
+            .set_property("af", gain_filter(gain_db))
+            .map_err(mpv_err("af"))
     }
 
     fn events(&self) -> flume::Receiver<EngineEvent> {
@@ -361,7 +348,7 @@ fn start_deck(shared: &Arc<Shared>, index: usize, state: &State) -> Result<()> {
         // For 16-bit songs mpv would otherwise use 256 volume levels, too few for low volumes
         // and fades.
         init.set_option("audio-format", "float")?;
-        init.set_option("replaygain", replay_gain_value(state.replay_gain))?;
+
         init.set_option("volume", volume_value(state.volume))?;
         init.set_option("volume-gain", HEADROOM_DB)?;
         init.set_option("mute", state.muted)?;
@@ -447,7 +434,7 @@ impl Shared {
         if let Err(error) = self.deck(1 - state.active).command("stop", &[]) {
             tracing::debug!(%error, "could not stop the other deck");
         }
-        set_gain(self.deck(state.active), 1.0);
+        set_fade_gain(self.deck(state.active), 1.0);
     }
 
     /// Like [`Shared::clear_other_deck`], when the current source is about to go as well. One
@@ -626,8 +613,8 @@ impl Shared {
                 return Duration::ZERO;
             }
             let (fade_out, fade_in) = fade::gains(fade.elapsed, fade.length);
-            set_gain(self.deck(1 - state.active), fade_out);
-            set_gain(self.deck(state.active), fade_in);
+            set_fade_gain(self.deck(1 - state.active), fade_out);
+            set_fade_gain(self.deck(state.active), fade_in);
             return FADE_STEP;
         }
 
@@ -642,7 +629,7 @@ impl Shared {
             let deck = self.deck(1 - state.active);
             let loading = deck
                 .set_property("pause", true)
-                .and_then(|()| deck.command("loadfile", &[&next.url, "replace"]));
+                .and_then(|()| load_file(deck, &next.url, "replace", next.gain_db));
             next.standby = match loading {
                 Ok(()) => Standby::Loading,
                 Err(error) => {
@@ -687,10 +674,10 @@ impl Shared {
             return;
         };
         let (old, new) = (self.deck(state.active), self.deck(1 - state.active));
-        set_gain(new, if fade.is_some() { 0.0 } else { 1.0 });
+        set_fade_gain(new, if fade.is_some() { 0.0 } else { 1.0 });
         let started = match next.standby {
             Standby::Loading | Standby::Ready => Ok(()),
-            _ => new.command("loadfile", &[&next.url, "replace"]),
+            _ => load_file(new, &next.url, "replace", next.gain_db),
         }
         .and_then(|()| new.set_property("pause", state.paused));
         if let Err(error) = started {
@@ -726,8 +713,27 @@ impl Shared {
     }
 }
 
-/// Set how loud a deck is within a fade, 0.0 to 1.0. Separate from the volume and ReplayGain.
-fn set_gain(deck: &Mpv, gain: f64) {
+/// The filter for a song's own level. mpv's volume settings would change what's still to be heard
+/// of the song before it too, when songs follow each other without a gap.
+fn gain_filter(gain_db: Option<f32>) -> String {
+    gain_db.map_or_else(String::new, |db| format!("lavfi=[volume={db:.2}dB]"))
+}
+
+fn load_file(
+    deck: &Mpv,
+    url: &str,
+    how: &str,
+    gain_db: Option<f32>,
+) -> std::result::Result<(), libmpv2::Error> {
+    let filter = gain_filter(gain_db);
+    // `%length%` lets the value have any characters in it.
+    let options = format!("af=%{}%{filter}", filter.len());
+    deck.command("loadfile", &[url, how, "-1", &options])
+}
+
+/// Set how loud a deck is within a fade, 0.0 to 1.0. Separate from the volume and the song's own
+/// level.
+fn set_fade_gain(deck: &Mpv, gain: f64) {
     let db = (HEADROOM_DB + 20.0 * gain.log10()).max(SILENCE_DB);
     if let Err(error) = deck.set_property("volume-gain", db) {
         tracing::debug!(%error, "could not set the fade volume");
@@ -740,7 +746,7 @@ fn secs(seconds: f64) -> Duration {
 
 /// The string handed to `loadfile`. mpv reports it back verbatim in `path`, except that it
 /// turns `file://` URLs into plain paths, so pass those as paths to begin with.
-fn mpv_target(source: &MediaSource) -> String {
+pub(crate) fn mpv_target(source: &MediaSource) -> String {
     if source.url.scheme() == "file"
         && let Ok(path) = source.url.to_file_path()
     {

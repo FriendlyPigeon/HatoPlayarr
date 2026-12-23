@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use audio_engine::PlaybackEngine;
+use audio_engine::{MpvMeter, PlaybackEngine};
 use discovery::{HistoryCursor, ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
 use iced::widget::operation::{focus, scroll_by, scroll_to};
@@ -21,8 +21,8 @@ use music_core::{
     SongSort, StreamOptions,
 };
 use player::{
-    PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot,
-    WaitingAlbum, When,
+    LevelStore, Levels, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle,
+    PlayerSnapshot, WaitingAlbum, When,
 };
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -60,6 +60,8 @@ use crate::widgets::{self, MAIN_SCROLL};
 
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How often new loudness measurements are saved: a big file, and cheap to lose a few of.
+const SAVE_LEVELS_INTERVAL: Duration = Duration::from_secs(30);
 const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
 /// How often to look for finished imports (to rescan the library) and failed downloads.
 const HISTORY_CHECK: Duration = Duration::from_secs(60);
@@ -322,6 +324,11 @@ pub struct App {
     pub volume_preview: Option<f32>,
     session_dirty: bool,
     saved_position: Duration,
+    /// How loud songs are.
+    levels: LevelStore,
+    /// The server that `levels` are from.
+    levels_server: String,
+    levels_saved: Instant,
 
     pub router: Router,
     pub images: Images,
@@ -414,6 +421,9 @@ impl App {
             volume_preview: None,
             session_dirty: false,
             saved_position: Duration::ZERO,
+            levels: LevelStore::default(),
+            levels_server: String::new(),
+            levels_saved: Instant::now(),
             router: Router::default(),
             images: Images::new(cover_cache),
             search: String::new(),
@@ -878,11 +888,17 @@ impl App {
                 Task::none()
             }
             Message::Keyboard(event) => self.keyboard(event),
-            Message::SaveTick => self.save_session(false),
+            Message::SaveTick => {
+                let session = self.save_session(false);
+                if self.levels_saved.elapsed() < SAVE_LEVELS_INTERVAL {
+                    return session;
+                }
+                Task::batch([session, self.save_levels()])
+            }
             Message::Saved(result) => match result {
                 Ok(()) => Task::none(),
                 Err(error) => {
-                    tracing::warn!(%error, "couldn't save the queue");
+                    tracing::warn!(%error, "couldn't save the queue or how loud songs are");
                     Task::none()
                 }
             },
@@ -903,6 +919,7 @@ impl App {
                 {
                     tracing::warn!(%error, "couldn't save the queue on exit");
                 }
+                self.save_levels_now();
                 window::close(id)
             }
         }
@@ -957,6 +974,7 @@ impl App {
                     page.id,
                     &self.form,
                     &self.settings,
+                    self.player.is_some().then_some(&self.levels),
                     self.lidarr.as_ref().map(|lidarr| &lidarr.options),
                 ),
                 Screen::RemoteArtist(state) => remote_artist::view(
@@ -1528,18 +1546,28 @@ impl App {
         if !same_server {
             // Song IDs belong to the server.
             self.lyrics.clear();
+            self.save_levels_now();
+            self.levels_server = self.server_key();
+            let levels = self.paths.as_ref().map_or_else(Levels::default, |paths| {
+                persist::load_levels(&paths.loudness, &self.levels_server)
+            });
+            self.levels = LevelStore::new(levels);
         }
         match &self.player {
             Some(player) => {
                 if !same_server {
                     player.send(PlayerCommand::Clear);
                 }
-                player.send(PlayerCommand::SetLibrary(library));
+                player.send(PlayerCommand::SetLibrary {
+                    library,
+                    levels: self.levels.clone(),
+                });
             }
             None => {
                 if let Some(engine) = &self.engine {
                     let player = player::spawn(
                         engine.clone(),
+                        Arc::new(MpvMeter),
                         library,
                         self.similarity.clone(),
                         self.player_config(),
@@ -1622,10 +1650,14 @@ impl App {
                 };
                 Task::perform(services::connect(navidrome), Message::Connected)
             }
-            FormMessage::ReplayGain(mode) => {
-                self.settings.playback.replay_gain = mode;
-                self.send(PlayerCommand::SetReplayGain(mode.into()));
+            FormMessage::EvenVolume(on) => {
+                self.settings.playback.even_volume = on;
+                self.send(PlayerCommand::SetEvenVolume(on));
                 self.save_settings()
+            }
+            FormMessage::MeasureLibrary(on) => {
+                self.send(PlayerCommand::MeasureLibrary(on));
+                Task::none()
             }
             FormMessage::Crossfade(on) => {
                 self.settings.playback.crossfade = on;
@@ -1768,7 +1800,8 @@ impl App {
         PlayerConfig {
             stream: self.stream_options(),
             volume: self.settings.playback.volume,
-            replay_gain: self.settings.playback.replay_gain.into(),
+            even_volume: self.settings.playback.even_volume,
+            levels: self.levels.clone(),
             crossfade: self.settings.playback.crossfade(),
             scrobble: self.settings.playback.scrobble,
             auto_dj: self.settings.auto_dj.clone(),
@@ -3534,6 +3567,14 @@ impl App {
             }
             PlayerEvent::TrackChanged(_) => {}
             PlayerEvent::AutoDjAdded { .. } => {}
+            // The settings show how far it is.
+            PlayerEvent::Measured => {}
+            PlayerEvent::LibraryMeasured(result) => {
+                return match result {
+                    Ok(()) => self.toast("Your whole library is measured", false),
+                    Err(error) => self.toast(error, true),
+                };
+            }
             PlayerEvent::Error(error) => return self.toast(error, true),
         }
         Task::none()
@@ -3627,6 +3668,29 @@ impl App {
         self.session_dirty = false;
         self.saved_position = self.position;
         Task::perform(persist::save(paths.queue.clone(), session), Message::Saved)
+    }
+
+    fn save_levels(&mut self) -> Task<Message> {
+        self.levels_saved = Instant::now();
+        let (Some(levels), Some(paths)) = (self.levels.take_unsaved(), &self.paths) else {
+            return Task::none();
+        };
+        let (path, server) = (paths.loudness.clone(), self.levels_server.clone());
+        let save = tokio::task::spawn_blocking(move || persist::save_levels(&path, server, levels));
+        Task::perform(save, |done| {
+            Message::Saved(done.unwrap_or_else(|error| Err(error.to_string())))
+        })
+    }
+
+    /// Before the levels or the whole app are gone.
+    fn save_levels_now(&self) {
+        if let Some(levels) = self.levels.take_unsaved()
+            && let Some(paths) = &self.paths
+            && let Err(error) =
+                persist::save_levels(&paths.loudness, self.levels_server.clone(), levels)
+        {
+            tracing::warn!(%error, "couldn't save how loud songs are");
+        }
     }
 
     // --- Images ---

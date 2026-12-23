@@ -3,8 +3,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::model::ReplayGain;
-
 /// Something the audio engine can play. Library providers build these from songs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaSource {
@@ -12,7 +10,8 @@ pub struct MediaSource {
     /// Extra HTTP headers, for providers that authenticate with headers instead of the URL.
     pub headers: Vec<(String, String)>,
     pub duration_hint: Option<Duration>,
-    pub replay_gain: Option<ReplayGain>,
+    /// Play it this many dB louder or quieter. `None` leaves it as it is.
+    pub gain_db: Option<f32>,
 }
 
 impl MediaSource {
@@ -21,7 +20,7 @@ impl MediaSource {
             url,
             headers: Vec::new(),
             duration_hint: None,
-            replay_gain: None,
+            gain_db: None,
         }
     }
 }

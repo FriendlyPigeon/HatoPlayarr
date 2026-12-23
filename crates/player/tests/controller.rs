@@ -3,32 +3,40 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use audio_engine::fake::{FakeCall, FakeEngine};
+use audio_engine::fake::{FakeCall, FakeEngine, FakeMeter};
 use audio_engine::{EngineEvent, Transition};
 use music_core::memory::MemoryLibrary;
 use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
-    AutoDjSettings, Crossfade, Origin, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent,
-    PlayerHandle, PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
+    AutoDjSettings, Crossfade, LevelStore, Origin, PlaybackStatus, PlayerCommand, PlayerConfig,
+    PlayerEvent, PlayerHandle, PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
 };
 
 struct Harness {
     engine: Arc<FakeEngine>,
+    meter: Arc<FakeMeter>,
     library: Arc<MemoryLibrary>,
     player: PlayerHandle,
 }
 
 fn harness(library: MemoryLibrary, config: PlayerConfig) -> Harness {
+    measuring_harness(library, config, FakeMeter::default())
+}
+
+fn measuring_harness(library: MemoryLibrary, config: PlayerConfig, meter: FakeMeter) -> Harness {
     let engine = Arc::new(FakeEngine::new());
+    let meter = Arc::new(meter);
     let library = Arc::new(library);
     let player = player::spawn(
         engine.clone(),
+        meter.clone(),
         library.clone() as Arc<dyn LibraryProvider>,
         None,
         config,
     );
     Harness {
         engine,
+        meter,
         library,
         player,
     }
@@ -628,4 +636,276 @@ async fn crossfade_works_within_an_album() {
             ("so1.1.2".to_owned(), Transition::Gapless)
         ]
     );
+}
+
+/// Two albums of two songs: a loud and a quiet one each.
+const LOUDNESS: [(&str, f32); 4] = [
+    ("so1.1.1", -8.0),
+    ("so1.1.2", -28.0),
+    ("so1.2.1", -10.0),
+    ("so1.2.2", -9.0),
+];
+
+fn even_volume(meter: FakeMeter) -> (Harness, LevelStore) {
+    let levels = LevelStore::default();
+    let config = PlayerConfig {
+        even_volume: true,
+        levels: levels.clone(),
+        ..PlayerConfig::default()
+    };
+    let library = MemoryLibrary::generate(1, 2, 2, &["Rock"]);
+    (measuring_harness(library, config, meter), levels)
+}
+
+/// Every song or preload the engine got, with its gain in whole dB.
+fn gains(calls: &[FakeCall]) -> Vec<(String, Option<i32>)> {
+    let mut gains: Vec<(String, Option<i32>)> = Vec::new();
+    for call in calls {
+        match call {
+            FakeCall::Load { url, .. } | FakeCall::SetNext(Some(url), _) => {
+                gains.push((url.rsplit('/').next().unwrap().to_owned(), None));
+            }
+            FakeCall::Gain(db) => gains.last_mut().unwrap().1 = Some(db.round() as i32),
+            _ => {}
+        }
+    }
+    gains
+}
+
+fn gain(song: &str, db: i32) -> (String, Option<i32>) {
+    (song.to_owned(), Some(db))
+}
+
+/// Wait until `check` holds for something that isn't in the snapshot.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    for _ in 0..400 {
+        if check() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("timed out waiting until {what}");
+}
+
+#[tokio::test]
+async fn songs_are_measured_before_they_play() {
+    let (h, levels) = even_volume(FakeMeter::new(LOUDNESS));
+    // From different albums, so each has its own level.
+    h.player.send(PlayerCommand::PlayNow {
+        songs: vec![
+            h.library.song_by_id("so1.1.1"),
+            h.library.song_by_id("so1.2.1"),
+        ],
+        start: 0,
+    });
+    eventually("both are measured", || levels.measured() == 2).await;
+    eventually("the next one is known", || {
+        gains(&h.engine.calls()).last() == Some(&gain("so1.2.1", -4))
+    })
+    .await;
+    // The first one went to the engine once, at the right level.
+    assert_eq!(gains(&h.engine.calls())[0], gain("so1.1.1", -6));
+    let loads = |c: &&FakeCall| matches!(c, FakeCall::Load { .. });
+    assert_eq!(h.engine.calls().iter().filter(loads).count(), 1);
+    assert!(
+        !h.engine
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetGain(_)))
+    );
+    assert_eq!(h.meter.measured(), ["so1.1.1", "so1.2.1"]);
+}
+
+#[tokio::test]
+async fn albums_in_order_are_levelled_as_a_whole() {
+    let (h, _) = even_volume(FakeMeter::new(LOUDNESS));
+    let songs = h.library.songs[..2].to_vec();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: songs.clone(),
+        start: 0,
+    });
+    // Alone the first song would be at -6 and the second could be raised. Together: -3.
+    eventually("the album is measured", || {
+        gains(&h.engine.calls()).last() == Some(&gain("so1.1.2", -3))
+    })
+    .await;
+    h.engine.take_calls();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: songs.clone(),
+        start: 0,
+    });
+    eventually("it plays again", || gains(&h.engine.calls()).len() == 2).await;
+    assert_eq!(
+        gains(&h.engine.take_calls()),
+        [gain("so1.1.1", -3), gain("so1.1.2", -3)]
+    );
+
+    // Shuffled, each song has its own level.
+    h.player.send(PlayerCommand::PlayNow {
+        songs: songs.into_iter().rev().collect(),
+        start: 0,
+    });
+    eventually("it plays backwards", || gains(&h.engine.calls()).len() == 2).await;
+    assert_eq!(
+        gains(&h.engine.take_calls()),
+        [gain("so1.1.2", 0), gain("so1.1.1", -6)]
+    );
+}
+
+#[tokio::test]
+async fn a_song_waits_only_briefly_to_be_measured() {
+    let (h, levels) = even_volume(FakeMeter::new(LOUDNESS));
+    h.meter.hold(true);
+    let begun = std::time::Instant::now();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: vec![h.library.song_by_id("so1.2.1")],
+        start: 0,
+    });
+    let snapshot = until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.2.1"));
+    assert!(gains(&h.engine.calls()).is_empty());
+    // Moving within the song counts once it starts.
+    h.player.send(PlayerCommand::Seek(Duration::from_secs(30)));
+    eventually("it plays", || !gains(&h.engine.calls()).is_empty()).await;
+    assert!(begun.elapsed() >= Duration::from_millis(450));
+    // Like most songs, since nothing is known.
+    assert_eq!(gains(&h.engine.calls()), [gain("so1.2.1", -6)]);
+    eventually("it moves", || {
+        h.engine
+            .calls()
+            .contains(&FakeCall::Seek(Duration::from_secs(30)))
+    })
+    .await;
+
+    // Measured too late: the level doesn't change during the song.
+    h.meter.hold(false);
+    eventually("it's measured", || levels.measured() == 1).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(gains(&h.engine.calls()), [gain("so1.2.1", -6)]);
+    assert!(
+        !h.engine
+            .calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetGain(_)))
+    );
+}
+
+#[tokio::test]
+async fn songs_can_be_paused_and_skipped_while_they_wait() {
+    let (h, levels) = even_volume(FakeMeter::new(LOUDNESS));
+    h.meter.hold(true);
+    let songs: Vec<Song> = [0, 2, 1].map(|i| h.library.songs[i].clone()).into();
+    h.player.send(PlayerCommand::PlayNow { songs, start: 0 });
+    h.player.send(PlayerCommand::Next);
+    h.player.send(PlayerCommand::Pause);
+    until(&h.player, |s| s.status == PlaybackStatus::Paused).await;
+    // Paused, it can wait as long as it takes.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(gains(&h.engine.calls()).is_empty());
+
+    h.meter.hold(false);
+    eventually("the second song is loaded", || {
+        gains(&h.engine.calls()).first() == Some(&gain("so1.2.1", -4))
+    })
+    .await;
+    assert_eq!(loaded_paused(&h.engine.calls()), Some(true));
+    // What's playing comes first, and the skipped song isn't measured.
+    eventually("the rest is measured", || levels.measured() == 2).await;
+    assert_eq!(h.meter.measured(), ["so1.2.1", "so1.1.2"]);
+
+    h.player.send(PlayerCommand::Play);
+    eventually("it plays", || {
+        h.engine.calls().contains(&FakeCall::SetPaused(false))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn unmeasurable_songs_still_play() {
+    let (h, _) = even_volume(FakeMeter::default());
+    h.player.send(PlayerCommand::PlayNow {
+        songs: vec![h.library.song_by_id("so1.1.1")],
+        start: 0,
+    });
+    eventually("it plays", || {
+        gains(&h.engine.calls()) == [gain("so1.1.1", -6)]
+    })
+    .await;
+    assert_eq!(h.meter.measured(), ["so1.1.1"], "tried only once");
+}
+
+#[tokio::test]
+async fn even_volume_can_be_switched_during_a_song() {
+    let meter = FakeMeter::new(LOUDNESS);
+    let library = MemoryLibrary::generate(1, 2, 2, &["Rock"]);
+    let h = measuring_harness(library, PlayerConfig::default(), meter);
+    h.player.send(PlayerCommand::PlayNow {
+        songs: vec![h.library.song_by_id("so1.1.1")],
+        start: 0,
+    });
+    eventually("it plays", || !gains(&h.engine.calls()).is_empty()).await;
+    // Off: nothing is touched or measured.
+    assert_eq!(gains(&h.engine.take_calls()), [("so1.1.1".into(), None)]);
+    assert!(h.meter.measured().is_empty());
+
+    h.player.send(PlayerCommand::SetEvenVolume(true));
+    let set = |db| FakeCall::SetGain(db);
+    eventually("the song is levelled", || {
+        h.engine.calls().contains(&set(Some(-6.0)))
+    })
+    .await;
+    h.player.send(PlayerCommand::SetEvenVolume(false));
+    eventually("it's back to normal", || {
+        h.engine.calls().contains(&set(None))
+    })
+    .await;
+    assert_eq!(h.engine.take_calls().len(), 2, "and nothing else happened");
+}
+
+#[tokio::test]
+async fn the_whole_library_can_be_measured() {
+    let (h, levels) = even_volume(FakeMeter::new(LOUDNESS));
+    h.meter.hold(true);
+    h.player.send(PlayerCommand::MeasureLibrary(true));
+    let progress = |done, total| {
+        let levels = levels.clone();
+        move || {
+            levels
+                .progress()
+                .is_some_and(|p| (p.done, p.total) == (done, total))
+        }
+    };
+    eventually("the songs are listed", progress(0, 4)).await;
+    h.player.send(PlayerCommand::MeasureLibrary(false));
+    eventually("it stops", || levels.progress().is_none()).await;
+    h.meter.hold(false);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(levels.measured(), 0);
+
+    let mut events = h.player.subscribe();
+    h.player.send(PlayerCommand::MeasureLibrary(true));
+    eventually("everything is measured", || {
+        levels.measured() == 4 && levels.progress().is_none()
+    })
+    .await;
+    let done = async {
+        loop {
+            if let PlayerEvent::LibraryMeasured(result) = events.recv().await.unwrap() {
+                return result;
+            }
+        }
+    };
+    let done = tokio::time::timeout(Duration::from_secs(2), done).await;
+    assert_eq!(done.unwrap(), Ok(()));
+    // Nothing needs measuring anymore, albums included.
+    h.player.send(PlayerCommand::PlayNow {
+        songs: h.library.songs[..2].to_vec(),
+        start: 0,
+    });
+    eventually("it plays", || gains(&h.engine.calls()).len() == 2).await;
+    assert_eq!(
+        gains(&h.engine.calls()),
+        [gain("so1.1.1", -3), gain("so1.1.2", -3)]
+    );
+    assert_eq!(h.meter.measured().len(), 4);
 }

@@ -373,6 +373,7 @@ dependencies = [
  "flume",
  "libmpv2",
  "music-core",
+ "serde",
  "thiserror 2.0.21",
  "tracing",
  "url",

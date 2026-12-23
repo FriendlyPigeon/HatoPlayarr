@@ -204,7 +204,7 @@ pub fn create_engine(settings: &PlaybackSettings) -> Result<Arc<dyn PlaybackEngi
         audio_device: settings.audio_device.clone(),
         // e.g. `HATOPLAYARR_AO=null` for silent test runs.
         audio_output: std::env::var("HATOPLAYARR_AO").ok(),
-        replay_gain: settings.replay_gain.into(),
+
         volume: settings.volume,
         ..MpvOptions::default()
     })

@@ -8,11 +8,15 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use audio_engine::{EngineEvent, PlaybackEngine, ReplayGainMode, Transition};
-use music_core::{LibraryProvider, Mbid, SimilarityProvider, Song, SongId, StreamOptions};
+use audio_engine::{EngineEvent, LoudnessMeter, PlaybackEngine, Transition};
+use music_core::{
+    AlbumId, LibraryProvider, Mbid, MediaSource, SimilarityProvider, Song, SongId, StreamOptions,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
+use crate::levels::LevelStore;
+use crate::measure::{self, Measured, Measurer, Wanted};
 use crate::queue::{Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 use crate::scrobble::ScrobbleTracker;
 use crate::transition::{self, Crossfade};
@@ -21,6 +25,11 @@ use crate::transition::{self, Crossfade};
 const RESTART_THRESHOLD: Duration = Duration::from_secs(3);
 /// How long the library artist index (for Auto DJ's similar-artist tier) stays fresh.
 const ARTIST_INDEX_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long a song may wait to be measured before it plays. Usually that's enough on a home
+/// network.
+const LEVEL_WAIT: Duration = Duration::from_millis(500);
+/// How many upcoming songs are measured ahead of time.
+const MEASURE_AHEAD: usize = 5;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum PlaybackStatus {
@@ -83,6 +92,10 @@ pub enum PlayerEvent {
     AutoDjAdded {
         count: usize,
     },
+    /// The [`LevelStore`] has something new.
+    Measured,
+    /// Measuring the whole library ended by itself; the error is a message for people.
+    LibraryMeasured(Result<(), String>),
     Error(String),
 }
 
@@ -126,14 +139,20 @@ pub enum PlayerCommand {
     SetMuted(bool),
     SetRepeat(Repeat),
     SetShuffle(bool),
-    SetReplayGain(ReplayGainMode),
+    /// Play every song (or album) equally loud.
+    SetEvenVolume(bool),
+    /// Start or stop measuring how loud every song in the library is, for even volume.
+    MeasureLibrary(bool),
     /// How songs fade into each other; `None` plays them one after the other.
     SetCrossfade(Option<Crossfade>),
     SetStreamOptions(StreamOptions),
     SetAutoDj(AutoDjSettings),
     SetScrobbling(bool),
     /// Switch to another library (settings changed). Stops playback and clears the queue.
-    SetLibrary(Arc<dyn LibraryProvider>),
+    SetLibrary {
+        library: Arc<dyn LibraryProvider>,
+        levels: LevelStore,
+    },
     SetSimilarity(Option<Arc<dyn SimilarityProvider>>),
     /// Restore a saved queue, paused at `position`.
     Restore {
@@ -153,7 +172,7 @@ impl std::fmt::Debug for PlayerCommand {
                 write!(f, "WaitingTracks({album}, {})", tracks.len())
             }
             Self::Arrived { album, songs } => write!(f, "Arrived({album}, {})", songs.len()),
-            Self::SetLibrary(l) => write!(f, "SetLibrary({})", l.name()),
+            Self::SetLibrary { library, .. } => write!(f, "SetLibrary({})", library.name()),
             Self::SetSimilarity(s) => {
                 write!(
                     f,
@@ -187,7 +206,8 @@ fn command_name(command: &PlayerCommand) -> &'static str {
         PlayerCommand::SetMuted(_) => "SetMuted",
         PlayerCommand::SetRepeat(_) => "SetRepeat",
         PlayerCommand::SetShuffle(_) => "SetShuffle",
-        PlayerCommand::SetReplayGain(_) => "SetReplayGain",
+        PlayerCommand::SetEvenVolume(_) => "SetEvenVolume",
+        PlayerCommand::MeasureLibrary(_) => "MeasureLibrary",
         PlayerCommand::SetCrossfade(_) => "SetCrossfade",
         PlayerCommand::SetStreamOptions(_) => "SetStreamOptions",
         PlayerCommand::SetAutoDj(_) => "SetAutoDj",
@@ -200,7 +220,9 @@ fn command_name(command: &PlayerCommand) -> &'static str {
 pub struct PlayerConfig {
     pub stream: StreamOptions,
     pub volume: f32,
-    pub replay_gain: ReplayGainMode,
+    pub even_volume: bool,
+    /// What was measured of this library before.
+    pub levels: LevelStore,
     pub crossfade: Option<Crossfade>,
     pub scrobble: bool,
     pub auto_dj: AutoDjSettings,
@@ -211,7 +233,8 @@ impl Default for PlayerConfig {
         Self {
             stream: StreamOptions::default(),
             volume: 1.0,
-            replay_gain: ReplayGainMode::Off,
+            even_volume: false,
+            levels: LevelStore::default(),
             crossfade: None,
             scrobble: true,
             auto_dj: AutoDjSettings::default(),
@@ -250,6 +273,7 @@ impl PlayerHandle {
 /// Start the controller on the current tokio runtime.
 pub fn spawn(
     engine: Arc<dyn PlaybackEngine>,
+    meter: Arc<dyn LoudnessMeter>,
     library: Arc<dyn LibraryProvider>,
     similarity: Option<Arc<dyn SimilarityProvider>>,
     config: PlayerConfig,
@@ -266,12 +290,10 @@ pub fn spawn(
     if let Err(error) = engine.set_volume(config.volume) {
         tracing::warn!(%error, "could not set initial volume");
     }
-    if let Err(error) = engine.set_replay_gain(config.replay_gain) {
-        tracing::warn!(%error, "could not set ReplayGain mode");
-    }
 
     let (auto_dj_tx, auto_dj_rx) = mpsc::unbounded_channel();
-    let controller = Controller {
+    let (measured_tx, measured_rx) = mpsc::unbounded_channel();
+    let mut controller = Controller {
         engine_events: engine.events(),
         engine,
         library,
@@ -286,9 +308,16 @@ pub fn spawn(
         buffering: false,
         loaded: None,
         preloaded: None,
+        held: None,
+        level_due: false,
         ran_out: false,
         restored: false,
         stream: config.stream,
+        even_volume: config.even_volume,
+        meter,
+        levels: config.levels,
+        measurer: None,
+        measured_tx,
         crossfade: config.crossfade,
         scrobble_enabled: config.scrobble,
         scrobble: ScrobbleTracker::default(),
@@ -301,7 +330,8 @@ pub fn spawn(
         events: event_tx.clone(),
         snapshot: snapshot_tx,
     };
-    tokio::spawn(controller.run(command_rx, auto_dj_rx));
+    controller.restart_measurer();
+    tokio::spawn(controller.run(command_rx, auto_dj_rx, measured_rx));
 
     PlayerHandle {
         commands: command_tx,
@@ -316,6 +346,29 @@ struct AutoDjResult {
     outcome: AutoDjOutcome,
     /// The library artist index, if this run had to build it.
     built_index: Option<Arc<LibraryArtistIndex>>,
+}
+
+/// How loud to play a song.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Level {
+    /// Even volume is off.
+    AsIs,
+    /// Play it like most other songs.
+    Unmeasured,
+    Known(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Preloaded {
+    uid: u64,
+    transition: Transition,
+    level: Level,
+}
+
+/// The current song isn't in the engine yet, because it's still being measured.
+struct Held {
+    /// Play it now, measured or not. `None` while paused: then there's no hurry.
+    until: Option<Instant>,
 }
 
 struct Controller {
@@ -333,10 +386,13 @@ struct Controller {
     volume: f32,
     muted: bool,
     buffering: bool,
-    /// Queue item the engine has as its current source.
+    /// Queue item the engine has as its current source, or will as soon as it's no longer `held`.
     loaded: Option<u64>,
     /// Queue item the engine has preloaded as its next source, and how it gets there.
-    preloaded: Option<(u64, Transition)>,
+    preloaded: Option<Preloaded>,
+    held: Option<Held>,
+    /// Even volume was turned on during a song that isn't measured yet: level it once it is.
+    level_due: bool,
     /// Playback reached the end with only waiting albums left: go on when one arrives.
     ran_out: bool,
     /// The queue is from the last session and nothing has been played since: an arriving album
@@ -344,6 +400,13 @@ struct Controller {
     restored: bool,
     stream: StreamOptions,
     crossfade: Option<Crossfade>,
+
+    even_volume: bool,
+    meter: Arc<dyn LoudnessMeter>,
+    levels: LevelStore,
+    /// Only with even volume on.
+    measurer: Option<Measurer>,
+    measured_tx: mpsc::UnboundedSender<Measured>,
 
     scrobble_enabled: bool,
     scrobble: ScrobbleTracker,
@@ -366,9 +429,11 @@ impl Controller {
         mut self,
         mut commands: mpsc::UnboundedReceiver<PlayerCommand>,
         mut auto_dj_results: mpsc::UnboundedReceiver<AutoDjResult>,
+        mut measured: mpsc::UnboundedReceiver<Measured>,
     ) {
         let engine_events = self.engine_events.clone();
         loop {
+            let held_until = self.held.as_ref().and_then(|held| held.until);
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => {
@@ -382,6 +447,9 @@ impl Controller {
                     Err(_) => break,
                 },
                 Some(result) = auto_dj_results.recv() => self.on_auto_dj(result),
+                Some(measured) = measured.recv() => self.on_measured(measured),
+                () = tokio::time::sleep_until(held_until.unwrap_or_else(Instant::now).into()),
+                    if held_until.is_some() => self.release(),
             }
         }
         let _ = self.engine.stop();
@@ -496,14 +564,26 @@ impl Controller {
                 self.queue.set_shuffle(on);
                 self.after_queue_edit();
             }
-            PlayerCommand::SetReplayGain(mode) => {
-                self.engine_call("replaygain", |e| e.set_replay_gain(mode));
+            PlayerCommand::SetEvenVolume(on) => self.set_even_volume(on),
+            PlayerCommand::MeasureLibrary(on) => {
+                if let Some(measurer) = &mut self.measurer {
+                    if on {
+                        measurer.measure_library();
+                    } else {
+                        measurer.stop_library();
+                    }
+                    self.send(PlayerEvent::Measured);
+                }
             }
             PlayerCommand::SetCrossfade(crossfade) => {
                 self.crossfade = crossfade;
                 self.sync_preload();
             }
-            PlayerCommand::SetStreamOptions(options) => self.stream = options,
+            PlayerCommand::SetStreamOptions(options) => {
+                self.stream = options;
+                self.restart_measurer();
+                self.measure_ahead();
+            }
             PlayerCommand::SetAutoDj(settings) => {
                 self.auto_dj = settings;
                 self.auto_dj_last_attempt = None;
@@ -511,8 +591,10 @@ impl Controller {
                 self.maybe_auto_dj();
             }
             PlayerCommand::SetScrobbling(on) => self.scrobble_enabled = on,
-            PlayerCommand::SetLibrary(library) => {
+            PlayerCommand::SetLibrary { library, levels } => {
                 self.library = library;
+                self.levels = levels;
+                self.restart_measurer();
                 self.artist_index = None;
                 self.queue.clear();
                 self.queue_changed();
@@ -536,6 +618,10 @@ impl Controller {
     }
 
     fn on_engine(&mut self, event: EngineEvent) {
+        if self.held.is_some() {
+            // Still about the song before this one.
+            return;
+        }
         match event {
             EngineEvent::Started => {
                 self.buffering = false;
@@ -602,9 +688,10 @@ impl Controller {
 
     /// The engine moved to the preloaded item on its own.
     fn on_advanced(&mut self) {
-        let Some((expected, _)) = self.preloaded.take() else {
+        let Some(Preloaded { uid: expected, .. }) = self.preloaded.take() else {
             return;
         };
+        self.level_due = false;
         let matches = self
             .queue
             .peek_next(true)
@@ -684,8 +771,17 @@ impl Controller {
             self.stop();
             return;
         };
-        match self.library.stream_source(song, &self.stream) {
-            Ok(source) => self.engine_call("load", |e| e.load(&source, !play)),
+        let level = self.level(self.queue.current_index());
+        match self.source(song, level) {
+            Ok(_) if level == Level::Unmeasured => {
+                self.engine_call("stop", |e| e.stop());
+                let until = play.then(|| Instant::now() + LEVEL_WAIT);
+                self.held = Some(Held { until });
+            }
+            Ok(source) => {
+                self.engine_call("load", |e| e.load(&source, !play));
+                self.held = None;
+            }
             Err(error) => {
                 self.send(PlayerEvent::Error(format!(
                     "can't play {}: {error}",
@@ -699,6 +795,7 @@ impl Controller {
         }
         self.loaded = Some(uid);
         self.preloaded = None;
+        self.level_due = false;
         self.status = if play {
             PlaybackStatus::Playing
         } else {
@@ -709,6 +806,154 @@ impl Controller {
         self.sync_preload();
         self.publish();
         self.maybe_auto_dj();
+    }
+
+    /// The current song is measured, or has waited long enough: put it in the engine.
+    fn release(&mut self) {
+        if self.held.take().is_none() {
+            return;
+        }
+        let Some(song) = self.queue.current_song() else {
+            return;
+        };
+        let level = self.level(self.queue.current_index());
+        match self.source(song, level) {
+            Ok(source) => {
+                let paused = self.status != PlaybackStatus::Playing;
+                self.engine_call("load", |e| e.load(&source, paused));
+            }
+            Err(error) => {
+                self.send(PlayerEvent::Error(error.to_string()));
+                self.stop();
+                return;
+            }
+        }
+        if !self.position.is_zero() {
+            // Moved while it was waiting.
+            self.engine_call("seek", |e| e.seek(self.position));
+        }
+        self.sync_preload();
+    }
+
+    /// What the engine needs to play `song`.
+    fn source(&self, song: &Song, level: Level) -> music_core::Result<MediaSource> {
+        let mut source = self.library.stream_source(song, &self.stream)?;
+        source.gain_db = self.gain_db(level);
+        Ok(source)
+    }
+
+    fn gain_db(&self, level: Level) -> Option<f32> {
+        match level {
+            Level::AsIs => None,
+            Level::Unmeasured => Some(self.levels.usual_gain()),
+            Level::Known(gain_db) => Some(gain_db),
+        }
+    }
+
+    /// How loud to play the song at `index` in the queue. Songs from an album that's played in
+    /// order keep their differences, so the album is levelled as a whole.
+    fn level(&self, index: Option<usize>) -> Level {
+        if !self.even_volume {
+            return Level::AsIs;
+        }
+        let Some((index, song)) =
+            index.and_then(|i| Some((i, self.queue.get(i).and_then(QueueItem::song)?)))
+        else {
+            return Level::Unmeasured;
+        };
+        self.album_played_at(index)
+            .and_then(|album| self.levels.album_gain(album))
+            .or_else(|| self.levels.song_gain(&song.id))
+            .map_or(Level::Unmeasured, Level::Known)
+    }
+
+    /// The album of the song at `index`, if the song before or after it is its neighbour there
+    /// too.
+    fn album_played_at(&self, index: usize) -> Option<&AlbumId> {
+        if self.queue.is_shuffled() {
+            return None;
+        }
+        let song = |i: usize| self.queue.get(i).and_then(QueueItem::song);
+        let current = song(index)?;
+        let before = index.checked_sub(1).and_then(song);
+        let in_order = before.is_some_and(|s| transition::follows_on_album(s, current))
+            || song(index + 1).is_some_and(|s| transition::follows_on_album(current, s));
+        in_order.then_some(current.album_id.as_ref()?)
+    }
+
+    fn set_even_volume(&mut self, on: bool) {
+        if on == self.even_volume {
+            return;
+        }
+        self.even_volume = on;
+        self.restart_measurer();
+        let level = self.level(self.queue.current_index());
+        if self.held.is_some() {
+            self.release();
+        } else if self.loaded.is_some() {
+            self.level_due = level == Level::Unmeasured;
+            if !self.level_due {
+                self.engine_call("gain", |e| e.set_gain(self.gain_db(level)));
+            }
+        }
+        self.sync_preload();
+        self.send(PlayerEvent::Measured);
+    }
+
+    /// Start measuring afresh, or not at all if it isn't needed.
+    fn restart_measurer(&mut self) {
+        self.measurer = self.even_volume.then(|| {
+            Measurer::start(measure::Context {
+                library: self.library.clone(),
+                stream: self.stream.clone(),
+                meter: self.meter.clone(),
+                store: self.levels.clone(),
+                results: self.measured_tx.clone(),
+            })
+        });
+    }
+
+    /// Have the current song and the next few measured, if they aren't yet.
+    fn measure_ahead(&self) {
+        let Some(measurer) = &self.measurer else {
+            return;
+        };
+        let mut wanted = Wanted::default();
+        if self.loaded.is_some() {
+            let first = self.queue.current_index().unwrap_or(0);
+            let upcoming = (first..self.queue.len()).take(MEASURE_AHEAD + 1);
+            // Repeating may go back to the start.
+            for index in upcoming.chain(self.queue.peek_next(true)) {
+                let Some(song) = self.queue.get(index).and_then(QueueItem::song) else {
+                    continue;
+                };
+                wanted.songs.push(song.clone());
+                if let Some(album) = self.album_played_at(index)
+                    && !wanted.albums.contains(album)
+                {
+                    wanted.albums.push(album.clone());
+                }
+            }
+        }
+        measurer.want(wanted);
+    }
+
+    fn on_measured(&mut self, measured: Measured) {
+        if let Measured::LibraryDone(result) = measured {
+            self.send(PlayerEvent::LibraryMeasured(result));
+        }
+        let level = self.level(self.queue.current_index());
+        if level != Level::Unmeasured {
+            self.release();
+            if std::mem::take(&mut self.level_due) {
+                self.engine_call("gain", |e| e.set_gain(self.gain_db(level)));
+            }
+        }
+        let next_level = self.level(self.queue.peek_next(true));
+        if self.preloaded.is_some_and(|next| next.level != next_level) {
+            self.sync_preload();
+        }
+        self.send(PlayerEvent::Measured);
     }
 
     /// Bookkeeping for a new current item.
@@ -731,23 +976,26 @@ impl Controller {
 
     /// Make the engine's preloaded source match what the queue says comes next.
     fn sync_preload(&mut self) {
-        if self.loaded.is_none() {
+        self.measure_ahead();
+        if self.loaded.is_none() || self.held.is_some() {
             return;
         }
-        let next = self
-            .queue
-            .peek_next(true)
-            .and_then(|i| self.queue.get(i))
-            .cloned();
+        let next_index = self.queue.peek_next(true);
+        let next = next_index.and_then(|i| self.queue.get(i)).cloned();
+        let level = self.level(next_index);
         let transition = self.transition_to(next.as_ref());
         let next_uid = next.as_ref().map(|item| item.uid);
-        let wanted = next_uid.map(|uid| (uid, transition));
+        let wanted = next_uid.map(|uid| Preloaded {
+            uid,
+            transition,
+            level,
+        });
         // Repeat-one preloads the current item again; the engine consumes each preload.
         if wanted == self.preloaded && next_uid != self.loaded {
             return;
         }
         let source = match next.as_ref().and_then(QueueItem::song) {
-            Some(song) => match self.library.stream_source(song, &self.stream) {
+            Some(song) => match self.source(song, level) {
                 Ok(source) => Some(source),
                 Err(error) => {
                     tracing::warn!(%error, "can't preload next track");
@@ -796,7 +1044,11 @@ impl Controller {
         if !paused {
             self.restored = false;
         }
-        self.engine_call("pause", |e| e.set_paused(paused));
+        if let Some(held) = &mut self.held {
+            held.until = (!paused).then(|| Instant::now() + LEVEL_WAIT);
+        } else {
+            self.engine_call("pause", |e| e.set_paused(paused));
+        }
         self.status = if paused {
             PlaybackStatus::Paused
         } else {
@@ -815,6 +1067,8 @@ impl Controller {
         self.position = Duration::ZERO;
         self.loaded = None;
         self.preloaded = None;
+        self.held = None;
+        self.level_due = false;
         self.buffering = false;
         self.publish();
     }
@@ -823,7 +1077,9 @@ impl Controller {
         if self.loaded.is_none() {
             return;
         }
-        self.engine_call("seek", |e| e.seek(position));
+        if self.held.is_none() {
+            self.engine_call("seek", |e| e.seek(position));
+        }
         self.position = position;
         self.scrobble.seeked(position);
         self.send(PlayerEvent::Position {

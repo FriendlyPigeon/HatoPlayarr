@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use audio_engine::ReplayGainMode;
+
 use directories::ProjectDirs;
 use player::{AutoDjSettings, Crossfade};
 use serde::{Deserialize, Serialize};
@@ -81,30 +81,12 @@ impl LidarrSettings {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReplayGain {
-    #[default]
-    Off,
-    Track,
-    Album,
-}
-
-impl From<ReplayGain> for ReplayGainMode {
-    fn from(value: ReplayGain) -> Self {
-        match value {
-            ReplayGain::Off => ReplayGainMode::Off,
-            ReplayGain::Track => ReplayGainMode::Track,
-            ReplayGain::Album => ReplayGainMode::Album,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackSettings {
     pub volume: f32,
-    pub replay_gain: ReplayGain,
+    /// Play every song equally loud.
+    pub even_volume: bool,
     /// Fade songs into each other.
     pub crossfade: bool,
     pub crossfade_seconds: u32,
@@ -135,7 +117,7 @@ impl Default for PlaybackSettings {
     fn default() -> Self {
         Self {
             volume: 0.8,
-            replay_gain: ReplayGain::Off,
+            even_volume: false,
             crossfade: false,
             crossfade_seconds: 5,
             crossfade_albums: true,
@@ -190,6 +172,8 @@ pub struct Paths {
     pub settings: PathBuf,
     pub secrets: PathBuf,
     pub queue: PathBuf,
+    /// How loud songs are, for even volume.
+    pub loudness: PathBuf,
     pub cover_cache: PathBuf,
 }
 
@@ -201,6 +185,7 @@ impl Paths {
             settings: dirs.config_dir().join("settings.toml"),
             secrets: dirs.config_dir().join("secrets.toml"),
             queue: dirs.data_dir().join("queue.json"),
+            loudness: dirs.data_dir().join("loudness.json"),
             cover_cache: dirs.cache_dir().join("covers"),
         })
     }
@@ -313,10 +298,12 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_is_off_until_turned_on() {
-        // A file from before there was a crossfade.
-        let old: Settings = toml::from_str("[playback]\nvolume = 0.35\n").unwrap();
+    fn crossfade_and_even_volume_are_off_until_turned_on() {
+        // A file from before they existed.
+        let old: Settings =
+            toml::from_str("[playback]\nvolume = 0.35\nreplay_gain = \"off\"\n").unwrap();
         assert_eq!(old.playback.volume, 0.35);
+        assert!(!old.playback.even_volume);
         assert_eq!(old.playback.crossfade(), None);
 
         let edited = |seconds| PlaybackSettings {
@@ -339,6 +326,7 @@ mod tests {
             settings: dir.join("settings.toml"),
             secrets: dir.join("secrets.toml"),
             queue: dir.join("queue.json"),
+            loudness: dir.join("loudness.json"),
             cover_cache: dir.join("covers"),
         };
         let mut settings = Settings::default();

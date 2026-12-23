@@ -14,6 +14,7 @@ mpv = ["dep:libmpv2"]
 music-core.workspace = true
 flume.workspace = true
 libmpv2 = { workspace = true, optional = true }
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

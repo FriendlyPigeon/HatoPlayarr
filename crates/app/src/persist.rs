@@ -1,9 +1,11 @@
-//! Saves the play queue and position so the next start picks up where you left off.
+//! Saves the play queue and position so the next start picks up where you left off, and how loud
+//! songs are so they only need measuring once.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use player::Queue;
+use player::{Levels, Queue};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,9 +42,61 @@ pub async fn save(path: PathBuf, session: Session) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// By [`server_key`]: song IDs mean nothing elsewhere.
+#[derive(Default, Serialize, Deserialize)]
+struct LoudnessFile {
+    servers: BTreeMap<String, Levels>,
+}
+
+fn load_loudness(path: &Path) -> LoudnessFile {
+    let Ok(bytes) = std::fs::read(path) else {
+        return LoudnessFile::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        tracing::warn!(%error, "ignoring unreadable saved loudness");
+        LoudnessFile::default()
+    })
+}
+
+pub fn load_levels(path: &Path, server: &str) -> Levels {
+    load_loudness(path)
+        .servers
+        .remove(server)
+        .unwrap_or_default()
+}
+
+/// Leaves what's saved of other servers alone.
+pub fn save_levels(path: &Path, server: String, levels: Levels) -> Result<(), String> {
+    let mut file = load_loudness(path);
+    file.servers.insert(server, levels);
+    let json = serde_json::to_string(&file).map_err(|e| e.to_string())?;
+    crate::settings::write_file(path, &json, false).map_err(|e| format!("{e:#}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn levels_are_kept_for_each_server() {
+        let dir = std::env::temp_dir().join(format!("hatoplayarr-levels-{}", std::process::id()));
+        let path = dir.join("loudness.json");
+        let levels = |lufs: f32| -> Levels {
+            let json = format!(r#"{{"songs": {{"a": {{"lufs": {lufs}, "peak": 1.0}}}}}}"#);
+            serde_json::from_str(&json).unwrap()
+        };
+        assert_eq!(load_levels(&path, "one"), Levels::default());
+
+        save_levels(&path, "one".into(), levels(-8.5)).unwrap();
+        save_levels(&path, "two".into(), levels(-12.0)).unwrap();
+        save_levels(&path, "one".into(), levels(-9.0)).unwrap();
+        assert_eq!(load_levels(&path, "one"), levels(-9.0));
+        assert_eq!(load_levels(&path, "two"), levels(-12.0));
+
+        std::fs::write(&path, "{broken").unwrap();
+        assert_eq!(load_levels(&path, "one"), Levels::default());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn round_trip() {

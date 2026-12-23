@@ -11,7 +11,7 @@ use url::Url;
 use crate::error::{ProviderError, Result};
 use crate::ids::{AlbumId, ArtistId, CoverArtId, Mbid, SongId};
 use crate::library::{
-    AlbumQuery, LibraryCapabilities, LibraryProvider, RandomSongsQuery, SearchLimits,
+    AlbumQuery, LibraryCapabilities, LibraryProvider, RandomSongsQuery, SearchLimits, SongQuery,
 };
 use crate::media::{MediaSource, StreamOptions};
 use crate::model::{Album, AlbumDetail, Artist, ArtistRef, Page, SearchResults, Song};
@@ -197,6 +197,17 @@ impl LibraryProvider for MemoryLibrary {
             .ok_or(ProviderError::NotFound)
     }
 
+    async fn songs(&self, query: &SongQuery) -> Result<Page<Song>> {
+        let items = self
+            .songs
+            .iter()
+            .skip(query.offset as usize)
+            .take(query.limit as usize)
+            .cloned()
+            .collect();
+        Ok(Page::new(items, Some(self.songs.len() as u32)))
+    }
+
     async fn random_songs(&self, query: &RandomSongsQuery) -> Result<Vec<Song>> {
         let matching = self
             .songs
@@ -291,7 +302,7 @@ impl LibraryProvider for MemoryLibrary {
             url,
             headers: Vec::new(),
             duration_hint: song.duration,
-            replay_gain: song.replay_gain,
+            gain_db: None,
         })
     }
 

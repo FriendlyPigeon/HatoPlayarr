@@ -5,16 +5,22 @@
 //! current source ends, the engine moves to the next, without a gap or over a crossfade, and
 //! reports [`EngineEvent::AdvancedToNext`]; the owner then preloads the following track.
 
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub use music_core::MediaSource;
+use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "mpv")]
 mod fade;
 pub mod fake;
 #[cfg(feature = "mpv")]
+mod meter;
+#[cfg(feature = "mpv")]
 mod mpv;
 
+#[cfg(feature = "mpv")]
+pub use crate::meter::MpvMeter;
 #[cfg(feature = "mpv")]
 pub use crate::mpv::{MpvEngine, MpvOptions};
 
@@ -48,14 +54,6 @@ pub enum EngineEvent {
     Error(String),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum ReplayGainMode {
-    #[default]
-    Off,
-    Track,
-    Album,
-}
-
 /// How the engine gets from the current source to the next one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Transition {
@@ -79,7 +77,24 @@ pub trait PlaybackEngine: Send + Sync {
     /// 0.0 to 1.0, perceptual.
     fn set_volume(&self, volume: f32) -> Result<()>;
     fn set_muted(&self, muted: bool) -> Result<()>;
-    fn set_replay_gain(&self, mode: ReplayGainMode) -> Result<()>;
+    /// Change the current source's [`MediaSource::gain_db`] while it plays.
+    fn set_gain(&self, gain_db: Option<f32>) -> Result<()>;
     /// Events, in order. Each engine has one receiver; clone it to share.
     fn events(&self) -> flume::Receiver<EngineEvent>;
+}
+
+/// How loud a whole song is.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Loudness {
+    /// Integrated loudness (EBU R 128), -70 for silence.
+    pub lufs: f32,
+    /// The highest sample; 1.0 is full scale. Compressed formats can go above it.
+    pub peak: f32,
+}
+
+/// Measures songs without playing them.
+pub trait LoudnessMeter: Send + Sync {
+    /// Reads the whole source as fast as it arrives, so it blocks. Gives up with an error soon
+    /// after `cancelled` is set.
+    fn measure(&self, source: &MediaSource, cancelled: &AtomicBool) -> Result<Loudness>;
 }

@@ -4,6 +4,8 @@
 
 pub mod auto_dj;
 mod controller;
+mod levels;
+mod measure;
 pub mod queue;
 pub mod scrobble;
 mod transition;
@@ -12,5 +14,6 @@ pub use auto_dj::{AutoDjMode, AutoDjSettings, AutoDjStrategy};
 pub use controller::{
     PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, spawn,
 };
+pub use levels::{LevelStore, Levels, MeasuringProgress};
 pub use queue::{Content, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 pub use transition::Crossfade;

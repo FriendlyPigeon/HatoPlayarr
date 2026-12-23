@@ -7,11 +7,12 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Fill};
 use music_core::{AcquisitionOptions, NamedOption};
-use player::{AutoDjMode, AutoDjStrategy};
+use player::{AutoDjMode, AutoDjStrategy, LevelStore};
 
 use crate::app::Message;
+use crate::format;
 use crate::router::PageId;
-use crate::settings::{PlaybackSettings, ReplayGain, Settings};
+use crate::settings::{PlaybackSettings, Settings};
 use crate::theme;
 use crate::widgets::{self, page_scroll};
 
@@ -62,7 +63,9 @@ pub enum FormMessage {
     Username(String),
     Password(String),
     Connect,
-    ReplayGain(ReplayGain),
+    EvenVolume(bool),
+    /// Start or stop measuring the whole library.
+    MeasureLibrary(bool),
     Crossfade(bool),
     CrossfadeSeconds(u32),
     CrossfadeCommit,
@@ -116,20 +119,12 @@ const BITRATES: [Bitrate; 5] = [
     Bitrate(Some(128)),
 ];
 
-impl fmt::Display for ReplayGain {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            ReplayGain::Off => "Off",
-            ReplayGain::Track => "Track",
-            ReplayGain::Album => "Album",
-        })
-    }
-}
-
 pub fn view<'a>(
     page: PageId,
     form: &'a Form,
     settings: &'a Settings,
+    // `None` until connected.
+    levels: Option<&LevelStore>,
     lidarr: Option<&'a AcquisitionOptions>,
 ) -> Element<'a, Message> {
     let msg = |m: FormMessage| Message::Settings(m);
@@ -189,6 +184,17 @@ pub fn view<'a>(
     );
 
     let playback = &settings.playback;
+    let even_volume = column![
+        setting(
+            "Even out volume",
+            toggler(playback.even_volume)
+                .on_toggle(|v| Message::Settings(FormMessage::EvenVolume(v)))
+                .into()
+        ),
+        note("Plays every song at a similar volume. Your music files aren't changed."),
+    ]
+    .spacing(4);
+    let measuring = levels.filter(|_| playback.even_volume).map(measure_library);
     let crossfade_length = playback.crossfade.then(|| {
         setting(
             "Crossfade length",
@@ -219,15 +225,8 @@ pub fn view<'a>(
         "Playback",
         "",
         column![
-            setting(
-                "Volume normalization (ReplayGain)",
-                pick_list(
-                    [ReplayGain::Off, ReplayGain::Track, ReplayGain::Album],
-                    Some(playback.replay_gain),
-                    |v| Message::Settings(FormMessage::ReplayGain(v))
-                )
-                .into()
-            ),
+            even_volume,
+            measuring,
             setting(
                 "Crossfade between songs",
                 toggler(playback.crossfade)
@@ -366,6 +365,45 @@ fn setting<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Mes
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
+}
+
+fn note<'a>(line: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    text(line).size(13).color(theme::MUTED).into()
+}
+
+/// Songs are measured shortly before they play; this does all of them at once.
+fn measure_library<'a>(levels: &LevelStore) -> Element<'a, Message> {
+    let progress = levels.progress();
+    let status = match progress {
+        None => {
+            let measured = format::count(levels.measured() as u64, "song", "songs");
+            format!(
+                "{measured} measured so far. The others are measured shortly before they play. \
+                 Measuring them all now takes a while and downloads each one once."
+            )
+        }
+        Some(progress) if progress.total == 0 => "Listing your songs…".into(),
+        Some(progress) => format!("Measured {} of {} songs…", progress.done, progress.total),
+    };
+    let button = button(text(if progress.is_some() {
+        "Stop"
+    } else {
+        "Measure"
+    }))
+    .padding([8, 20])
+    .style(theme::pill)
+    .on_press(Message::Settings(FormMessage::MeasureLibrary(
+        progress.is_none(),
+    )));
+    row![
+        column![text("Measure the whole library"), note(status)]
+            .spacing(4)
+            .width(Fill),
+        button
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 fn lidarr_card<'a>(

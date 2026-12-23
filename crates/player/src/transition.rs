@@ -36,7 +36,7 @@ pub(crate) fn between(current: &Song, next: &Song, crossfade: Crossfade) -> Tran
 }
 
 /// Whether `next` comes right after `current` on the same album.
-fn follows_on_album(current: &Song, next: &Song) -> bool {
+pub(crate) fn follows_on_album(current: &Song, next: &Song) -> bool {
     if current.album_id.is_none() || current.album_id != next.album_id {
         return false;
     }

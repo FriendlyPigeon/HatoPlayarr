@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use audio_engine::{MpvEngine, MpvOptions};
+use audio_engine::{MpvEngine, MpvMeter, MpvOptions};
 use library_subsonic::{NavidromeConfig, NavidromeProvider};
 use music_core::{AlbumQuery, AlbumSort, LibraryProvider, SearchLimits};
 use player::{AutoDjSettings, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent};
@@ -72,7 +72,13 @@ async fn main() -> Result<()> {
     );
 
     let engine = Arc::new(MpvEngine::new(MpvOptions::default())?);
-    let player = player::spawn(engine, library.clone(), None, PlayerConfig::default());
+    let player = player::spawn(
+        engine,
+        Arc::new(MpvMeter),
+        library.clone(),
+        None,
+        PlayerConfig::default(),
+    );
     let mut events = player.subscribe();
     player.send(PlayerCommand::PlayNow {
         songs: detail.songs,
