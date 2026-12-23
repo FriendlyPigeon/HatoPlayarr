@@ -3,7 +3,7 @@
 A desktop music player for [Navidrome](https://www.navidrome.org) that can also get the
 albums you're missing via [Lidarr](https://lidarr.audio).
 
-![An artist page: albums in the library, an album missing from it, and that album downloading in the play queue](docs/screenshot.png)
+![An artist page: albums in the library, an album missing from it, that album downloading in the play queue, and synced lyrics below it](docs/screenshot.png)
 
 *Hato* (鳩) is Japanese for pigeon, and *Playarr* is a nod to the \*arr apps.
 
@@ -22,6 +22,9 @@ albums you're missing via [Lidarr](https://lidarr.audio).
   stuck imports, and can remove a download or search for another release.
 - **Lyrics:** synced lyrics from your server or [LRCLIB](https://lrclib.net). Click a line to
   jump to it.
+- **Side bar your way:** the queue, lyrics and suggestions sit on top of each other. Drag a
+  title bar to reorder them, click it to fold one, and drag the line between two to resize them.
+  Drag the side bar's left edge to make it wider or narrower.
 - **Discord:** optionally shows what you're playing on your Discord profile, with the cover and
   a time bar.
 - **Desktop integration:** media keys, `playerctl` and desktop widgets work through MPRIS.
@@ -105,7 +108,7 @@ Besides your own Navidrome and Lidarr servers, the app contacts:
 | Service | What it's for | What it's sent | Turn it off |
 |---|---|---|---|
 | [ListenBrainz](https://listenbrainz.org) | Similar artists, genres, links, discographies | MusicBrainz IDs of artists and albums | Settings → Discovery |
-| [LRCLIB](https://lrclib.net) | Lyrics your server doesn't have, while lyrics are open | Title, artist, album and length | Settings → Lyrics |
+| [LRCLIB](https://lrclib.net) | Lyrics your server doesn't have, while the Lyrics panel is open | Title, artist, album and length | Settings → Lyrics |
 | Discord, through its app on your computer | Showing what you're playing on your profile | Title, artist, album, the cover's public address and the position in the song | Off until you turn it on in Settings → Discord |
 | [MusicBrainz](https://musicbrainz.org) | A public cover for Discord, for albums the Cover Art Archive doesn't know by ID | Album title and artist | Same as Discord |
 | [Cover Art Archive](https://coverartarchive.org) | A public cover for Discord | MusicBrainz IDs of albums | Same as Discord |

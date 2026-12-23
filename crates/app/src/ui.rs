@@ -1,4 +1,5 @@
-//! The persistent chrome around routed pages: sidebar, player bar, queue panel and toasts.
+//! The persistent chrome around routed pages: sidebar, player bar, the side bar with the queue,
+//! lyrics and suggestions, and toasts.
 
 use std::time::{Duration, Instant};
 
@@ -12,12 +13,13 @@ use player::{
     Content, Origin, PlaybackStatus, PlayerCommand, QueueItem, Repeat, WaitingAlbum, WaitingTrack,
 };
 
-use crate::app::{Acquire, App, Message, PlaylistMessage, QueueTab, SEARCH_INPUT, Toast};
+use crate::app::{Acquire, App, Message, PlaylistMessage, SEARCH_INPUT, Toast};
 use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
 use crate::lyrics;
 use crate::menu::Target;
+use crate::panels::{self, Panel};
 use crate::reorder::{self, ListId};
 use crate::router::Route;
 use crate::screens::lidarr::{artist_route, credit};
@@ -28,7 +30,6 @@ use crate::waiting;
 use crate::widgets::{self, Ink, artist_line, cover, credits, icon_button};
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
-pub const QUEUE_WIDTH: f32 = 360.0;
 const QUEUE_ROW_HEIGHT: f32 = 56.0;
 /// Padding either side of the queue's rows.
 const QUEUE_INSET: f32 = 8.0;
@@ -284,8 +285,8 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
     let auto_dj = snapshot.auto_dj.enabled;
     let volume = app.volume_preview.unwrap_or(snapshot.volume);
     let muted = snapshot.muted;
-    let lyrics_open = app.queue_open && app.queue_tab == QueueTab::Lyrics;
-    let queue_open = app.queue_open && !lyrics_open;
+    let side_open = app.side_open;
+    let lyrics_open = app.lyrics_visible();
     let extras = row![
         button(
             row![
@@ -330,19 +331,19 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
         ))
         .padding(6)
         .style(theme::flat(lyrics_open))
-        .on_press(Message::ShowLyrics),
+        .on_press(Message::ToggleLyrics),
         button(tinted(
             Icon::Queue,
             20.0,
-            Some(if queue_open {
+            Some(if side_open {
                 theme::ACCENT
             } else {
                 theme::MUTED
             })
         ))
         .padding(6)
-        .style(theme::flat(queue_open))
-        .on_press(Message::ToggleQueue),
+        .style(theme::flat(side_open))
+        .on_press(Message::ToggleSide),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -369,29 +370,62 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
     .into()
 }
 
-pub fn queue_panel(app: &App) -> Element<'_, Message> {
+/// The queue, lyrics and suggestions on top of each other, in the order the user likes.
+pub fn side_panel(app: &App) -> Element<'_, Message> {
+    let side = app.panels();
+    let panels = panels::stack(side, app.drag.is_some(), |panel| {
+        let folded = side.is_folded(panel);
+        let (name, caption, content) = match panel {
+            Panel::Queue => ("Queue".to_owned(), None, queue(app)),
+            Panel::Lyrics => (
+                "Lyrics".to_owned(),
+                // While folded, lyrics don't follow what's playing.
+                lyrics::caption(&app.lyrics).filter(|_| !folded),
+                lyrics::view(&app.lyrics),
+            ),
+            Panel::Suggestions => (suggestions_label(app), None, suggestions(app)),
+        };
+        (panel_title(name, caption, folded), content)
+    });
+    container(panels).height(Fill).style(theme::panel).into()
+}
+
+fn panel_title<'a>(name: String, caption: Option<String>, folded: bool) -> Element<'a, Message> {
+    let arrow = if folded { Icon::Folded } else { Icon::Unfolded };
+    let caption = text(caption.unwrap_or_default())
+        .size(12)
+        .color(theme::MUTED)
+        .wrapping(text::Wrapping::None);
+    container(
+        row![
+            tinted(arrow, 18.0, Some(theme::MUTED)),
+            text(name).size(14).wrapping(text::Wrapping::None),
+            container(caption)
+                .width(Fill)
+                .align_x(Alignment::End)
+                .clip(true),
+            tinted(Icon::Grip, 16.0, Some(theme::FAINT)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([0, 10])
+    .center_y(Fill)
+    .into()
+}
+
+/// What's queued, under a line with what's left and the clear actions.
+fn queue(app: &App) -> Element<'_, Message> {
     let queue = &app.snapshot.queue;
-    let tab = |label: String, value: QueueTab| {
-        let selected = app.queue_tab == value;
-        button(text(label).size(14))
-            .padding([6, 12])
-            .style(theme::nav(selected))
-            .on_press(Message::QueueTab(value))
-    };
+    if queue.is_empty() {
+        return widgets::empty("Nothing queued. Play an album or song to start.");
+    }
     let upcoming_dj = queue
         .items()
         .iter()
         .skip(queue.current_index().map_or(0, |i| i + 1))
         .any(|item| item.origin == Origin::AutoDj);
 
-    let tabs = row![
-        tab("Queue".into(), QueueTab::Queue),
-        tab(suggestions_label(app), QueueTab::Suggestions),
-        tab("Lyrics".into(), QueueTab::Lyrics),
-    ]
-    .spacing(4);
-
-    // Second line: what's left, and the clear actions.
     let remaining: Duration = queue
         .items()
         .iter()
@@ -430,10 +464,7 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
                 .has_songs()
                 .then_some(Message::Playlist(PlaylistMessage::SaveQueue)),
         ),
-        action(
-            "Clear",
-            (!queue.is_empty()).then_some(Message::Control(PlayerCommand::Clear)),
-        ),
+        action("Clear", Some(Message::Control(PlayerCommand::Clear))),
     ]
     .spacing(4);
     // The actions go on a line of their own when they don't fit beside the summary.
@@ -444,32 +475,7 @@ pub fn queue_panel(app: &App) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center)
     .wrap();
-
-    let body = match app.queue_tab {
-        QueueTab::Queue if queue.is_empty() => {
-            widgets::empty("Nothing queued. Play an album or song to start.")
-        }
-        QueueTab::Queue => queue_list(app),
-        QueueTab::Suggestions => suggestions(app),
-        QueueTab::Lyrics => lyrics::view(&app.lyrics),
-    };
-
-    let caption = match app.queue_tab {
-        QueueTab::Queue if !queue.is_empty() => Some(header.into()),
-        QueueTab::Lyrics => {
-            lyrics::caption(&app.lyrics).map(|caption| widgets::muted_line(caption, 12.0))
-        }
-        _ => None,
-    };
-    let header: Element<'_, Message> = match caption {
-        Some(caption) => column![tabs, caption].spacing(8).into(),
-        None => tabs.into(),
-    };
-    container(column![container(header).padding([12, 12]), body])
-        .width(QUEUE_WIDTH)
-        .height(Fill)
-        .style(theme::panel)
-        .into()
+    column![container(header).padding([8, 12]), queue_list(app)].into()
 }
 
 fn queue_list(app: &App) -> Element<'_, Message> {

@@ -1,4 +1,4 @@
-//! The Lyrics tab of the side panel, after Feishin's sidebar lyrics: the current song's lyrics
+//! The side bar's Lyrics panel, after Feishin's sidebar lyrics: the current song's lyrics
 //! (the library's own, else an online lyrics database), with the line being sung lit up and
 //! kept in the middle of the panel. Clicking a line seeks to it; scrolling by hand pauses the
 //! following for a couple of seconds.
@@ -289,6 +289,18 @@ impl State {
         }
     }
 
+    /// The view got wider or narrower, so its lines may wrap elsewhere: keep the current one in
+    /// the middle, without animating. Plain lyrics stay where they are.
+    pub fn rewrapped(&mut self, now: Instant) {
+        if self.synced().is_none() || self.paused(now) {
+            return;
+        }
+        self.settle_until = Some(now + SETTLE);
+        self.animation = None;
+        self.stale = true;
+        self.snap = true;
+    }
+
     /// Follow the song again right away (after a line was clicked).
     pub fn resume(&mut self) {
         self.paused_until = None;
@@ -400,13 +412,13 @@ pub async fn find(
     Ok(plain)
 }
 
-/// The line under the tabs: what kind of lyrics these are and where they're from.
+/// Beside the panel's title: what kind of lyrics these are and where they're from.
 pub fn caption(state: &State) -> Option<String> {
     let found = state.found()?;
     let kind = if found.lyrics.synced {
-        "Synced lyrics"
+        "Synced"
     } else {
-        "Lyrics"
+        "Not synced"
     };
     Some(format!("{kind} · {}", found.source))
 }
@@ -418,7 +430,11 @@ pub fn view(state: &State) -> Element<'_, Message> {
         Status::Failed(error) => container(
             column![
                 text("Couldn't look up lyrics").size(14),
-                text(error).size(12).color(theme::MUTED),
+                // Errors can have long addresses in them.
+                text(error)
+                    .size(12)
+                    .color(theme::MUTED)
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .spacing(6)
             .padding(24)

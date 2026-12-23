@@ -64,6 +64,15 @@ pub fn panel(_theme: &Theme) -> container::Style {
     container::Style::default().background(SURFACE)
 }
 
+/// The bar with a panel's title, `lit` under the pointer.
+pub fn panel_title(lit: bool) -> Color {
+    if lit {
+        Color::from_rgb(0.176, 0.184, 0.208)
+    } else {
+        SURFACE_RAISED
+    }
+}
+
 pub fn card(_theme: &Theme) -> container::Style {
     container::Style {
         border: Border {

@@ -1,7 +1,7 @@
-//! The queue panel's Suggestions: artists similar to the one playing that aren't in the library.
+//! The side bar's Suggestions: artists similar to the one playing that aren't in the library.
 //!
 //! Looked up from the similarity provider (ListenBrainz) whenever the playing artist changes
-//! while the panel is open, the same lookup the artist page does. Only the artist's MusicBrainz
+//! while the side bar is open, the same lookup the artist page does. Only the artist's MusicBrainz
 //! ID is sent, and the provider caches answers for a day. When the library has no ID for the
 //! artist, the app finds it by name through Lidarr first.
 

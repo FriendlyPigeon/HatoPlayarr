@@ -10,6 +10,8 @@ use directories::ProjectDirs;
 use player::{AutoDjSettings, Crossfade};
 use serde::{Deserialize, Serialize};
 
+use crate::panels::SidePanel;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -20,6 +22,7 @@ pub struct Settings {
     pub discovery: DiscoverySettings,
     pub lyrics: LyricsSettings,
     pub discord: DiscordSettings,
+    pub side_panel: SidePanel,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

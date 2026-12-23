@@ -12,6 +12,7 @@ mod images;
 mod lyrics;
 mod media_controls;
 mod menu;
+mod panels;
 mod persist;
 mod player_bridge;
 mod pointer;

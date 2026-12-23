@@ -34,6 +34,7 @@ use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
 use crate::media_controls::{self, Mpris};
 use crate::menu::{self, Menu, Target};
+use crate::panels::{self, Panel, SidePanel};
 use crate::persist::{self, Session};
 use crate::player_bridge;
 use crate::pointer;
@@ -88,7 +89,7 @@ pub enum Message {
     Connected(Result<Connection, String>),
     LidarrConnected(Result<LidarrConnection, String>),
     LibraryArtistsLoaded(Result<Vec<Artist>, String>),
-    /// Similar artists for the Suggestions tab, for the artist with this MBID.
+    /// Similar artists for the Suggestions panel, for the artist with this MBID.
     SuggestionsLoaded(Mbid, Result<Vec<SimilarArtist>, String>),
     /// Lidarr's search for an artist's MusicBrainz ID by (normalized) name finished.
     ArtistMbidFound {
@@ -168,10 +169,11 @@ pub enum Message {
     VolumeCommit,
     MediaKey(MediaControlEvent),
 
-    ToggleQueue,
-    QueueTab(QueueTab),
-    /// Open the side panel on the lyrics, or close it if they're showing.
-    ShowLyrics,
+    /// Open or close the side bar with the queue, lyrics and suggestions.
+    ToggleSide,
+    Panels(panels::Event),
+    /// Fold the lyrics, or unfold them, opening the side bar if need be.
+    ToggleLyrics,
     Lyrics(lyrics::Event),
     Presence(presence::Event),
     QueueScrolled(Viewport),
@@ -180,6 +182,7 @@ pub enum Message {
     SaveTick,
     Saved(Result<(), String>),
     CloseRequested(window::Id),
+    WindowResized,
     /// Only sent where media keys need the window, see [`media_controls::NEEDS_WINDOW`].
     WindowOpened(window::Id),
     WindowHandle(Option<isize>),
@@ -293,14 +296,6 @@ pub enum Placement {
     Last,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QueueTab {
-    #[default]
-    Queue,
-    Suggestions,
-    Lyrics,
-}
-
 pub struct Toast {
     pub id: u64,
     pub text: String,
@@ -335,12 +330,12 @@ pub struct App {
     pub router: Router,
     pub images: Images,
     pub search: String,
-    pub queue_open: bool,
-    pub queue_tab: QueueTab,
+    /// The side bar with the queue, lyrics and suggestions is showing.
+    pub side_open: bool,
     pub queue_scroll: f32,
     pub toasts: Vec<Toast>,
     next_toast: u64,
-    /// Artists similar to the playing one that aren't in the library (the queue panel's tab).
+    /// Artists similar to the playing one that aren't in the library (a panel in the side bar).
     pub suggestions: Option<Suggestions>,
     /// MusicBrainz IDs Lidarr found by artist name (normalized) for artists the library has none
     /// for; `None` when it found no single match.
@@ -430,8 +425,7 @@ impl App {
             router: Router::default(),
             images: Images::new(cover_cache),
             search: String::new(),
-            queue_open: false,
-            queue_tab: QueueTab::Queue,
+            side_open: false,
             queue_scroll: 0.0,
             toasts: Vec::new(),
             next_toast: 0,
@@ -525,6 +519,9 @@ impl App {
             subscriptions.push(mpris.events().map(Message::MediaKey));
         } else if media_controls::NEEDS_WINDOW {
             subscriptions.push(window::open_events().map(Message::WindowOpened));
+        }
+        if self.lyrics_visible() {
+            subscriptions.push(window::resize_events().map(|_| Message::WindowResized));
         }
         if self.lyrics.animating() {
             subscriptions
@@ -858,31 +855,17 @@ impl App {
             }
             Message::MediaKey(event) => self.media_key(event),
 
-            Message::ToggleQueue => {
-                if self.lyrics_visible() {
-                    // The queue button shows the queue; it closes the panel only from there.
-                    self.queue_tab = QueueTab::Queue;
-                    return Task::none();
-                }
-                self.queue_open = !self.queue_open;
-                self.panel_changed()
+            Message::WindowResized => self.lyrics_rewrapped(),
+            Message::ToggleSide => {
+                self.side_open = !self.side_open;
+                self.side_changed()
             }
-            Message::QueueTab(tab) => {
-                if self.queue_tab == tab {
-                    return Task::none();
-                }
-                self.queue_tab = tab;
-                self.panel_changed()
+            Message::ToggleLyrics => {
+                let show = !self.lyrics_visible();
+                self.side_open = true;
+                self.fold_panel(Panel::Lyrics, !show)
             }
-            Message::ShowLyrics => {
-                if self.lyrics_visible() {
-                    self.queue_open = false;
-                    return Task::none();
-                }
-                self.queue_open = true;
-                self.queue_tab = QueueTab::Lyrics;
-                self.panel_changed()
-            }
+            Message::Panels(event) => self.panels_event(event),
             Message::Lyrics(event) => self.lyrics_event(event),
             Message::Presence(presence::Event::AlbumFound(album, ids)) => {
                 self.presence.albums.insert(album, ids);
@@ -1022,8 +1005,8 @@ impl App {
             ui::sidebar(self),
             container(content).width(Fill).height(Fill)
         ];
-        if self.queue_open {
-            main = main.push(ui::queue_panel(self));
+        if self.side_open {
+            main = main.push(ui::side_panel(self));
         }
         let layout = column![main.height(Fill), ui::player_bar(self)];
         let mut layers: Vec<Element<'_, Message>> = vec![layout.into()];
@@ -2679,8 +2662,13 @@ impl App {
 
     // --- Lyrics ---
 
-    fn lyrics_visible(&self) -> bool {
-        self.queue_open && self.queue_tab == QueueTab::Lyrics
+    /// How the panels in the side bar are laid out.
+    pub fn panels(&self) -> &SidePanel {
+        &self.settings.side_panel
+    }
+
+    pub fn lyrics_visible(&self) -> bool {
+        self.side_open && !self.settings.side_panel.is_folded(Panel::Lyrics)
     }
 
     /// Where playback is now: the last report plus the time since, while playing.
@@ -2693,8 +2681,49 @@ impl App {
         }
     }
 
-    /// The side panel opened or switched tabs.
-    fn panel_changed(&mut self) -> Task<Message> {
+    fn panels_event(&mut self, event: panels::Event) -> Task<Message> {
+        match event {
+            panels::Event::Toggle(panel) => {
+                let folded = self.settings.side_panel.is_folded(panel);
+                return self.fold_panel(panel, !folded);
+            }
+            panels::Event::Move { panel, to } => self.settings.side_panel.move_to(panel, to),
+            panels::Event::Resize(open) => {
+                self.settings.side_panel.resize(&open);
+                // Saved once the line is let go.
+                return Task::none();
+            }
+            panels::Event::Widen(width) => {
+                self.settings.side_panel.set_width(width);
+                return self.lyrics_rewrapped();
+            }
+            panels::Event::Resized => {}
+        }
+        self.save_settings()
+    }
+
+    /// The side bar's width changed, or may have with the window's.
+    fn lyrics_rewrapped(&mut self) -> Task<Message> {
+        if !self.lyrics_visible() {
+            return Task::none();
+        }
+        let now = Instant::now();
+        self.lyrics.rewrapped(now);
+        self.lyrics.sync(self.playback_position(), now)
+    }
+
+    fn fold_panel(&mut self, panel: Panel, folded: bool) -> Task<Message> {
+        self.settings.side_panel.fold(panel, folded);
+        let saved = self.save_settings();
+        if panel == Panel::Lyrics {
+            Task::batch([saved, self.side_changed()])
+        } else {
+            saved
+        }
+    }
+
+    /// The side bar opened, or the lyrics in it did.
+    fn side_changed(&mut self) -> Task<Message> {
         let suggestions = self.refresh_suggestions(false);
         if !self.lyrics_visible() {
             return suggestions;
@@ -2703,10 +2732,10 @@ impl App {
         Task::batch([suggestions, self.refresh_lyrics()])
     }
 
-    /// While the queue panel is open, look up artists similar to the one playing, unless they
+    /// While the side bar is open, look up artists similar to the one playing, unless they
     /// are already there for that artist. `force` looks again anyway (the setting changed).
     fn refresh_suggestions(&mut self, force: bool) -> Task<Message> {
-        if !self.queue_open {
+        if !self.side_open {
             return Task::none();
         }
         let seed = self

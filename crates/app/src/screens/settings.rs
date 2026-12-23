@@ -304,7 +304,7 @@ pub fn view<'a>(
     let discovery = card(
         "Discovery",
         "Similar artists, genres and discographies come from ListenBrainz (listenbrainz.org). \
-         Used for Auto DJ, artist pages and the queue panel's Suggestions (artists similar to \
+         Used for Auto DJ, artist pages and the side bar's Suggestions (artists similar to \
          what's playing that you don't have); only artist IDs are sent.",
         setting(
             "Use ListenBrainz for similar artists and artist details",
