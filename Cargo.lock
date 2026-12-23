@@ -153,6 +153,7 @@ dependencies = [
  "lyrics-lrclib",
  "music-core",
  "player",
+ "presence-discord",
  "rand 0.10.5",
  "reqwest",
  "serde",
@@ -3600,6 +3601,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
  "zerocopy",
+]
+
+[[package]]
+name = "presence-discord"
+version = "0.1.0"
+dependencies = [
+ "music-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
+ "wiremock",
 ]
 
 [[package]]

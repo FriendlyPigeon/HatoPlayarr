@@ -15,6 +15,7 @@ library-subsonic = { path = "crates/library-subsonic" }
 acquire-lidarr = { path = "crates/acquire-lidarr" }
 similar-listenbrainz = { path = "crates/similar-listenbrainz" }
 lyrics-lrclib = { path = "crates/lyrics-lrclib" }
+presence-discord = { path = "crates/presence-discord" }
 audio-engine = { path = "crates/audio-engine" }
 player = { path = "crates/player" }
 discovery = { path = "crates/discovery" }

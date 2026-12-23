@@ -6,7 +6,7 @@ use iced::widget::{
     Space, button, checkbox, column, container, pick_list, row, slider, text, text_input, toggler,
 };
 use iced::{Alignment, Element, Fill};
-use music_core::{AcquisitionOptions, NamedOption};
+use music_core::{AcquisitionOptions, NamedOption, PresenceStatus};
 use player::{AutoDjMode, AutoDjStrategy, LevelStore};
 
 use crate::app::Message;
@@ -86,6 +86,7 @@ pub enum FormMessage {
     LidarrSearchNow(bool),
     ListenBrainz(bool),
     LrcLib(bool),
+    Discord(bool),
 }
 
 /// A Lidarr profile in a pick list.
@@ -126,6 +127,8 @@ pub fn view<'a>(
     // `None` until connected.
     levels: Option<&LevelStore>,
     lidarr: Option<&'a AcquisitionOptions>,
+    // `None` while showing it is turned off.
+    presence: Option<PresenceStatus>,
 ) -> Element<'a, Message> {
     let msg = |m: FormMessage| Message::Settings(m);
 
@@ -322,6 +325,24 @@ pub fn view<'a>(
         ),
     );
 
+    let discord = card(
+        "Discord",
+        "Shows the artist, song and album on your Discord profile while music plays, to everyone \
+         who can see it. Covers come from the Cover Art Archive (coverartarchive.org) by the \
+         album's MusicBrainz ID. Albums that aren't found that way are looked up on MusicBrainz \
+         (musicbrainz.org) by artist and title.",
+        column![
+            setting(
+                "Show what you're playing on Discord",
+                toggler(settings.discord.show_playing)
+                    .on_toggle(|v| Message::Settings(FormMessage::Discord(v)))
+                    .into(),
+            ),
+            presence.map(discord_status),
+        ]
+        .spacing(4),
+    );
+
     page_scroll(
         page,
         column![
@@ -331,7 +352,8 @@ pub fn view<'a>(
             playback_card,
             auto_dj,
             discovery,
-            lyrics
+            lyrics,
+            discord
         ]
         .spacing(20)
         .max_width(720),
@@ -369,6 +391,24 @@ fn setting<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Mes
 
 fn note<'a>(line: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(line).size(13).color(theme::MUTED).into()
+}
+
+fn discord_status<'a>(status: PresenceStatus) -> Element<'a, Message> {
+    let (line, color) = match status {
+        PresenceStatus::Connecting => ("Looking for Discord…".into(), theme::MUTED),
+        PresenceStatus::Connected => ("Connected to Discord".into(), theme::SUCCESS),
+        PresenceStatus::NotFound => (
+            "Can't find Discord. Its desktop app has to be running on this computer. In Vesktop, \
+             also turn on “Rich Presence” in Vesktop's own settings."
+                .into(),
+            theme::MUTED,
+        ),
+        PresenceStatus::Refused(reason) => (
+            format!("Discord refused the connection: {reason}"),
+            theme::DANGER,
+        ),
+    };
+    text(line).size(13).color(color).into()
 }
 
 /// Songs are measured shortly before they play; this does all of them at once.

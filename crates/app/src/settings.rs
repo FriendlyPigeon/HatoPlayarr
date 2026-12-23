@@ -19,6 +19,7 @@ pub struct Settings {
     pub auto_dj: AutoDjSettings,
     pub discovery: DiscoverySettings,
     pub lyrics: LyricsSettings,
+    pub discord: DiscordSettings,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -153,6 +154,13 @@ impl Default for LyricsSettings {
     fn default() -> Self {
         Self { lrclib: true }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscordSettings {
+    /// Show what's playing on the user's Discord profile. Others see it, so only when asked to.
+    pub show_playing: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -298,13 +306,14 @@ mod tests {
     }
 
     #[test]
-    fn crossfade_and_even_volume_are_off_until_turned_on() {
+    fn new_features_are_off_until_turned_on() {
         // A file from before they existed.
         let old: Settings =
             toml::from_str("[playback]\nvolume = 0.35\nreplay_gain = \"off\"\n").unwrap();
         assert_eq!(old.playback.volume, 0.35);
         assert!(!old.playback.even_volume);
         assert_eq!(old.playback.crossfade(), None);
+        assert!(!old.discord.show_playing);
 
         let edited = |seconds| PlaybackSettings {
             crossfade: true,

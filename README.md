@@ -22,6 +22,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
   stuck imports, and can remove a download or search for another release.
 - **Lyrics:** synced lyrics from your server or [LRCLIB](https://lrclib.net). Click a line to
   jump to it.
+- **Discord:** optionally shows what you're playing on your Discord profile, with the cover and
+  a time bar.
 - **Desktop integration:** media keys, `playerctl` and desktop widgets work through MPRIS.
   On Windows, media keys use the system's own media controls. The queue is still there after
   a restart.
@@ -104,10 +106,13 @@ Besides your own Navidrome and Lidarr servers, the app contacts:
 |---|---|---|---|
 | [ListenBrainz](https://listenbrainz.org) | Similar artists, genres, links, discographies | MusicBrainz IDs of artists and albums | Settings → Discovery |
 | [LRCLIB](https://lrclib.net) | Lyrics your server doesn't have, while lyrics are open | Title, artist, album and length | Settings → Lyrics |
+| Discord, through its app on your computer | Showing what you're playing on your profile | Title, artist, album, the cover's public address and the position in the song | Off until you turn it on in Settings → Discord |
+| [MusicBrainz](https://musicbrainz.org) | A public cover for Discord, for albums the Cover Art Archive doesn't know by ID | Album title and artist | Same as Discord |
+| [Cover Art Archive](https://coverartarchive.org) | A public cover for Discord | MusicBrainz IDs of albums | Same as Discord |
 | Image hosts such as the [Cover Art Archive](https://coverartarchive.org) | Covers for music you don't have, and some artist photos | The image's address | – |
 
-Neither ListenBrainz nor LRCLIB needs an account. Scrobbles go only to your Navidrome server,
-which may pass them on if you've set that up there.
+Your server's address never goes to Discord. Only Discord needs an account. Scrobbles go only to
+your Navidrome server, which may pass them on if you've set that up there.
 
 ## Development
 
@@ -134,6 +139,7 @@ Only `app` knows which services are in use.
 | `acquire-lidarr` | Getting music: Lidarr |
 | `similar-listenbrainz` | Similar artists and artist details: ListenBrainz |
 | `lyrics-lrclib` | Lyrics: LRCLIB |
+| `presence-discord` | Showing what's playing: Discord |
 | `audio-engine` | Playback through libmpv |
 | `player` | The queue, playback control, scrobbling and Auto DJ |
 | `discovery` | Works out what's missing from the library and when it arrives |
@@ -147,12 +153,15 @@ These environment variables help with testing:
 | `HATOPLAYARR_LISTENBRAINZ_URL` | Another similar-artists endpoint |
 | `HATOPLAYARR_LISTENBRAINZ_API_URL` | Another ListenBrainz API root |
 | `HATOPLAYARR_LRCLIB_URL` | Another LRCLIB API root |
+| `HATOPLAYARR_DISCORD_SOCKET` | Another socket (named pipe on Windows) to look for Discord at |
+| `HATOPLAYARR_MUSICBRAINZ_URL` | Another MusicBrainz API root |
+| `HATOPLAYARR_COVER_ART_URL` | Another Cover Art Archive |
 | `RUST_LOG` | Log filter, for example `info,hatoplayarr=debug` |
 
 ## Credits and license
 
 The Lidarr support, similar artists and much of how the player behaves come from a fork of
 [Feishin](https://github.com/jeffvli/feishin). Icons are Google's Material Design icons
-(Apache 2.0). HatoPlayarr isn't affiliated with Navidrome or Lidarr.
+(Apache 2.0). HatoPlayarr isn't affiliated with Navidrome, Lidarr or Discord.
 
 Licensed under the [GNU General Public License v3.0](LICENSE).

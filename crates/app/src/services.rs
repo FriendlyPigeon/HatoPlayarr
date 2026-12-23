@@ -10,14 +10,17 @@ use library_subsonic::{NavidromeConfig, NavidromeProvider};
 use lyrics_lrclib::LrcLib;
 use music_core::{
     AcquisitionOptions, AcquisitionProvider, ArtistProfileProvider, LibraryProvider,
-    LyricsProvider, ProviderError, SimilarityProvider,
+    LyricsProvider, Presence, ProviderError, SimilarityProvider,
 };
+use presence_discord::Discord;
 use similar_listenbrainz::{ListenBrainz, ListenBrainzProfiles};
 use url::Url;
 
 use crate::settings::{NavidromeSettings, PlaybackSettings};
 
 const CLIENT_NAME: &str = "hatoplayarr";
+/// HatoPlayarr at discord.com/developers. Not a secret.
+const DISCORD_APPLICATION: &str = "1585402633307300023";
 
 /// A verified connection to the library server.
 #[derive(Clone)]
@@ -197,6 +200,28 @@ pub fn online_lyrics(enabled: bool) -> Option<Arc<dyn LyricsProvider>> {
         None => LrcLib::new(),
     };
     Some(Arc::new(provider))
+}
+
+/// Shows what's playing on Discord; `None` when turned off. Has to be called inside a tokio
+/// runtime. `HATOPLAYARR_DISCORD_SOCKET` is a pretend Discord for tests, and
+/// `HATOPLAYARR_MUSICBRAINZ_URL` and `HATOPLAYARR_COVER_ART_URL` are other places to look for
+/// covers.
+pub fn presence(enabled: bool) -> Option<Arc<dyn Presence>> {
+    if !enabled {
+        return None;
+    }
+    let mut options = presence_discord::Options::new(DISCORD_APPLICATION);
+    if let Some(socket) = std::env::var_os("HATOPLAYARR_DISCORD_SOCKET") {
+        options.addresses = vec![socket.into()];
+    }
+    let url = |name| std::env::var(name).ok()?.parse().ok();
+    if let Some(url) = url("HATOPLAYARR_MUSICBRAINZ_URL") {
+        options.covers.musicbrainz = url;
+    }
+    if let Some(url) = url("HATOPLAYARR_COVER_ART_URL") {
+        options.covers.cover_art_archive = url;
+    }
+    Some(Arc::new(Discord::new(options)))
 }
 
 pub fn create_engine(settings: &PlaybackSettings) -> Result<Arc<dyn PlaybackEngine>, String> {

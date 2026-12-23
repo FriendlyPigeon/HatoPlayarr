@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <rect width="1024" height="1024" fill="#24262b"/>
+  <circle cx="512" cy="512" r="420" fill="#0c0d10"/>
+  <g fill="none" stroke="#2d3038" stroke-width="7">
+    <circle cx="512" cy="512" r="372"/>
+    <circle cx="512" cy="512" r="324"/>
+    <circle cx="512" cy="512" r="276"/>
+    <circle cx="512" cy="512" r="228"/>
+  </g>
+  <!-- Light catching the grooves. -->
+  <g fill="#ffffff" fill-opacity="0.09">
+    <path d="M512 512 L632 110 A420 420 0 0 1 792 199 Z"/>
+    <path d="M512 512 L392 914 A420 420 0 0 1 232 825 Z"/>
+  </g>
+  <circle cx="512" cy="512" r="168" fill="#6b8cff"/>
+  <circle cx="512" cy="512" r="26" fill="#24262b"/>
+</svg>

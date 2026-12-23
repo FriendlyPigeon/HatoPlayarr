@@ -16,6 +16,7 @@ library-subsonic.workspace = true
 acquire-lidarr.workspace = true
 similar-listenbrainz.workspace = true
 lyrics-lrclib.workspace = true
+presence-discord.workspace = true
 discovery.workspace = true
 audio-engine.workspace = true
 player.workspace = true

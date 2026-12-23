@@ -37,6 +37,7 @@ use crate::menu::{self, Menu, Target};
 use crate::persist::{self, Session};
 use crate::player_bridge;
 use crate::pointer;
+use crate::presence;
 use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
@@ -172,6 +173,7 @@ pub enum Message {
     /// Open the side panel on the lyrics, or close it if they're showing.
     ShowLyrics,
     Lyrics(lyrics::Event),
+    Presence(presence::Event),
     QueueScrolled(Viewport),
     DismissToast(u64),
     Keyboard(keyboard::Event),
@@ -350,6 +352,7 @@ pub struct App {
     profiles: Option<Arc<dyn ArtistProfileProvider>>,
     online_lyrics: Option<Arc<dyn LyricsProvider>>,
     pub lyrics: lyrics::State,
+    presence: presence::State,
     pub library_artists: LibraryArtists,
     pub pending: HashSet<Mbid>,
     pub requested: HashSet<Mbid>,
@@ -439,6 +442,7 @@ impl App {
             profiles: None,
             online_lyrics: None,
             lyrics: lyrics::State::new(),
+            presence: presence::State::default(),
             library_artists: LibraryArtists::default(),
             pending: HashSet::new(),
             requested: HashSet::new(),
@@ -459,6 +463,7 @@ impl App {
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
         app.profiles = services::artist_profiles(app.settings.discovery.listenbrainz);
         app.online_lyrics = services::online_lyrics(app.settings.lyrics.lrclib);
+        app.presence.service = services::presence(app.settings.discord.show_playing);
 
         let mut tasks: Vec<_> = problems
             .into_iter()
@@ -879,6 +884,10 @@ impl App {
                 self.panel_changed()
             }
             Message::Lyrics(event) => self.lyrics_event(event),
+            Message::Presence(presence::Event::AlbumFound(album, ids)) => {
+                self.presence.albums.insert(album, ids);
+                self.update_presence()
+            }
             Message::QueueScrolled(viewport) => {
                 self.queue_scroll = viewport.absolute_offset().y;
                 Task::none()
@@ -976,6 +985,7 @@ impl App {
                     &self.settings,
                     self.player.is_some().then_some(&self.levels),
                     self.lidarr.as_ref().map(|lidarr| &lidarr.options),
+                    self.presence.status(),
                 ),
                 Screen::RemoteArtist(state) => remote_artist::view(
                     page,
@@ -1594,6 +1604,7 @@ impl App {
         }
         // Every ID from the old server is meaningless now.
         self.images.clear();
+        self.presence.albums.clear();
         self.suggestions = None;
         self.library_artists = LibraryArtists::default();
         self.playlists = None;
@@ -1752,6 +1763,11 @@ impl App {
                 self.online_lyrics = services::online_lyrics(on);
                 self.lyrics.clear();
                 Task::batch([self.save_settings(), self.refresh_lyrics()])
+            }
+            FormMessage::Discord(on) => {
+                self.settings.discord.show_playing = on;
+                self.presence.service = services::presence(on);
+                Task::batch([self.save_settings(), self.update_presence()])
             }
         }
     }
@@ -3555,7 +3571,7 @@ impl App {
                     (Task::none(), self.sync_lyrics(), Task::none())
                 };
                 self.update_mpris();
-                return Task::batch([cover, lyrics, suggestions]);
+                return Task::batch([cover, lyrics, suggestions, self.update_presence()]);
             }
             PlayerEvent::Position { position, duration } => {
                 self.position = position;
@@ -3563,7 +3579,8 @@ impl App {
                 if duration.is_some() {
                     self.duration = duration;
                 }
-                return self.sync_lyrics();
+                // Seeking only shows here.
+                return Task::batch([self.sync_lyrics(), self.update_presence()]);
             }
             PlayerEvent::TrackChanged(_) => {}
             PlayerEvent::AutoDjAdded { .. } => {}
@@ -3590,6 +3607,19 @@ impl App {
         match self.mpris_cover.clone() {
             Some(key) => self.load_image(key),
             None => Task::none(),
+        }
+    }
+
+    /// Show what's playing on Discord, if that's turned on.
+    fn update_presence(&mut self) -> Task<Message> {
+        let album = self
+            .presence
+            .update(&self.snapshot, self.position, self.duration);
+        match (album, self.library.clone()) {
+            (Some(album), Some(library)) => {
+                Task::perform(presence::look_up(library, album), Message::Presence)
+            }
+            _ => Task::none(),
         }
     }
 
