@@ -29,7 +29,7 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 ## Requirements
 
 - Linux; it's developed on NixOS with sway. There's also an **experimental** version for
-  64-bit Windows 10 and newer, tested in Wine but not yet on a real Windows PC.
+  64-bit Windows 10 and newer.
 - A Navidrome server. Other OpenSubsonic servers mostly work too.
 - Lidarr, only if you want to find and download missing music.
 
