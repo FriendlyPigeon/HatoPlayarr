@@ -160,7 +160,54 @@ fn sidebar_playlists(app: &App) -> Element<'_, Message> {
         .into()
 }
 
+/// Space between the player bar's three parts.
+const BAR_SPACING: f32 = 16.0;
+
+/// What the right end of the player bar shows. Its buttons always stay; the volume slider and
+/// the "Auto DJ" text make room for them in narrow windows.
+#[derive(Debug, PartialEq)]
+struct BarEnd {
+    width: f32,
+    auto_dj_text: bool,
+    volume_slider: Option<f32>,
+}
+
+impl BarEnd {
+    const BUTTON: f32 = 32.0;
+    const AUTO_DJ: f32 = 38.0;
+    /// With room to spare, as fonts differ.
+    const AUTO_DJ_TEXT: f32 = 54.0;
+    const SPACING: f32 = 8.0;
+    const SLIDER: f32 = 110.0;
+    /// Auto DJ, mute, lyrics and queue.
+    const BUTTONS: f32 = Self::AUTO_DJ + 3.0 * (Self::SPACING + Self::BUTTON);
+
+    /// In a player bar whose contents are `bar` wide.
+    fn fit(bar: f32) -> Self {
+        // The parts share the bar 3:4:3, until this one needs more.
+        let width = ((bar - 2.0 * BAR_SPACING) * 0.3).max(Self::BUTTONS);
+        let spare = width - Self::BUTTONS - Self::SPACING;
+        let slider =
+            |room: f32, least: f32| (room >= least).then(|| room.min(Self::SLIDER).floor());
+        let beside_text = slider(spare - Self::AUTO_DJ_TEXT, 70.0);
+        Self {
+            width,
+            auto_dj_text: beside_text.is_some(),
+            volume_slider: beside_text.or_else(|| slider(spare, 40.0)),
+        }
+    }
+}
+
 pub fn player_bar(app: &App) -> Element<'_, Message> {
+    container(responsive(|size| player_bar_contents(app, size.width)))
+        .padding([10, 16])
+        .height(88)
+        .width(Fill)
+        .style(theme::player_bar)
+        .into()
+}
+
+fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     let snapshot = &app.snapshot;
     let current = snapshot.current();
     let control = |command: PlayerCommand| Some(Message::Control(command));
@@ -281,7 +328,8 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    // Right: Auto DJ, volume, queue.
+    // Right: Auto DJ, volume, lyrics, queue.
+    let end = BarEnd::fit(width);
     let auto_dj = snapshot.auto_dj.enabled;
     let volume = app.volume_preview.unwrap_or(snapshot.volume);
     let muted = snapshot.muted;
@@ -295,7 +343,8 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
                     18.0,
                     Some(if auto_dj { theme::ACCENT } else { theme::MUTED })
                 ),
-                text("Auto DJ").size(12)
+                end.auto_dj_text
+                    .then(|| text("Auto DJ").size(12).wrapping(text::Wrapping::None))
             ]
             .spacing(6)
             .align_y(Alignment::Center)
@@ -315,11 +364,13 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
         .padding(6)
         .style(theme::flat(false))
         .on_press(Message::Control(PlayerCommand::SetMuted(!muted))),
-        slider(0.0..=1.0, volume, Message::VolumePreview)
-            .on_release(Message::VolumeCommit)
-            .step(0.01_f32)
-            .width(110)
-            .style(theme::seek_slider),
+        end.volume_slider.map(|width| {
+            slider(0.0..=1.0, volume, Message::VolumePreview)
+                .on_release(Message::VolumeCommit)
+                .step(0.01_f32)
+                .width(width)
+                .style(theme::seek_slider)
+        }),
         button(tinted(
             Icon::Lyrics,
             20.0,
@@ -345,28 +396,21 @@ pub fn player_bar(app: &App) -> Element<'_, Message> {
         .style(theme::flat(side_open))
         .on_press(Message::ToggleSide),
     ]
-    .spacing(8)
+    .spacing(BarEnd::SPACING)
     .align_y(Alignment::Center);
 
-    container(
-        row![
-            container(now_playing).width(Length::FillPortion(3)),
-            column![transport, seek]
-                .spacing(4)
-                .align_x(Alignment::Center)
-                .width(Length::FillPortion(4))
-                .max_width(680),
-            container(extras)
-                .width(Length::FillPortion(3))
-                .align_x(Alignment::End),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 16])
-    .height(88)
-    .width(Fill)
-    .style(theme::player_bar)
+    row![
+        container(now_playing).width(Length::FillPortion(3)),
+        column![transport, seek]
+            .spacing(4)
+            .align_x(Alignment::Center)
+            .width(Length::FillPortion(4))
+            .max_width(680),
+        container(extras).width(end.width).align_x(Alignment::End),
+    ]
+    .spacing(BAR_SPACING)
+    .height(Fill)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -820,5 +864,35 @@ fn suggestions_label(app: &App) -> String {
         "Suggestions".into()
     } else {
         format!("Suggestions · {count}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_player_bar_makes_room_for_its_buttons() {
+        let wide = BarEnd::fit(1568.0);
+        assert_eq!((wide.auto_dj_text, wide.volume_slider), (true, Some(110.0)));
+        // Half of a 1080p screen: no text, but still the whole slider.
+        let half = BarEnd::fit(928.0);
+        assert_eq!(
+            (half.auto_dj_text, half.volume_slider),
+            (false, Some(102.0)),
+            "{half:?}"
+        );
+
+        for bar in (0..3000).map(|bar| bar as f32) {
+            let end = BarEnd::fit(bar);
+            let text = if end.auto_dj_text {
+                BarEnd::AUTO_DJ_TEXT
+            } else {
+                0.0
+            };
+            let slider = end.volume_slider.map_or(0.0, |w| w + BarEnd::SPACING);
+            assert!(BarEnd::BUTTONS + text + slider <= end.width, "{end:?}");
+        }
+        assert_eq!(BarEnd::fit(300.0).volume_slider, None);
     }
 }
