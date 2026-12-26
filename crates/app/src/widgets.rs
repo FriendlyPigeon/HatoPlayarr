@@ -27,7 +27,7 @@ pub const CARD_SIZE: f32 = 176.0;
 const CARD_MIN_WIDTH: f32 = 168.0;
 const CARD_GAP: f32 = 20.0;
 /// Title + subtitle under each card's cover.
-const CARD_TEXT_HEIGHT: f32 = 46.0;
+pub const CARD_TEXT_HEIGHT: f32 = 46.0;
 /// Rows rendered above and below the visible ones, so fast scrolling doesn't flash empty.
 const OVERSCAN_ROWS: usize = 2;
 /// How long the pointer rests on a button before its tooltip appears.

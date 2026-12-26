@@ -47,8 +47,8 @@ use crate::screens::profile::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
-    Screen, activity, album, albums, artist, artists, home, playlist, playlists, remote_album,
-    remote_artist, search, songs,
+    Screen, activity, album, albums, artist, artists, favorites, home, playlist, playlists,
+    remote_album, remote_artist, search, songs,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{self, NavidromeSettings, Paths, Settings};
@@ -215,6 +215,7 @@ pub enum PageMessage {
         result: Result<ResultPage<Song>, String>,
     },
     SongsSort(SongSort),
+    FavoritesLoaded(Result<SearchResults, String>),
     SearchLoaded(Result<SearchResults, String>),
     PlaylistLoaded(Result<PlaylistDetail, String>),
     /// Play the page's song list starting at this index.
@@ -762,6 +763,11 @@ impl App {
                     return Task::none();
                 };
                 self.starred.insert(item.clone(), starred);
+                for page in self.router.pages_mut() {
+                    if let Screen::Favorites(state) = &mut page.screen {
+                        state.retain(|item| self.starred.get(item).copied().unwrap_or(true));
+                    }
+                }
                 Task::perform(
                     {
                         let item = item.clone();
@@ -775,13 +781,25 @@ impl App {
                     move |result| Message::Starred(item, starred, result),
                 )
             }
-            Message::Starred(item, starred, result) => match result {
-                Ok(()) => Task::none(),
-                Err(error) => {
-                    self.starred.insert(item, !starred);
-                    self.toast(format!("Couldn't update favorites: {error}"), true)
+            Message::Starred(item, starred, result) => {
+                let toast = match result {
+                    Ok(()) => Task::none(),
+                    Err(error) => {
+                        self.starred.insert(item, !starred);
+                        self.toast(format!("Couldn't update favorites: {error}"), true)
+                    }
+                };
+                for page in self.router.pages_mut() {
+                    if let Screen::Favorites(state) = &mut page.screen {
+                        state.stale = true;
+                    }
                 }
-            },
+                let refresh = match self.router.current_route() {
+                    Some(Route::Favorites) => self.load_current(),
+                    _ => Task::none(),
+                };
+                Task::batch([toast, refresh])
+            }
             Message::Playlist(message) => self.playlist_message(message),
             Message::Dialog(event) => self.dialog_event(event),
             Message::ImageWanted(key) => self.load_image(key),
@@ -951,6 +969,7 @@ impl App {
                     artist::view(page, state, &ctx, playing, web_url, starred)
                 }
                 Screen::Songs(state) => songs::view(page, state, &self.images, playing),
+                Screen::Favorites(state) => favorites::view(page, state, &self.images, playing),
                 Screen::Playlists => playlists::view(
                     page,
                     self.playlists.as_deref(),
@@ -1055,6 +1074,7 @@ impl App {
             Route::Artists => Screen::Artists(artists::State::default()),
             Route::Artist(id) => Screen::Artist(Box::new(artist::State::new(id.clone()))),
             Route::Songs => Screen::Songs(songs::State::new(SongSort::RecentlyAdded)),
+            Route::Favorites => Screen::Favorites(favorites::State::default()),
             Route::Playlists => Screen::Playlists,
             Route::Playlist(id) => Screen::Playlist(playlist::State::new(id.clone())),
             Route::Search(term) => Screen::Search(search::State::new(term.clone())),
@@ -1198,6 +1218,17 @@ impl App {
                     move |result| to_page(PageMessage::SongsLoaded { generation, result }),
                 )
             }
+            Screen::Favorites(state) => {
+                if state.found.is_some() && !state.stale && !reload {
+                    return Task::none();
+                }
+                state.error = None;
+                state.stale = false;
+                Task::perform(
+                    async move { library.starred().await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::FavoritesLoaded(result)),
+                )
+            }
             Screen::Search(state) => {
                 if state.results.is_some() && !reload {
                     return Task::none();
@@ -1271,6 +1302,7 @@ impl App {
                     Screen::Artists(state) => state.error = None,
                     Screen::Artist(state) => state.error = None,
                     Screen::Songs(state) => state.error = None,
+                    Screen::Favorites(state) => state.error = None,
                     Screen::Playlists => {}
                     Screen::Playlist(state) => state.error = None,
                     Screen::Search(state) => {
@@ -1469,6 +1501,12 @@ impl App {
                 state.set_sort(sort);
                 page.scroll = 0.0;
                 Task::batch([self.load_page(id), scroll_to_top()])
+            }
+            (PageMessage::FavoritesLoaded(result), Screen::Favorites(state)) => {
+                state.loaded(result);
+                // The server may have answered before the latest click got there.
+                state.retain(|item| self.starred.get(item).copied().unwrap_or(true));
+                Task::none()
             }
             (PageMessage::PlaylistLoaded(result), Screen::Playlist(state)) => {
                 match result {
@@ -2018,7 +2056,13 @@ impl App {
         match self.router.current() {
             Some(page) => {
                 let id = page.id;
-                self.load_remote(id, false)
+                // The other library pages keep what they loaded.
+                let favorites = if matches!(page.screen, Screen::Favorites(_)) {
+                    self.load_library_page(id, false)
+                } else {
+                    Task::none()
+                };
+                Task::batch([favorites, self.load_remote(id, false)])
             }
             None => Task::none(),
         }
@@ -3899,6 +3943,7 @@ fn page_song_list(screen: &Screen) -> &[Song] {
         Screen::Album(state) => state.songs(),
         Screen::Artist(state) => &state.top_songs,
         Screen::Songs(state) => &state.songs,
+        Screen::Favorites(state) => state.songs(),
         Screen::Playlist(state) => state.songs(),
         Screen::Search(state) => state
             .results

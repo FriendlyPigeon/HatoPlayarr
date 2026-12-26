@@ -90,7 +90,8 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
             .push(nav(Icon::Home, "Home", Route::Home))
             .push(nav(Icon::Album, "Albums", Route::Albums))
             .push(nav(Icon::Artist, "Artists", Route::Artists))
-            .push(nav(Icon::Note, "Songs", Route::Songs));
+            .push(nav(Icon::Note, "Songs", Route::Songs))
+            .push(nav(Icon::Heart, "Favorites", Route::Favorites));
     }
     if app.lidarr.is_some() {
         items = items.push(nav_with(

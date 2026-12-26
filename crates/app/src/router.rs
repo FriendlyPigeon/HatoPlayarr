@@ -19,6 +19,7 @@ pub enum Route {
     Artists,
     Artist(ArtistId),
     Songs,
+    Favorites,
     Playlists,
     Playlist(PlaylistId),
     Search(String),

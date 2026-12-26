@@ -5,6 +5,7 @@ pub mod album;
 pub mod albums;
 pub mod artist;
 pub mod artists;
+pub mod favorites;
 pub mod home;
 pub mod lidarr;
 pub mod playlist;
@@ -24,6 +25,7 @@ pub enum Screen {
     /// Boxed: the biggest page by far.
     Artist(Box<artist::State>),
     Songs(songs::State),
+    Favorites(favorites::State),
     /// Lists the app's playlists, kept fresh on the app itself.
     Playlists,
     Playlist(playlist::State),
