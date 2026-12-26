@@ -42,3 +42,6 @@ workspace = true
 
 [dev-dependencies]
 music-core = { workspace = true, features = ["memory"] }
+
+[build-dependencies]
+winresource.workspace = true

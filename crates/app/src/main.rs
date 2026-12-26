@@ -30,6 +30,7 @@ mod viewer;
 mod waiting;
 mod widgets;
 
+use iced::window;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> iced::Result {
@@ -45,8 +46,45 @@ fn main() -> iced::Result {
         .subscription(app::App::subscription)
         .theme(app::App::theme)
         .default_font(theme::FONT)
+        .window(window_settings())
         .window_size((1320.0, 860.0))
         // Closing goes through `Message::CloseRequested`, which saves the queue first.
         .exit_on_close_request(false)
         .run()
+}
+
+fn window_settings() -> window::Settings {
+    #[allow(unused_mut)] // where nothing below applies
+    let mut settings = window::Settings {
+        icon: window_icon(),
+        ..window::Settings::default()
+    };
+    // Matches the launcher entry (hatoplayarr.desktop), which is where Wayland gets the icon.
+    #[cfg(target_os = "linux")]
+    {
+        settings.platform_specific.application_id = "hatoplayarr".to_owned();
+    }
+    settings
+}
+
+/// For Windows and X11.
+fn window_icon() -> Option<window::Icon> {
+    let art = include_bytes!("../../../assets/pigeon_playarr_icon.png");
+    let art = image::load_from_memory(art).ok()?;
+    // It's pixel art, so enlarge it by whole pixels; the system would blur it.
+    let (width, height) = (art.width() * 8, art.height() * 8);
+    let large = art.resize_exact(width, height, image::imageops::FilterType::Nearest);
+    window::icon::from_rgba(large.into_rgba8().into_raw(), width, height).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_icon_loads() {
+        let (pixels, size) = window_icon().expect("an icon").into_raw();
+        assert_eq!((size.width, size.height), (256, 256));
+        assert_eq!(pixels.len(), 256 * 256 * 4);
+    }
 }

@@ -9,8 +9,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 
 ## Features
 
-- **Your library:** albums, artists, songs, favorites and playlists from Navidrome, with
-  gapless playback, optional crossfade and even volume, and scrobbling.
+- **Your library:** albums, artists, songs and playlists from Navidrome, and a page with all your
+  favorites. Gapless playback, optional crossfade and even volume, and scrobbling.
 - **Queue albums you don't have yet:** artist pages and search also show what's missing from
   your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
   the queue, showing its progress, until its songs arrive.
@@ -40,6 +40,26 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 
 Music tagged with MusicBrainz IDs (for example by [Picard](https://picard.musicbrainz.org))
 gives the best results, because those IDs tie your library, Lidarr and ListenBrainz together.
+
+## Install on NixOS
+
+With flakes, this installs the app with its launcher entry:
+
+```sh
+nix profile add github:FriendlyPigeon/HatoPlayarr
+```
+
+Or add it to your system's `flake.nix`, so it updates with the rest:
+
+```nix
+inputs.hatoplayarr = {
+  url = "github:FriendlyPigeon/HatoPlayarr";
+  inputs.nixpkgs.follows = "nixpkgs";
+};
+```
+
+The package is `hatoplayarr.packages.x86_64-linux.default`, for `environment.systemPackages` or
+Home Manager's `home.packages`. Without flakes, `package.nix` works with `callPackage`.
 
 ## Build and run
 

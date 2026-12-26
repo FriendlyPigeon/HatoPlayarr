@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=HatoPlayarr
+GenericName=Music Player
+Comment=Play music from Navidrome and get missing albums via Lidarr
+Exec=hatoplayarr
+Icon=hatoplayarr
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;player;navidrome;lidarr;subsonic;
+StartupWMClass=hatoplayarr

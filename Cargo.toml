@@ -45,6 +45,7 @@ tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 unicode-normalization = "0.1.26"
 url = { version = "2.5.9", features = ["serde"] }
+winresource = "0.1.34"
 wiremock = "0.6.5"
 
 [workspace.lints.rust]
