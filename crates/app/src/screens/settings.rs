@@ -565,8 +565,8 @@ fn lidarr_card<'a>(
 
     card(
         "Lidarr",
-        "Optional. Shows what's missing on artist pages and lets you request albums and \
-         artists. Adding an artist never wants anything by itself; you pick the albums.",
+        "Optional. Shows what's missing on artist pages, lets you request it, and changes how \
+         Lidarr monitors an artist. Nothing is downloaded that you didn't ask for.",
         body,
     )
 }

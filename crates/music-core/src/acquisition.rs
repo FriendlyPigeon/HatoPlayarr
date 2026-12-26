@@ -274,16 +274,34 @@ fn date_after_epoch(days: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestOptions {
     pub root_folder: Option<String>,
     pub quality_profile_id: Option<i64>,
     pub metadata_profile_id: Option<i64>,
+    /// Whether the provider gets a new artist's wanted albums by itself, now or later.
+    pub monitored: bool,
+    /// Which of a new artist's albums to want.
     pub monitor: MonitorMode,
     /// Which albums to want of those that turn up later.
     pub new_albums: NewAlbums,
     /// Start searching for the wanted albums right away.
     pub search_now: bool,
+}
+
+impl Default for RequestOptions {
+    /// Wants nothing by itself, but keeps looking for what's requested later.
+    fn default() -> Self {
+        Self {
+            root_folder: None,
+            quality_profile_id: None,
+            metadata_profile_id: None,
+            monitored: true,
+            monitor: MonitorMode::None,
+            new_albums: NewAlbums::None,
+            search_now: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

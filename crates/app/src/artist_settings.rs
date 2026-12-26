@@ -8,7 +8,7 @@ use iced::widget::{Space, button, column, container, pick_list, row, text, toggl
 use iced::{Alignment, Color, Element, Fill};
 use music_core::{
     AcquisitionOptions, AlbumAcquisitionState, ArtistChanges, Mbid, MonitorMode, NamedOption,
-    NewAlbums, RemoteAlbum, TrackedArtist,
+    NewAlbums, RemoteAlbum, RequestOptions, TrackedArtist,
 };
 
 use crate::app::Message;
@@ -27,7 +27,15 @@ pub enum Event {
     },
     /// What Lidarr has for the window's artist; the number says which request it answers.
     Loaded(u64, Result<Box<Details>, String>),
-    /// Save changes, from the window or a page.
+    /// Change settings in the window: saved at once, or used for adding the artist.
+    Set(ArtistChanges),
+    /// Which albums to want of an artist being added.
+    PickAlbums(MonitorMode),
+    PickRootFolder(String),
+    /// Whether to search for those albums once the artist is added.
+    SearchNow(bool),
+    Add,
+    /// Save changes to an artist from their page.
     Change {
         artist: Mbid,
         name: String,
@@ -43,10 +51,13 @@ pub enum Event {
 }
 
 const EXPLANATION_HEIGHT: f32 = 34.0;
+/// Long paths are cut off instead of squeezing their label.
+const ROOT_FOLDER_WIDTH: f32 = 260.0;
 
 /// Something Lidarr is asked to do about an artist.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
+    Add(RequestOptions),
     Change(ArtistChanges),
     /// Set once which of the listed albums are wanted.
     Existing(MonitorMode),
@@ -115,8 +126,10 @@ impl Working {
 /// Everything the window shows, as read from Lidarr.
 #[derive(Debug, Clone)]
 pub struct Details {
-    /// `None` when Lidarr doesn't have the artist (any more).
+    /// `None` when Lidarr doesn't have the artist (yet).
     pub tracked: Option<TrackedArtist>,
+    /// Whether Lidarr can find the artist, so that they can be added.
+    pub known: bool,
     pub albums: Vec<RemoteAlbum>,
     pub options: AcquisitionOptions,
 }
@@ -128,6 +141,8 @@ pub struct Window {
     /// The artist's page in Lidarr itself.
     pub web_url: Option<String>,
     pub details: Option<Details>,
+    /// How to add the artist, if Lidarr doesn't have them yet.
+    pub adding: RequestOptions,
     /// Which request for details is the latest; answers to older ones are outdated.
     check: u64,
     existing: Option<MonitorMode>,
@@ -136,12 +151,19 @@ pub struct Window {
 }
 
 impl Window {
-    pub fn new(artist: Mbid, name: String, web_url: Option<String>) -> Self {
+    /// `defaults` are for adding the artist.
+    pub fn new(
+        artist: Mbid,
+        name: String,
+        web_url: Option<String>,
+        defaults: RequestOptions,
+    ) -> Self {
         Self {
             artist,
             name,
             web_url,
             details: None,
+            adding: defaults,
             check: 0,
             existing: None,
             outcome: None,
@@ -162,6 +184,49 @@ impl Window {
             Ok(details) => self.details = Some(details),
             Err(error) => self.outcome = Some(Err(format!("Couldn't reach Lidarr: {error}"))),
         }
+    }
+
+    pub fn title(&self) -> String {
+        match &self.details {
+            None => self.name.clone(),
+            Some(details) if details.tracked.is_none() && details.known => {
+                format!("Add {} to Lidarr", self.name)
+            }
+            Some(_) => format!("{} in Lidarr", self.name),
+        }
+    }
+
+    /// Whether the window is about an artist Lidarr has.
+    pub fn is_tracked(&self) -> bool {
+        self.details
+            .as_ref()
+            .is_some_and(|details| details.tracked.is_some())
+    }
+
+    /// Use these settings for adding the artist.
+    pub fn set(&mut self, changes: &ArtistChanges) {
+        let adding = &mut self.adding;
+        adding.monitored = changes.monitored.unwrap_or(adding.monitored);
+        adding.new_albums = changes.new_albums.unwrap_or(adding.new_albums);
+        adding.quality_profile_id = changes.quality_profile_id.or(adding.quality_profile_id);
+        adding.metadata_profile_id = changes.metadata_profile_id.or(adding.metadata_profile_id);
+    }
+
+    /// How to add the artist, with everything that was left open filled in as shown.
+    pub fn request(&self) -> Option<RequestOptions> {
+        let options = &self.details.as_ref()?.options;
+        let adding = &self.adding;
+        let effective = options.effective(
+            adding.root_folder.as_deref(),
+            adding.quality_profile_id,
+            adding.metadata_profile_id,
+        );
+        Some(RequestOptions {
+            root_folder: effective.root_folder,
+            quality_profile_id: effective.quality_profile_id,
+            metadata_profile_id: effective.metadata_profile_id,
+            ..adding.clone()
+        })
     }
 
     pub fn pick(&mut self, mode: Option<MonitorMode>) {
@@ -198,6 +263,7 @@ impl Window {
 /// What to say in the window once something worked.
 fn done_line(step: &Step, count: usize) -> String {
     match step {
+        Step::Add(_) => "Added to Lidarr".to_owned(),
         Step::Change(_) => "Saved in Lidarr".to_owned(),
         Step::Existing(_) => "Changed in Lidarr".to_owned(),
         Step::Search => searching(count),
@@ -216,6 +282,7 @@ fn searching(count: usize) -> String {
 
 fn failed_line(step: &Step, error: &str) -> String {
     match step {
+        Step::Add(_) => format!("Lidarr didn't add them: {error}"),
         Step::Change(_) | Step::Existing(_) => format!("Lidarr didn't save that: {error}"),
         Step::Search => format!("The search didn't start: {error}"),
     }
@@ -225,6 +292,13 @@ fn failed_line(step: &Step, error: &str) -> String {
 pub fn announcement(name: &str, step: &Step, result: &Result<usize, String>) -> String {
     match (step, result) {
         (_, Err(error)) => format!("{name}: {}", failed_line(step, error)),
+        (Step::Add(options), Ok(_)) => {
+            if options.search_now && options.monitored && options.monitor != MonitorMode::None {
+                format!("Added {name} to Lidarr, searching for the albums you want")
+            } else {
+                format!("Added {name} to Lidarr")
+            }
+        }
         (
             Step::Change(ArtistChanges {
                 monitored: Some(true),
@@ -307,6 +381,26 @@ fn existing_meaning(mode: MonitorMode) -> &'static str {
     }
 }
 
+/// Which albums to want of a new artist, in Lidarr's words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlbumsChoice(pub MonitorMode);
+
+const ALBUMS: [AlbumsChoice; 7] = [
+    AlbumsChoice(MonitorMode::All),
+    AlbumsChoice(MonitorMode::Future),
+    AlbumsChoice(MonitorMode::Missing),
+    AlbumsChoice(MonitorMode::Existing),
+    AlbumsChoice(MonitorMode::First),
+    AlbumsChoice(MonitorMode::Latest),
+    AlbumsChoice(MonitorMode::None),
+];
+
+impl fmt::Display for AlbumsChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        ExistingChoice(Some(self.0)).fmt(f)
+    }
+}
+
 /// What monitoring only some of the existing albums would change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Effect {
@@ -363,6 +457,9 @@ impl Effect {
 
 /// "12 albums in Lidarr  ·  7 complete  ·  3 wanted"
 fn summary(albums: &[RemoteAlbum]) -> String {
+    if albums.is_empty() {
+        return "No albums in Lidarr yet".to_owned();
+    }
     let complete = albums
         .iter()
         .filter(|album| album.state == AlbumAcquisitionState::Available)
@@ -407,109 +504,167 @@ pub fn view<'a>(window: &'a Window, working: &Working) -> Element<'a, Message> {
         // An error takes the place of the loading line.
         return status.unwrap_or_else(|| note("Asking Lidarr…"));
     };
-    let Some(saved) = &details.tracked else {
-        return note(format!("Lidarr doesn't have {}.", window.name));
-    };
-
-    let tracked = working.shown(&window.artist, saved);
-    let today = music_core::today();
-    let change = |changes: ArtistChanges| {
-        send(Event::Change {
-            artist: window.artist.clone(),
-            name: window.name.clone(),
-            changes,
-        })
-    };
-    // For the lists, which need to own what they send.
-    let changer = |set: fn(&mut ArtistChanges, i64)| {
-        let (artist, name) = (window.artist.clone(), window.name.clone());
-        move |id: i64| {
-            let mut changes = ArtistChanges::default();
-            set(&mut changes, id);
-            send(Event::Change {
-                artist: artist.clone(),
-                name: name.clone(),
-                changes,
-            })
+    // Always there, so that the window doesn't move under the pointer.
+    let status = status.unwrap_or_else(|| note(" "));
+    let free = work.is_none();
+    match &details.tracked {
+        Some(saved) => {
+            let tracked = working.shown(&window.artist, saved);
+            let today = music_core::today();
+            let albums = &details.albums;
+            column![
+                note(summary(albums)),
+                settings(
+                    &details.options,
+                    tracked.monitored,
+                    tracked.new_albums,
+                    tracked.quality_profile_id,
+                    tracked.metadata_profile_id,
+                ),
+                separator(),
+                existing(window, albums, &today, free),
+                separator(),
+                search_row(window, albums, &today, free),
+                status,
+            ]
+            .spacing(16)
+            .into()
         }
-    };
+        None if details.known => add_form(window, &details.options, free, status),
+        None => note(format!("Lidarr doesn't know {}.", window.name)),
+    }
+}
 
-    let monitored = column![
-        setting(
-            "Monitored",
-            toggler(tracked.monitored)
-                .on_toggle(move |on| change(ArtistChanges {
-                    monitored: Some(on),
-                    ..ArtistChanges::default()
-                }))
-                .into(),
-        ),
-        note(if tracked.monitored {
-            "Lidarr keeps looking for the albums you want."
-        } else {
-            "Lidarr doesn't look for anything by this artist on its own."
-        }),
-    ]
-    .spacing(4);
-
-    let (artist, name) = (window.artist.clone(), window.name.clone());
-    let new_albums = column![
-        setting(
-            "Monitor new albums",
-            pick_list(
-                NEW_ALBUMS,
-                Some(NewAlbumsChoice(tracked.new_albums)),
-                move |choice| send(Event::Change {
-                    artist: artist.clone(),
-                    name: name.clone(),
-                    changes: ArtistChanges {
+/// The settings an artist has in Lidarr, or will have.
+fn settings<'a>(
+    options: &AcquisitionOptions,
+    monitored: bool,
+    new_albums: NewAlbums,
+    quality: Option<i64>,
+    metadata: Option<i64>,
+) -> Element<'a, Message> {
+    let set = |changes: ArtistChanges| send(Event::Set(changes));
+    column![
+        column![
+            setting(
+                "Monitored",
+                toggler(monitored)
+                    .on_toggle(move |on| set(ArtistChanges {
+                        monitored: Some(on),
+                        ..ArtistChanges::default()
+                    }))
+                    .into(),
+            ),
+            note(if monitored {
+                "Lidarr keeps looking for the albums you want."
+            } else {
+                "Lidarr doesn't look for anything by this artist on its own."
+            }),
+        ]
+        .spacing(4),
+        column![
+            setting(
+                "Monitor new albums",
+                pick_list(
+                    NEW_ALBUMS,
+                    Some(NewAlbumsChoice(new_albums)),
+                    move |choice| set(ArtistChanges {
                         new_albums: Some(choice.0),
                         ..ArtistChanges::default()
-                    },
-                }),
-            )
-            .into(),
-        ),
-        note(new_albums_note(tracked.new_albums)),
-    ]
-    .spacing(4);
-
-    let options = &details.options;
-    let quality = setting(
-        "Quality profile",
-        profile_list(
-            &options.quality_profiles,
-            tracked.quality_profile_id,
-            changer(|changes, id| changes.quality_profile_id = Some(id)),
-        ),
-    );
-    let metadata = column![
-        setting(
-            "Metadata profile",
-            profile_list(
-                &options.metadata_profiles,
-                tracked.metadata_profile_id,
-                changer(|changes, id| changes.metadata_profile_id = Some(id)),
+                    }),
+                )
+                .into(),
             ),
+            note(new_albums_note(new_albums)),
+        ]
+        .spacing(4),
+        setting(
+            "Quality profile",
+            profile_list(&options.quality_profiles, quality, move |id| set(
+                ArtistChanges {
+                    quality_profile_id: Some(id),
+                    ..ArtistChanges::default()
+                }
+            )),
         ),
-        note("Decides which kinds of releases Lidarr lists."),
+        column![
+            setting(
+                "Metadata profile",
+                profile_list(&options.metadata_profiles, metadata, move |id| set(
+                    ArtistChanges {
+                        metadata_profile_id: Some(id),
+                        ..ArtistChanges::default()
+                    }
+                )),
+            ),
+            note("Decides which kinds of releases Lidarr lists."),
+        ]
+        .spacing(4),
     ]
-    .spacing(4);
+    .spacing(16)
+    .into()
+}
 
-    let body = column![
-        note(summary(&details.albums)),
-        monitored,
-        new_albums,
-        quality,
-        metadata,
+/// The choices for an artist Lidarr doesn't have yet.
+fn add_form<'a>(
+    window: &'a Window,
+    options: &AcquisitionOptions,
+    free: bool,
+    status: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let Some(request) = window.request() else {
+        return status;
+    };
+    let mode = request.monitor;
+    let roots: Vec<String> = options
+        .root_folders
+        .iter()
+        .map(|root| root.path.clone())
+        .collect();
+    let root = container(pick_list(roots, request.root_folder, |path| {
+        send(Event::PickRootFolder(path))
+    }))
+    .max_width(ROOT_FOLDER_WIDTH);
+    let mut search = toggler(request.search_now && mode != MonitorMode::None);
+    if mode != MonitorMode::None {
+        search = search.on_toggle(|on| send(Event::SearchNow(on)));
+    }
+    let add = button(text(if free { "Add" } else { "Adding…" }).size(14))
+        .padding([8, 20])
+        .style(theme::primary_pill)
+        .on_press_maybe(free.then(|| send(Event::Add)));
+    column![
+        settings(
+            options,
+            request.monitored,
+            request.new_albums,
+            request.quality_profile_id,
+            request.metadata_profile_id,
+        ),
+        setting("Root folder", root.into()),
         separator(),
-        existing(window, &details.albums, &today, work.is_none()),
+        column![
+            setting(
+                "Existing albums",
+                pick_list(ALBUMS, Some(AlbumsChoice(mode)), |choice| {
+                    send(Event::PickAlbums(choice.0))
+                })
+                .into(),
+            ),
+            note(match mode {
+                MonitorMode::None => "None yet: you pick them after adding the artist.",
+                mode => existing_meaning(mode),
+            }),
+        ]
+        .spacing(4),
+        setting("Search for them right away", search.into()),
         separator(),
-        search_row(window, &details.albums, &today, work.is_none()),
+        row![container(status).width(Fill), add]
+            .spacing(16)
+            .align_y(Alignment::Center),
     ]
-    .spacing(16);
-    // Always there, so that the window doesn't move under the pointer.
-    body.push(status.unwrap_or_else(|| note(" "))).into()
+    .spacing(16)
+    .into()
 }
 
 fn separator<'a>() -> Element<'a, Message> {
@@ -593,6 +748,7 @@ fn status<'a>(window: &Window, work: Option<&Work>) -> Option<Element<'a, Messag
     let line = |message: String, color: Color| Some(text(message).size(13).color(color).into());
     if let Some(work) = work {
         let doing = match work.running {
+            Step::Add(_) => "Adding to Lidarr…",
             Step::Change(_) | Step::Existing(_) => "Saving in Lidarr…",
             Step::Search => "Starting the search…",
         };
@@ -767,10 +923,16 @@ mod tests {
 
     #[test]
     fn a_refused_change_shows_the_old_value_and_why() {
-        let mut window = Window::new(Mbid::new("band"), "Band".into(), None);
+        let mut window = Window::new(
+            Mbid::new("band"),
+            "Band".into(),
+            None,
+            RequestOptions::default(),
+        );
         let check = window.next_check();
         let details = |saved: TrackedArtist| Details {
             tracked: Some(saved),
+            known: true,
             albums: Vec::new(),
             options: AcquisitionOptions::default(),
         };
@@ -794,6 +956,61 @@ mod tests {
         assert!(saved(&window).monitored);
         window.loaded(current, Ok(details(tracked(false))));
         assert!(!saved(&window).monitored);
+    }
+
+    #[test]
+    fn adding_uses_what_the_window_shows() {
+        let named = |id: i64| NamedOption {
+            id,
+            name: format!("#{id}"),
+        };
+        let root = |path: &str| music_core::RootFolder {
+            path: path.into(),
+            default_quality_profile_id: Some(2),
+            default_metadata_profile_id: None,
+        };
+        // The settings name a quality profile that's gone.
+        let defaults = RequestOptions {
+            root_folder: Some("/b".into()),
+            quality_profile_id: Some(9),
+            search_now: true,
+            ..RequestOptions::default()
+        };
+        let mut window = Window::new(Mbid::new("band"), "Band".into(), None, defaults);
+        assert_eq!(window.request(), None, "still loading");
+        let check = window.next_check();
+        let details = Details {
+            tracked: None,
+            known: true,
+            albums: Vec::new(),
+            options: AcquisitionOptions {
+                root_folders: vec![root("/a"), root("/b")],
+                quality_profiles: vec![named(1), named(2)],
+                metadata_profiles: vec![named(4), named(5)],
+            },
+        };
+        window.loaded(check, Ok(details));
+        assert!(!window.is_tracked());
+        assert_eq!(window.title(), "Add Band to Lidarr");
+
+        window.set(&monitored(false));
+        window.set(&ArtistChanges {
+            metadata_profile_id: Some(5),
+            new_albums: Some(NewAlbums::New),
+            ..ArtistChanges::default()
+        });
+        assert_eq!(
+            window.request(),
+            Some(RequestOptions {
+                root_folder: Some("/b".into()),
+                quality_profile_id: Some(2),
+                metadata_profile_id: Some(5),
+                monitored: false,
+                monitor: MonitorMode::None,
+                new_albums: NewAlbums::New,
+                search_now: true,
+            })
+        );
     }
 
     #[test]

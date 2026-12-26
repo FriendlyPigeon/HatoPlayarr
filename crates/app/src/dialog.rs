@@ -109,7 +109,7 @@ pub fn view<'a>(
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
         Dialog::Download { item, action, busy } => download(item, *action, *busy),
         Dialog::Artist(window) => column![
-            title_bar(format!("{} in Lidarr", window.name)),
+            title_bar(window.title()),
             // For when the app's window is too low for it.
             scrollable(artist_settings::view(window, working))
                 .spacing(8)

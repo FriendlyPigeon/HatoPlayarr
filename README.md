@@ -14,6 +14,9 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 - **Queue albums you don't have yet:** artist pages and search also show what's missing from
   your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
   the queue, showing its progress, until its songs arrive.
+- **Lidarr's artist settings:** an artist's page shows whether Lidarr monitors them. Change that,
+  which new albums it gets and which profiles it uses, or search for all wanted albums, without
+  opening Lidarr.
 - **Auto DJ:** adds fitting songs when the queue is about to run out. It only picks from your
   library and never downloads anything.
 - **Suggestions:** artists similar to the one playing that you don't have, ready to add to

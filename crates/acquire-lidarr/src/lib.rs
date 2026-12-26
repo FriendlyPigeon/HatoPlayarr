@@ -460,17 +460,17 @@ fn add_artist_body(
     options: &RequestOptions,
 ) -> Value {
     let add_options = match options.monitor {
-        MonitorMode::None => want_only(None),
+        MonitorMode::None if options.monitored => want_only(None),
         mode => json!({
             "monitor": monitor_name(mode),
-            "searchForMissingAlbums": options.search_now,
+            "searchForMissingAlbums": options.search_now && mode != MonitorMode::None,
         }),
     };
     let fields = json!({
         "rootFolderPath": root,
         "qualityProfileId": quality,
         "metadataProfileId": metadata,
-        "monitored": true,
+        "monitored": options.monitored,
         "monitorNewItems": new_albums_name(options.new_albums),
         "addOptions": add_options,
     });
@@ -1151,6 +1151,20 @@ mod tests {
         assert_eq!(
             body["addOptions"],
             json!({ "monitor": "latest", "searchForMissingAlbums": true })
+        );
+
+        // Not monitoring the artist is what Lidarr's "none" is for.
+        let options = RequestOptions {
+            monitored: false,
+            search_now: true,
+            ..RequestOptions::default()
+        };
+        let lookup = json!({ "artistName": "X", "foreignArtistId": "mbid" });
+        let body = add_artist_body(lookup, "/music", 1, 2, &options);
+        assert_eq!(body["monitored"], false);
+        assert_eq!(
+            body["addOptions"],
+            json!({ "monitor": "none", "searchForMissingAlbums": false })
         );
     }
 

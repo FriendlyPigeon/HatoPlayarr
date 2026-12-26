@@ -43,7 +43,7 @@ use crate::presence;
 use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
-use crate::screens::lidarr::{Action, Ctx, RemoteData, Section, album_action, artist_route};
+use crate::screens::lidarr::{Ctx, RemoteData, Section, album_action, artist_route, unwant_action};
 use crate::screens::profile::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
@@ -284,11 +284,21 @@ pub enum Acquire {
     AddArtist { artist: Mbid, name: String },
     /// Search indexers for an album that's already wanted.
     SearchAlbum { album: Mbid, title: String },
+    /// Take back a request: the album isn't wanted any more.
+    UnwantAlbum { album: Mbid, title: String },
     Done {
         key: Mbid,
         outcome: Result<String, String>,
-        artist_added: bool,
+        change: Acquired,
     },
+}
+
+/// What a request to Lidarr changes when it succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Acquired {
+    Requested,
+    ArtistAdded,
+    Unwanted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2095,18 +2105,22 @@ impl App {
         if let Acquire::Done {
             key,
             outcome,
-            artist_added,
+            change,
         } = action
         {
             self.pending.remove(&key);
             return match outcome {
                 Ok(message) => {
-                    self.requested.insert(key);
+                    if change == Acquired::Unwanted {
+                        self.requested.remove(&key);
+                    } else {
+                        self.requested.insert(key);
+                    }
                     let toast = self.toast(message, false);
                     let refresh = self.refresh_acquisition();
                     let downloads = self.check_downloads(true);
                     // A new artist's albums arrive from Lidarr's metadata server a bit later.
-                    let later = if artist_added {
+                    let later = if change == Acquired::ArtistAdded {
                         Task::perform(tokio::time::sleep(ARTIST_REFRESH_DELAY), |()| {
                             Message::RefreshAcquisition
                         })
@@ -2123,11 +2137,12 @@ impl App {
             return self.toast("Connect Lidarr in Settings first", true);
         };
         let options = self.settings.lidarr.request_options();
-        let (key, artist_added) = match &action {
+        let (key, change) = match &action {
             Acquire::RequestAlbum { album, .. } | Acquire::SearchAlbum { album, .. } => {
-                (album.clone(), false)
+                (album.clone(), Acquired::Requested)
             }
-            Acquire::AddArtist { artist, .. } => (artist.clone(), true),
+            Acquire::UnwantAlbum { album, .. } => (album.clone(), Acquired::Unwanted),
+            Acquire::AddArtist { artist, .. } => (artist.clone(), Acquired::ArtistAdded),
             Acquire::Done { .. } => unreachable!("handled above"),
         };
         if !self.pending.insert(key.clone()) {
@@ -2167,6 +2182,11 @@ impl App {
                         .await
                         .map(|()| format!("Searching for “{title}”"))
                         .map_err(|e| format!("Couldn't search for “{title}”: {}", describe(&e))),
+                    Acquire::UnwantAlbum { album, title } => acquisition
+                        .set_album_monitored(&album, false)
+                        .await
+                        .map(|()| format!("Lidarr no longer looks for “{title}”"))
+                        .map_err(|e| format!("Couldn't change “{title}”: {}", describe(&e))),
                     Acquire::Done { .. } => unreachable!("handled above"),
                 }
             },
@@ -2174,7 +2194,7 @@ impl App {
                 Message::Acquire(Acquire::Done {
                     key,
                     outcome,
-                    artist_added,
+                    change,
                 })
             },
         )
@@ -2185,7 +2205,9 @@ impl App {
         match event {
             Event::Open { artist, name } => {
                 let url = self.web_url(&artist);
-                self.dialog = Some(Dialog::Artist(Box::new(Window::new(artist, name, url))));
+                let defaults = self.settings.lidarr.request_options();
+                let window = Window::new(artist, name, url, defaults);
+                self.dialog = Some(Dialog::Artist(Box::new(window)));
                 self.load_artist_settings()
             }
             Event::Loaded(check, result) => {
@@ -2199,6 +2221,45 @@ impl App {
                 name,
                 changes,
             } => self.change_artist(&artist, &name, Step::Change(changes)),
+            Event::Set(changes) => {
+                let Some(Dialog::Artist(window)) = &mut self.dialog else {
+                    return Task::none();
+                };
+                if !window.is_tracked() {
+                    window.set(&changes);
+                    return Task::none();
+                }
+                let (artist, name) = (window.artist.clone(), window.name.clone());
+                self.change_artist(&artist, &name, Step::Change(changes))
+            }
+            Event::PickAlbums(mode) => {
+                if let Some(Dialog::Artist(window)) = &mut self.dialog {
+                    window.adding.monitor = mode;
+                }
+                Task::none()
+            }
+            Event::PickRootFolder(path) => {
+                if let Some(Dialog::Artist(window)) = &mut self.dialog {
+                    window.adding.root_folder = Some(path);
+                }
+                Task::none()
+            }
+            Event::SearchNow(on) => {
+                if let Some(Dialog::Artist(window)) = &mut self.dialog {
+                    window.adding.search_now = on;
+                }
+                Task::none()
+            }
+            Event::Add => {
+                let Some(Dialog::Artist(window)) = &self.dialog else {
+                    return Task::none();
+                };
+                let Some(request) = window.request() else {
+                    return Task::none();
+                };
+                let (artist, name) = (window.artist.clone(), window.name.clone());
+                self.change_artist(&artist, &name, Step::Add(request))
+            }
             Event::PickExisting(choice) => {
                 if let Some(Dialog::Artist(window)) = &mut self.dialog {
                     window.pick(choice.0);
@@ -2238,13 +2299,14 @@ impl App {
         Task::perform(
             async move {
                 let details = async {
-                    let (options, tracked, albums) = futures::try_join!(
+                    let (options, found, albums) = futures::try_join!(
                         acquisition.options(),
                         acquisition.artist(&artist),
                         acquisition.discography(&artist),
                     )?;
                     Ok(Box::new(artist_settings::Details {
-                        tracked: tracked.and_then(|artist| artist.tracked),
+                        known: found.is_some(),
+                        tracked: found.and_then(|artist| artist.tracked),
                         albums,
                         options,
                     }))
@@ -2273,6 +2335,10 @@ impl App {
         Task::perform(
             async move {
                 let result = match step {
+                    Step::Add(options) => {
+                        let target = RequestTarget::Artist { mbid: artist };
+                        acquisition.request(&target, &options).await.map(|()| 0)
+                    }
                     Step::Change(changes) => acquisition
                         .change_artist(&artist, &changes)
                         .await
@@ -2313,6 +2379,13 @@ impl App {
                 }
             }
         }
+        if succeeded && matches!(work.running, Step::Add(_)) {
+            self.requested.insert(artist.clone());
+            // Like Lidarr's own: done is done.
+            if matches!(&self.dialog, Some(Dialog::Artist(window)) if window.artist == *artist) {
+                self.dialog = None;
+            }
+        }
         let announcement = artist_settings::announcement(&work.name, &work.running, &result);
         let toast = match &mut self.dialog {
             Some(Dialog::Artist(window)) if window.artist == *artist => {
@@ -2328,8 +2401,9 @@ impl App {
 
         let refresh = Task::batch([self.refresh_acquisition(), self.load_artist_settings()]);
         // Another metadata profile makes Lidarr list the albums anew, which takes a moment. So
-        // does finding the first downloads.
+        // do a new artist's albums, and the first downloads.
         let settles = match &work.running {
+            Step::Add(_) => true,
             Step::Change(changes) => changes.metadata_profile_id.is_some(),
             Step::Existing(_) => false,
             Step::Search => true,
@@ -3301,13 +3375,13 @@ impl App {
     /// What every menu of an album that isn't in the library has: request it, go to its page and
     /// its artist's.
     fn remote_entries(&self, menu: &mut menu::Builder, album: &Arc<RemoteAlbum>) {
-        if let Some(Action {
-            icon,
-            label,
-            message: Some(message),
-        }) = album_action(&self.acquire_ctx(), album)
-        {
-            menu.group().item(icon, label, message);
+        menu.group();
+        let ctx = self.acquire_ctx();
+        let asks = [album_action(&ctx, album), unwant_action(&ctx, album)];
+        for action in asks.into_iter().flatten() {
+            if let Some(message) = action.message {
+                menu.item(action.icon, action.label, message);
+            }
         }
         menu.group();
         let on_its_page = matches!(

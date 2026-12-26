@@ -14,7 +14,7 @@ use player::{Queue, When};
 use crate::app::{Acquire, Message};
 use crate::artist_settings::{self, Working};
 use crate::downloads::Downloads;
-use crate::icons::{Icon, icon};
+use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
 use crate::router::Route;
@@ -178,6 +178,25 @@ pub fn album_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<Action> {
     })
 }
 
+/// Taking back a request: Lidarr no longer looks for the album. `None` when it isn't wanted, or
+/// waits in the queue, which has its own way out.
+pub fn unwant_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<Action> {
+    let busy = ctx.pending.contains(&album.mbid);
+    let on_its_way = ctx.downloads.find(&album.mbid).is_some();
+    let queued = ctx.queue.waiting_album(&album.mbid).is_some();
+    if !ctx.connected || !album.is_wanted() || busy || on_its_way || queued {
+        return None;
+    }
+    Some(Action {
+        icon: Icon::NotMonitored,
+        label: "Stop wanting",
+        message: Some(Message::Acquire(Acquire::UnwantAlbum {
+            album: album.mbid.clone(),
+            title: album.title.clone(),
+        })),
+    })
+}
+
 /// "Play next", "play" and "add to queue", each for when the album is ready. `None` when it
 /// can't be requested.
 pub fn ready_buttons(ctx: &Ctx<'_>, album: &Arc<RemoteAlbum>) -> Option<[ArtButton; 3]> {
@@ -265,22 +284,31 @@ pub fn album_credits<'a>(ctx: &Ctx<'_>, album: &'a RemoteAlbum) -> Vec<Credit<'a
     known.then_some(artist).into_iter().collect()
 }
 
-/// "Add to Lidarr" for an artist, reflecting pending/done state.
+/// "Add to Lidarr" for an artist: opens the window with the choices for that.
 pub fn add_artist_button<'a>(ctx: &Ctx<'a>, mbid: &Mbid, name: &str) -> Element<'a, Message> {
-    let (label, message) = if ctx.pending.contains(mbid) {
+    let (label, message) = if ctx.pending.contains(mbid) || ctx.working.get(mbid).is_some() {
         ("Adding…", None)
     } else if ctx.requested.contains(mbid) {
         ("Added", None)
     } else {
-        (
-            "Add to Lidarr",
-            Some(Message::Acquire(Acquire::AddArtist {
-                artist: mbid.clone(),
-                name: name.to_owned(),
-            })),
-        )
+        let open = artist_settings::Event::Open {
+            artist: mbid.clone(),
+            name: name.to_owned(),
+        };
+        ("Add to Lidarr", Some(Message::ArtistSettings(open)))
     };
-    widgets::pill_button(Icon::Add, label, message)
+    button(
+        row![
+            tinted(Icon::Add, 16.0, Some(theme::SUCCESS)),
+            text(label).size(14)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 16])
+    .style(theme::pill)
+    .on_press_maybe(message)
+    .into()
 }
 
 /// Where the artist of a page stands in Lidarr, as a button that opens their settings there, or
@@ -458,8 +486,8 @@ pub fn missing_section<'a>(
             ..
         }) if artist.tracked.is_none() => column![
             text(format!(
-                "Lidarr isn't tracking {} yet. Adding the artist doesn't download anything; \
-                 you choose the albums afterwards.",
+                "Lidarr isn't tracking {} yet. Adding the artist only downloads something if you \
+                 choose albums to monitor.",
                 artist.name
             ))
             .size(13)
@@ -598,6 +626,41 @@ mod tests {
         let action = album_action(&app.ctx(), &wanted).unwrap();
         assert_eq!(action.label, "Working…");
         assert!(action.message.is_none());
+    }
+
+    #[test]
+    fn a_request_can_be_taken_back() {
+        let mut app = Fixture::new();
+        let unwant = |app: &Fixture, state: AlbumAcquisitionState, monitored: bool| {
+            let album = RemoteAlbum {
+                monitored,
+                ..album(state)
+            };
+            unwant_action(&app.ctx(), &album).map(|action| action.label)
+        };
+        let partial = AlbumAcquisitionState::Partial { have: 1, total: 2 };
+        assert_eq!(unwant(&app, WANTED, true), Some("Stop wanting"));
+        assert_eq!(unwant(&app, partial.clone(), true), Some("Stop wanting"));
+        assert_eq!(unwant(&app, partial, false), None);
+        assert_eq!(unwant(&app, UNWANTED, false), None);
+        assert_eq!(unwant(&app, AlbumAcquisitionState::NotTracked, false), None);
+        assert_eq!(unwant(&app, AlbumAcquisitionState::Available, true), None);
+
+        app.pending.insert(Mbid::new("rg"));
+        assert_eq!(unwant(&app, WANTED, true), None);
+        app.pending.clear();
+
+        // The queue still counts on it.
+        app.queue.wait(WaitingAlbum {
+            mbid: Mbid::new("rg"),
+            artist_mbid: None,
+            title: "Album".into(),
+            artist: "Band".into(),
+            year: None,
+            when: When::InPlace,
+            requested_at: 0,
+        });
+        assert_eq!(unwant(&app, WANTED, true), None);
     }
 
     #[test]
