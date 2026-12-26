@@ -27,6 +27,7 @@ use player::{
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 
+use crate::artist_settings::{self, Step, Window, Working};
 use crate::dialog::{self, Dialog};
 use crate::downloads::{self, Downloads};
 use crate::icons::Icon;
@@ -124,6 +125,9 @@ pub enum Message {
     },
     /// What came of removing or replacing one.
     DownloadChanged(Result<String, String>),
+
+    /// Lidarr's settings for an artist.
+    ArtistSettings(artist_settings::Event),
 
     /// Albums queued before they're in the library.
     Waiting(waiting::Event),
@@ -354,6 +358,8 @@ pub struct App {
     pub requested: HashSet<Mbid>,
     pub downloads: Downloads,
     pub waiting: Waiting,
+    /// Changes to artists on their way to Lidarr.
+    pub working: Working,
     imports: ImportWatcher,
     /// Failures have a cursor of their own: the two histories aren't read at the same instant,
     /// so a shared one could skip an entry.
@@ -443,6 +449,7 @@ impl App {
             requested: HashSet::new(),
             downloads: Downloads::default(),
             waiting: Waiting::default(),
+            working: Working::default(),
             imports: ImportWatcher::new(),
             failures: HistoryCursor::default(),
             history_checking: false,
@@ -708,7 +715,9 @@ impl App {
             Message::Settings(message) => self.update_settings(message),
 
             Message::Acquire(action) => self.acquire(action),
-            Message::RefreshAcquisition => self.refresh_acquisition(),
+            Message::RefreshAcquisition => {
+                Task::batch([self.refresh_acquisition(), self.load_artist_settings()])
+            }
             Message::OpenUrl(url) => match services::open_url(&url) {
                 Ok(()) => Task::none(),
                 Err(error) => self.toast(format!("Couldn't open the browser: {error}"), true),
@@ -756,6 +765,7 @@ impl App {
                 Task::batch([toast, self.check_downloads(true)])
             }
 
+            Message::ArtistSettings(event) => self.artist_settings_event(event),
             Message::Waiting(event) => self.waiting_event(event),
 
             Message::ToggleStar(item, starred) => {
@@ -1033,6 +1043,7 @@ impl App {
             layers.push(dialog::view(
                 open,
                 self.playlists.as_deref().unwrap_or_default(),
+                &self.working,
             ));
         }
         if let Some(open) = &self.menu {
@@ -1868,6 +1879,7 @@ impl App {
             queue: &self.snapshot.queue,
             waiting: &self.waiting,
             downloads: &self.downloads,
+            working: &self.working,
         }
     }
 
@@ -2168,6 +2180,170 @@ impl App {
         )
     }
 
+    fn artist_settings_event(&mut self, event: artist_settings::Event) -> Task<Message> {
+        use artist_settings::Event;
+        match event {
+            Event::Open { artist, name } => {
+                let url = self.web_url(&artist);
+                self.dialog = Some(Dialog::Artist(Box::new(Window::new(artist, name, url))));
+                self.load_artist_settings()
+            }
+            Event::Loaded(check, result) => {
+                if let Some(Dialog::Artist(window)) = &mut self.dialog {
+                    window.loaded(check, result.map(|details| *details));
+                }
+                Task::none()
+            }
+            Event::Change {
+                artist,
+                name,
+                changes,
+            } => self.change_artist(&artist, &name, Step::Change(changes)),
+            Event::PickExisting(choice) => {
+                if let Some(Dialog::Artist(window)) = &mut self.dialog {
+                    window.pick(choice.0);
+                }
+                Task::none()
+            }
+            Event::ApplyExisting => {
+                let Some(Dialog::Artist(window)) = &self.dialog else {
+                    return Task::none();
+                };
+                let Some(mode) = window.picked() else {
+                    return Task::none();
+                };
+                let (artist, name) = (window.artist.clone(), window.name.clone());
+                self.change_artist(&artist, &name, Step::Existing(mode))
+            }
+            Event::Search => {
+                let Some(Dialog::Artist(window)) = &self.dialog else {
+                    return Task::none();
+                };
+                let (artist, name) = (window.artist.clone(), window.name.clone());
+                self.change_artist(&artist, &name, Step::Search)
+            }
+            Event::Done(artist, result) => self.artist_changed(&artist, result),
+        }
+    }
+
+    /// Read the settings of the artist whose window is open.
+    fn load_artist_settings(&mut self) -> Task<Message> {
+        let acquisition = self.acquisition();
+        let (Some(Dialog::Artist(window)), Some(acquisition)) = (&mut self.dialog, acquisition)
+        else {
+            return Task::none();
+        };
+        let check = window.next_check();
+        let artist = window.artist.clone();
+        Task::perform(
+            async move {
+                let details = async {
+                    let (options, tracked, albums) = futures::try_join!(
+                        acquisition.options(),
+                        acquisition.artist(&artist),
+                        acquisition.discography(&artist),
+                    )?;
+                    Ok(Box::new(artist_settings::Details {
+                        tracked: tracked.and_then(|artist| artist.tracked),
+                        albums,
+                        options,
+                    }))
+                };
+                details.await.map_err(|e: ProviderError| describe(&e))
+            },
+            move |result| Message::ArtistSettings(artist_settings::Event::Loaded(check, result)),
+        )
+    }
+
+    /// Ask Lidarr to do something about an artist, once it's done with what's already running.
+    fn change_artist(&mut self, artist: &Mbid, name: &str, step: Step) -> Task<Message> {
+        let Some(acquisition) = self.acquisition() else {
+            return self.toast("Connect Lidarr in Settings first", true);
+        };
+        if let Some(Dialog::Artist(window)) = &mut self.dialog
+            && window.artist == *artist
+        {
+            window.started();
+        }
+        let Some(step) = self.working.start(artist, name, step) else {
+            return Task::none();
+        };
+        let artist = artist.clone();
+        let done = artist.clone();
+        Task::perform(
+            async move {
+                let result = match step {
+                    Step::Change(changes) => acquisition
+                        .change_artist(&artist, &changes)
+                        .await
+                        .map(|()| 0),
+                    Step::Existing(mode) => {
+                        acquisition.monitor_albums(&artist, mode).await.map(|()| 0)
+                    }
+                    Step::Search => acquisition.search_artist_now(&artist).await,
+                };
+                result.map_err(|e| describe(&e))
+            },
+            move |result| {
+                Message::ArtistSettings(artist_settings::Event::Done(done.clone(), result))
+            },
+        )
+    }
+
+    fn artist_changed(&mut self, artist: &Mbid, result: Result<usize, String>) -> Task<Message> {
+        // Nothing, when Lidarr was connected anew meanwhile.
+        let Some(work) = self.working.finish(artist) else {
+            return Task::none();
+        };
+        let succeeded = result.is_ok();
+        if let (Step::Change(changes), true) = (&work.running, succeeded) {
+            // The pages show it before Lidarr is asked again.
+            for page in self.router.pages_mut() {
+                let section = match &mut page.screen {
+                    Screen::Artist(state) => &mut state.remote,
+                    Screen::RemoteArtist(state) => &mut state.remote,
+                    _ => continue,
+                };
+                if let Section::Loaded(data) = section
+                    && let Some(found) = &mut data.artist
+                    && found.mbid == *artist
+                    && let Some(tracked) = &mut found.tracked
+                {
+                    tracked.apply(changes);
+                }
+            }
+        }
+        let announcement = artist_settings::announcement(&work.name, &work.running, &result);
+        let toast = match &mut self.dialog {
+            Some(Dialog::Artist(window)) if window.artist == *artist => {
+                window.done(&work.running, result);
+                Task::none()
+            }
+            _ => self.toast(announcement, !succeeded),
+        };
+        if succeeded && !work.next.is_empty() {
+            let next = self.change_artist(artist, &work.name, Step::Change(work.next));
+            return Task::batch([toast, next]);
+        }
+
+        let refresh = Task::batch([self.refresh_acquisition(), self.load_artist_settings()]);
+        // Another metadata profile makes Lidarr list the albums anew, which takes a moment. So
+        // does finding the first downloads.
+        let settles = match &work.running {
+            Step::Change(changes) => changes.metadata_profile_id.is_some(),
+            Step::Existing(_) => false,
+            Step::Search => true,
+        };
+        let later = if succeeded && settles {
+            Task::perform(tokio::time::sleep(ARTIST_REFRESH_DELAY), |()| {
+                Message::RefreshAcquisition
+            })
+        } else {
+            Task::none()
+        };
+        Task::batch([toast, refresh, later])
+    }
+
     fn lidarr_connected(&mut self, result: Result<LidarrConnection, String>) -> Task<Message> {
         let connection = match result {
             Ok(connection) => connection,
@@ -2228,6 +2404,10 @@ impl App {
     fn reset_acquisition(&mut self) {
         self.downloads.reset();
         self.waiting.reset();
+        self.working.clear();
+        if matches!(self.dialog, Some(Dialog::Artist(_))) {
+            self.dialog = None;
+        }
         self.imports = ImportWatcher::new();
         self.failures = HistoryCursor::default();
         self.history_checking = false;

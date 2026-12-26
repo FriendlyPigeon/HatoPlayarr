@@ -418,6 +418,7 @@ fn release(group: WireReleaseGroup, artist: &str, mbid: &Mbid) -> Option<RemoteA
             .as_deref()
             .and_then(|date| date.get(..4))
             .and_then(|year| year.parse().ok()),
+        release_date: group.date.filter(|date| date.len() == 10),
         release_type: non_empty(group.kind)
             .map(|kind| kind.to_lowercase())
             .unwrap_or_else(|| "other".to_owned()),
@@ -429,6 +430,7 @@ fn release(group: WireReleaseGroup, artist: &str, mbid: &Mbid) -> Option<RemoteA
         cover_url,
         track_count: None,
         state: AlbumAcquisitionState::NotTracked,
+        monitored: false,
         searched: false,
     })
 }

@@ -373,6 +373,9 @@ mod tests {
             tracked: managed.then(|| TrackedArtist {
                 provider_id: "7".into(),
                 monitored: true,
+                new_albums: music_core::NewAlbums::None,
+                quality_profile_id: None,
+                metadata_profile_id: None,
                 album_count: None,
                 track_file_count: None,
             }),
@@ -437,11 +440,13 @@ mod tests {
             artist_name: "X".into(),
             artist_mbid: None,
             year,
+            release_date: None,
             release_type: kind.into(),
             secondary_types: secondary.iter().map(|s| s.to_string()).collect(),
             cover_url: None,
             track_count: None,
             state: AlbumAcquisitionState::Missing { monitored: false },
+            monitored: false,
             searched: false,
         }
     }

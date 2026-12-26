@@ -420,6 +420,21 @@ pub fn list_item(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A pill in Lidarr's color: something it keeps an eye on.
+pub fn lidarr_pill(theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => alpha(SUCCESS, 0.26),
+        button::Status::Pressed => alpha(SUCCESS, 0.34),
+        button::Status::Disabled => alpha(SUCCESS, 0.08),
+        button::Status::Active => alpha(SUCCESS, 0.18),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: SUCCESS,
+        ..pill(theme, status)
+    }
+}
+
 /// A pill for the main action in a dialog (Create).
 pub fn primary_pill(theme: &Theme, status: button::Status) -> button::Style {
     let background = match status {

@@ -80,6 +80,7 @@ pub fn view<'a>(
         .padding([24, 0])
     ]
     .spacing(32);
+    content = content.push(lidarr::neglected_note(ctx, &state.remote));
     if let Some(about) = about(id, state, lidarr_artist, profile) {
         content = content.push(about);
     }
@@ -207,11 +208,11 @@ fn actions<'a>(
         ));
     }
     match (lidarr_artist, &state.remote) {
-        (Some(artist), _) if artist.tracked.is_none() => {
-            actions = actions.push(lidarr::add_artist_button(ctx, &artist.mbid, &artist.name));
-        }
-        (Some(_), _) => {
-            if let Some(url) = web_url {
+        (Some(artist), _) => {
+            actions = actions.push(lidarr::artist_button(ctx, &state.remote));
+            if artist.tracked.is_some()
+                && let Some(url) = web_url
+            {
                 actions = actions.push(widgets::pill_button(
                     Icon::Open,
                     "Open in Lidarr",
@@ -444,11 +445,13 @@ mod tests {
             artist_name: String::new(),
             artist_mbid: None,
             year: None,
+            release_date: None,
             release_type: kind.into(),
             secondary_types: secondary.iter().map(|s| (*s).to_owned()).collect(),
             cover_url: None,
             track_count: None,
             state: music_core::AlbumAcquisitionState::NotTracked,
+            monitored: false,
             searched: false,
         }
     }

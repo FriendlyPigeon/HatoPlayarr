@@ -197,8 +197,10 @@ pub fn view<'a>(
         ),
         widgets::heart_button(LibraryItemId::Artist(artist.id.clone()), starred, 22.0),
     ]
+    .push(lidarr::artist_button(ctx, &state.remote))
     .spacing(12)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
 
     let profile = state.profile.get();
     let mut details = column![
@@ -238,6 +240,7 @@ pub fn view<'a>(
     .align_y(Alignment::Center);
 
     let mut content = column![container(header).padding([24, 0])].spacing(32);
+    content = content.push(lidarr::neglected_note(ctx, &state.remote));
 
     let bio = state
         .info

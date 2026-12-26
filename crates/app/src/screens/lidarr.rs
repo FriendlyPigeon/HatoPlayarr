@@ -12,6 +12,7 @@ use music_core::{AlbumAcquisitionState, Mbid, RemoteAlbum, RemoteArtist, Similar
 use player::{Queue, When};
 
 use crate::app::{Acquire, Message};
+use crate::artist_settings::{self, Working};
 use crate::downloads::Downloads;
 use crate::icons::{Icon, icon};
 use crate::images::{self, ImageKey, Images};
@@ -39,6 +40,8 @@ pub struct Ctx<'a> {
     pub queue: &'a Queue,
     pub waiting: &'a Waiting,
     pub downloads: &'a Downloads,
+    /// Changes to artists on their way to Lidarr.
+    pub working: &'a Working,
 }
 
 /// An artist (or album) as acquisition knows it, plus its discography when tracked.
@@ -280,6 +283,37 @@ pub fn add_artist_button<'a>(ctx: &Ctx<'a>, mbid: &Mbid, name: &str) -> Element<
     widgets::pill_button(Icon::Add, label, message)
 }
 
+/// Where the artist of a page stands in Lidarr, as a button that opens their settings there, or
+/// adds them.
+pub fn artist_button<'a>(ctx: &Ctx<'a>, section: &'a Section) -> Option<Element<'a, Message>> {
+    let artist = section.data()?.artist.as_ref()?;
+    if !ctx.connected {
+        return None;
+    }
+    Some(match &artist.tracked {
+        Some(tracked) => {
+            artist_settings::button_for(ctx.working, &artist.mbid, &artist.name, tracked)
+        }
+        None => add_artist_button(ctx, &artist.mbid, &artist.name),
+    })
+}
+
+/// A warning, where Lidarr won't keep looking for albums that are wanted.
+pub fn neglected_note<'a>(ctx: &Ctx<'a>, section: &'a Section) -> Option<Element<'a, Message>> {
+    let data = section.data()?;
+    let artist = data.artist.as_ref()?;
+    if !ctx.connected {
+        return None;
+    }
+    artist_settings::neglected_note(
+        ctx.working,
+        &artist.mbid,
+        &artist.name,
+        artist.tracked.as_ref()?,
+        &data.discography,
+    )
+}
+
 /// A quiet "Open in Lidarr" for a page or section title.
 pub fn open_button<'a>(url: String) -> Element<'a, Message> {
     button(
@@ -476,11 +510,13 @@ mod tests {
             artist_name: "Band".into(),
             artist_mbid: Some(Mbid::new("band")),
             year: None,
+            release_date: None,
             release_type: "album".into(),
             secondary_types: Vec::new(),
             cover_url: None,
             track_count: None,
             state,
+            monitored: false,
             searched: false,
         }
     }
@@ -493,6 +529,7 @@ mod tests {
         queue: Queue,
         waiting: Waiting,
         downloads: Downloads,
+        working: Working,
     }
 
     impl Fixture {
@@ -505,6 +542,7 @@ mod tests {
                 queue: Queue::default(),
                 waiting: Waiting::default(),
                 downloads: Downloads::default(),
+                working: Working::default(),
             }
         }
 
@@ -518,6 +556,7 @@ mod tests {
                 queue: &self.queue,
                 waiting: &self.waiting,
                 downloads: &self.downloads,
+                working: &self.working,
             }
         }
 

@@ -85,6 +85,7 @@ impl State {
             None => RemoteAlbum {
                 provider_id: None,
                 state: AlbumAcquisitionState::NotTracked,
+                monitored: false,
                 ..RemoteAlbum::clone(known)
             },
         });
@@ -316,11 +317,13 @@ mod tests {
             artist_name: "Band".into(),
             artist_mbid: Some(Mbid::new("band")),
             year: Some(2004),
+            release_date: None,
             release_type: "album".into(),
             secondary_types: Vec::new(),
             cover_url: Some("card".into()),
             track_count: None,
             state: AlbumAcquisitionState::NotTracked,
+            monitored: false,
             searched: false,
         }
     }

@@ -39,6 +39,10 @@ pub struct Artist {
     pub disambiguation: Option<String>,
     pub overview: Option<String>,
     pub monitored: bool,
+    /// "all", "new" or "none"; absent before Lidarr had it.
+    pub monitor_new_items: Option<String>,
+    pub quality_profile_id: Option<i64>,
+    pub metadata_profile_id: Option<i64>,
     pub images: Vec<Image>,
     pub statistics: Option<ArtistStatistics>,
 }
@@ -196,6 +200,21 @@ pub struct ValidationError {
 pub struct MonitorAlbums {
     pub album_ids: Vec<i64>,
     pub monitored: bool,
+}
+
+/// `PUT /artist/editor`: what to change, leaving out the rest.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtistEditor {
+    pub artist_ids: Vec<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_new_items: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_profile_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata_profile_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

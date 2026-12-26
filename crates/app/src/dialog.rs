@@ -1,5 +1,6 @@
 //! Modal dialogs over the whole window: adding songs to a playlist, naming a new playlist, and
-//! confirming a delete or what to do with a download. The app keeps at most one open.
+//! confirming a delete or what to do with a download, and an artist's settings in Lidarr. The app
+//! keeps at most one open.
 
 use iced::widget::{
     Space, button, column, container, mouse_area, opaque, row, scrollable, text, text_input,
@@ -8,6 +9,7 @@ use iced::{Alignment, Element, Fill};
 use music_core::{DownloadItem, Playlist, PlaylistId};
 
 use crate::app::Message;
+use crate::artist_settings::{self, Window, Working};
 use crate::downloads::{self, Action};
 use crate::format;
 use crate::icons::{Icon, tinted};
@@ -45,6 +47,8 @@ pub enum Dialog {
         action: Action,
         busy: bool,
     },
+    /// An artist's settings in Lidarr.
+    Artist(Box<Window>),
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +82,8 @@ impl Dialog {
             | Dialog::NewPlaylist { busy, .. }
             | Dialog::Delete { busy, .. }
             | Dialog::Download { busy, .. } => *busy = value,
+            // Kept by artist instead, since that goes on without the window.
+            Dialog::Artist(_) => {}
         }
     }
 }
@@ -86,7 +92,11 @@ fn send(event: Event) -> Message {
     Message::Dialog(event)
 }
 
-pub fn view<'a>(dialog: &'a Dialog, playlists: &'a [Playlist]) -> Element<'a, Message> {
+pub fn view<'a>(
+    dialog: &'a Dialog,
+    playlists: &'a [Playlist],
+    working: &Working,
+) -> Element<'a, Message> {
     let content = match dialog {
         Dialog::AddToPlaylist {
             what,
@@ -98,6 +108,15 @@ pub fn view<'a>(dialog: &'a Dialog, playlists: &'a [Playlist]) -> Element<'a, Me
         Dialog::NewPlaylist { name, busy } => new_playlist(name, *busy),
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
         Dialog::Download { item, action, busy } => download(item, *action, *busy),
+        Dialog::Artist(window) => column![
+            title_bar(format!("{} in Lidarr", window.name)),
+            // For when the app's window is too low for it.
+            scrollable(artist_settings::view(window, working))
+                .spacing(8)
+                .style(theme::scrollbar),
+        ]
+        .spacing(12)
+        .into(),
     };
     let card = opaque(
         container(content)

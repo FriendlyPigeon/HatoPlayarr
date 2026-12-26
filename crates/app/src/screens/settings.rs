@@ -382,14 +382,15 @@ fn field<'a>(label: &'a str, input: Element<'a, Message>) -> Element<'a, Message
         .into()
 }
 
-fn setting<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
+/// A setting's name with its control at the right edge.
+pub fn setting<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
     row![text(label).width(Fill), control]
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
 }
 
-fn note<'a>(line: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+pub fn note<'a>(line: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(line).size(13).color(theme::MUTED).into()
 }
 

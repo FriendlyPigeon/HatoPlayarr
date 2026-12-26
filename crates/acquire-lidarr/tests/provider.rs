@@ -2,8 +2,8 @@
 
 use acquire_lidarr::{LidarrConfig, LidarrProvider};
 use music_core::{
-    AcquisitionProvider, AlbumAcquisitionState, DownloadState, Mbid, ProviderError, RequestOptions,
-    RequestTarget,
+    AcquisitionProvider, AlbumAcquisitionState, ArtistChanges, DownloadState, Mbid, MonitorMode,
+    NewAlbums, ProviderError, RequestOptions, RequestTarget,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
@@ -231,7 +231,8 @@ async fn requesting_an_untracked_album_adds_only_that_album() {
                 "qualityProfileId": 2,
                 "metadataProfileId": 3,
                 "monitorNewItems": "none",
-                "addOptions": { "monitor": "none", "albumsToMonitor": ["rg-new"] }
+                "monitored": true,
+                "addOptions": { "monitor": "existing", "albumsToMonitor": ["rg-new"] }
             }
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 40 })))
@@ -317,10 +318,14 @@ async fn adding_an_artist_wants_nothing_by_default() {
         .and(body_partial_json(json!({
             "artistName": "Somebody",
             "foreignArtistId": "artist-new",
-            "monitored": false,
+            "monitored": true,
             "monitorNewItems": "none",
             "rootFolderPath": "/music",
-            "addOptions": { "monitor": "none", "searchForMissingAlbums": false }
+            "addOptions": {
+                "monitor": "existing",
+                "albumsToMonitor": ["00000000-0000-0000-0000-000000000000"],
+                "searchForMissingAlbums": false
+            }
         })))
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": 8 })))
         .expect(1)
@@ -655,4 +660,185 @@ async fn web_link_points_at_the_artist_page() {
     assert!(url.ends_with("/lidarr/album/rg"), "{url}");
     let url = lidarr.web_url_for_downloads().unwrap();
     assert!(url.ends_with("/lidarr/activity/queue"), "{url}");
+}
+
+/// Mount a tracked artist, Lidarr ID 5, with these albums.
+async fn mount_tracked_artist(server: &MockServer, albums: Value) {
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/artist"))
+        .and(query_param("mbId", "band"))
+        .respond_with(ok(json!([{
+            "id": 5, "artistName": "Band", "foreignArtistId": "band", "monitored": false,
+            "monitorNewItems": "new", "qualityProfileId": 2, "metadataProfileId": 3,
+            "path": "/music/Band"
+        }])))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/album"))
+        .and(query_param("artistId", "5"))
+        .respond_with(ok(albums))
+        .mount(server)
+        .await;
+    mount_queue(server, json!([])).await;
+}
+
+/// Expect one POST or PUT with exactly this body.
+async fn expect_sent(server: &MockServer, verb: &str, endpoint: &str, body: Value) {
+    Mock::given(method(verb))
+        .and(path(format!("/lidarr/api/v1/{endpoint}")))
+        .and(body_json(body))
+        .respond_with(ResponseTemplate::new(202).set_body_json(json!({})))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_tracked_artist_comes_with_its_settings() {
+    let (server, lidarr) = setup().await;
+    let albums = json!([
+        { "id": 1, "title": "Old", "foreignAlbumId": "old", "monitored": true,
+          "releaseDate": "2004-03-02T00:00:00Z", "statistics": { "trackCount": 9, "trackFileCount": 9 } },
+        { "id": 2, "title": "Undated", "foreignAlbumId": "undated" }
+    ]);
+    mount_tracked_artist(&server, albums).await;
+
+    let band = Mbid::new("band");
+    let artist = lidarr.artist(&band).await.unwrap().unwrap();
+    let tracked = artist.tracked.unwrap();
+    assert!(!tracked.monitored);
+    assert_eq!(tracked.new_albums, NewAlbums::New);
+    assert_eq!(tracked.quality_profile_id, Some(2));
+    assert_eq!(tracked.metadata_profile_id, Some(3));
+
+    let albums = lidarr.discography(&band).await.unwrap();
+    assert!(albums[0].monitored, "also when it's complete");
+    assert_eq!(albums[0].release_date.as_deref(), Some("2004-03-02"));
+    assert!(!albums[1].monitored);
+    assert_eq!(albums[1].release_date, None);
+}
+
+#[tokio::test]
+async fn changing_an_artist_sends_only_the_changes() {
+    let (server, lidarr) = setup().await;
+    mount_tracked_artist(&server, json!([])).await;
+    let band = Mbid::new("band");
+
+    expect_sent(
+        &server,
+        "PUT",
+        "artist/editor",
+        json!({ "artistIds": [5], "monitored": true, "monitorNewItems": "none" }),
+    )
+    .await;
+    let changes = ArtistChanges {
+        monitored: Some(true),
+        new_albums: Some(NewAlbums::None),
+        ..ArtistChanges::default()
+    };
+    lidarr.change_artist(&band, &changes).await.unwrap();
+
+    // Nothing to change, nothing sent.
+    lidarr
+        .change_artist(&band, &ArtistChanges::default())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn another_metadata_profile_lists_the_albums_anew() {
+    let (server, lidarr) = setup().await;
+    mount_tracked_artist(&server, json!([])).await;
+    let band = Mbid::new("band");
+
+    expect_sent(
+        &server,
+        "PUT",
+        "artist/editor",
+        json!({ "artistIds": [5], "metadataProfileId": 4 }),
+    )
+    .await;
+    expect_sent(
+        &server,
+        "POST",
+        "command",
+        json!({ "name": "RefreshArtist", "artistId": 5 }),
+    )
+    .await;
+    let changes = ArtistChanges {
+        metadata_profile_id: Some(4),
+        ..ArtistChanges::default()
+    };
+    lidarr.change_artist(&band, &changes).await.unwrap();
+}
+
+#[tokio::test]
+async fn monitoring_albums_once_uses_lidarrs_own_rules() {
+    let (server, lidarr) = setup().await;
+    mount_tracked_artist(&server, json!([])).await;
+    expect_sent(
+        &server,
+        "POST",
+        "albumstudio",
+        json!({ "artist": [{ "id": 5 }], "monitoringOptions": { "monitor": "missing" } }),
+    )
+    .await;
+    lidarr
+        .monitor_albums(&Mbid::new("band"), MonitorMode::Missing)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn searching_an_artist_looks_for_the_wanted_albums_only() {
+    let (server, lidarr) = setup().await;
+    let album = |id: i64, date: &str, monitored: bool, files: u32| {
+        json!({ "id": id, "title": "Album", "foreignAlbumId": format!("rg-{id}"),
+                "monitored": monitored, "releaseDate": date,
+                "statistics": { "trackCount": 10, "trackFileCount": files } })
+    };
+    let albums = json!([
+        album(1, "2001-01-01T00:00:00Z", true, 0),
+        album(2, "2002-01-01T00:00:00Z", true, 4),
+        album(3, "2003-01-01T00:00:00Z", true, 10),
+        album(4, "2004-01-01T00:00:00Z", false, 0),
+        album(5, "2999-01-01T00:00:00Z", true, 0),
+    ]);
+    mount_tracked_artist(&server, albums).await;
+    expect_sent(
+        &server,
+        "POST",
+        "command",
+        json!({ "name": "AlbumSearch", "albumIds": [1, 2] }),
+    )
+    .await;
+    assert_eq!(
+        lidarr.search_artist_now(&Mbid::new("band")).await.unwrap(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn an_artist_lidarr_lacks_cant_be_changed() {
+    let (server, lidarr) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/artist"))
+        .respond_with(ok(json!([])))
+        .mount(&server)
+        .await;
+    let changes = ArtistChanges {
+        monitored: Some(true),
+        ..ArtistChanges::default()
+    };
+    let gone = Mbid::new("gone");
+    assert!(matches!(
+        lidarr.change_artist(&gone, &changes).await,
+        Err(ProviderError::NotFound)
+    ));
+    assert!(matches!(
+        lidarr.monitor_albums(&gone, MonitorMode::All).await,
+        Err(ProviderError::NotFound)
+    ));
+    assert_eq!(lidarr.search_artist_now(&gone).await.unwrap(), 0);
 }

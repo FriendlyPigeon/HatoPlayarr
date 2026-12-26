@@ -80,6 +80,7 @@ impl LidarrSettings {
             quality_profile_id: self.quality_profile_id,
             metadata_profile_id: self.metadata_profile_id,
             monitor: music_core::MonitorMode::None,
+            new_albums: music_core::NewAlbums::None,
             search_now: self.search_on_request,
         }
     }

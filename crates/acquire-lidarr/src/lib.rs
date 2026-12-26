@@ -1,7 +1,7 @@
 //! [`AcquisitionProvider`] for Lidarr (API v1), ported from the Feishin fork's Lidarr client.
 //!
-//! Safety rules, same as the fork: adding an artist never wants anything by default
-//! (`monitor: none`), and requesting an album wants only that album.
+//! Safety rules, same as the fork: adding an artist never wants anything by default, and
+//! requesting an album wants only that album.
 
 pub mod types;
 
@@ -11,9 +11,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use music_core::{
     AcquisitionCapabilities, AcquisitionOptions, AcquisitionProvider, AcquisitionStatus,
-    AlbumAcquisitionState, DownloadAlbum, DownloadItem, DownloadState, FailedItem, ImportedItem,
-    Mbid, MonitorMode, NamedOption, ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack,
-    RequestOptions, RequestTarget, Result, RootFolder, TrackedArtist,
+    AlbumAcquisitionState, ArtistChanges, DownloadAlbum, DownloadItem, DownloadState, FailedItem,
+    ImportedItem, Mbid, MonitorMode, NamedOption, NewAlbums, ProviderError, RemoteAlbum,
+    RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result, RootFolder, TrackedArtist,
 };
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
@@ -319,6 +319,9 @@ impl LidarrProvider {
         let tracked = artist.tracked_id().map(|id| TrackedArtist {
             provider_id: id.to_string(),
             monitored: artist.monitored,
+            new_albums: new_albums(artist.monitor_new_items.as_deref()),
+            quality_profile_id: artist.quality_profile_id,
+            metadata_profile_id: artist.metadata_profile_id,
             album_count: artist.statistics.as_ref().and_then(|s| s.album_count),
             track_file_count: artist.statistics.as_ref().and_then(|s| s.track_file_count),
         });
@@ -351,6 +354,11 @@ impl LidarrProvider {
                 .as_deref()
                 .and_then(|date| date.get(..4))
                 .and_then(|year| year.parse().ok()),
+            release_date: album
+                .release_date
+                .as_deref()
+                .and_then(|date| date.get(..10))
+                .map(str::to_owned),
             release_type: album
                 .album_type
                 .as_deref()
@@ -368,6 +376,7 @@ impl LidarrProvider {
                 .filter(|n| *n > 0),
             title: album.title,
             state,
+            monitored: album.monitored,
             searched: album.last_search_time.is_some(),
         }
     }
@@ -407,6 +416,41 @@ fn monitor_name(mode: MonitorMode) -> &'static str {
     }
 }
 
+/// Lidarr's name for which new albums an artist wants.
+fn new_albums_name(new_albums: NewAlbums) -> &'static str {
+    match new_albums {
+        NewAlbums::All => "all",
+        NewAlbums::New => "new",
+        NewAlbums::None => "none",
+    }
+}
+
+fn new_albums(name: Option<&str>) -> NewAlbums {
+    match name {
+        Some("new") => NewAlbums::New,
+        Some("none") => NewAlbums::None,
+        // Lidarr's own default, also from before it had the setting.
+        _ => NewAlbums::All,
+    }
+}
+
+/// Stands for no album at all in [`want_only`].
+const NO_ALBUM: &str = "00000000-0000-0000-0000-000000000000";
+
+/// `addOptions` for a new artist with just one album wanted, or none.
+///
+/// Lidarr stops monitoring an artist added with `monitor: none`, and then never looks for
+/// anything of theirs by itself, not even for albums requested later. Naming the wanted albums
+/// goes before `monitor`, so that says "existing": anything but "none" will do, and this one
+/// wouldn't want missing albums either.
+fn want_only(album: Option<Value>) -> Value {
+    json!({
+        "monitor": "existing",
+        "albumsToMonitor": [album.unwrap_or_else(|| NO_ALBUM.into())],
+        "searchForMissingAlbums": false,
+    })
+}
+
 /// `POST /artist` body: the lookup result plus where and how to add it.
 fn add_artist_body(
     mut lookup: Value,
@@ -415,18 +459,20 @@ fn add_artist_body(
     metadata: i64,
     options: &RequestOptions,
 ) -> Value {
-    let wants_something = options.monitor != MonitorMode::None;
+    let add_options = match options.monitor {
+        MonitorMode::None => want_only(None),
+        mode => json!({
+            "monitor": monitor_name(mode),
+            "searchForMissingAlbums": options.search_now,
+        }),
+    };
     let fields = json!({
         "rootFolderPath": root,
         "qualityProfileId": quality,
         "metadataProfileId": metadata,
-        "monitored": wants_something,
-        // Don't start wanting future releases unless asked to.
-        "monitorNewItems": if wants_something { "all" } else { "none" },
-        "addOptions": {
-            "monitor": monitor_name(options.monitor),
-            "searchForMissingAlbums": wants_something && options.search_now,
-        },
+        "monitored": true,
+        "monitorNewItems": new_albums_name(options.new_albums),
+        "addOptions": add_options,
     });
     merge(&mut lookup, fields);
     lookup
@@ -448,13 +494,7 @@ fn add_album_body(
         "metadataProfileId": metadata,
         "monitored": true,
         "monitorNewItems": "none",
-        "addOptions": {
-            "monitor": "none",
-            // After adding the artist, Lidarr applies `monitor` to all their albums, the one
-            // being added too. Naming it here keeps it wanted, and only it.
-            "albumsToMonitor": album.into_iter().collect::<Vec<_>>(),
-            "searchForMissingAlbums": false,
-        },
+        "addOptions": want_only(album),
     });
     if let Some(artist) = lookup.get_mut("artist") {
         merge(artist, artist_fields);
@@ -869,6 +909,77 @@ impl AcquisitionProvider for LidarrProvider {
             .await
     }
 
+    async fn change_artist(&self, artist_mbid: &Mbid, changes: &ArtistChanges) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let artist = self
+            .tracked_artist(artist_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        let id = artist.tracked_id().expect("tracked");
+        // Unlike `PUT /artist/{id}`, this takes only what should change, and never moves files
+        // unless told to.
+        self.send(
+            Method::PUT,
+            "artist/editor",
+            &wire::ArtistEditor {
+                artist_ids: vec![id],
+                monitored: changes.monitored,
+                monitor_new_items: changes.new_albums.map(new_albums_name),
+                quality_profile_id: changes.quality_profile_id,
+                metadata_profile_id: changes.metadata_profile_id,
+            },
+        )
+        .await?;
+        let relist = changes
+            .metadata_profile_id
+            .is_some_and(|profile| artist.metadata_profile_id != Some(profile));
+        if relist {
+            // The profile decides which releases are listed, but editing this way doesn't
+            // update the list. It would happen within a day anyway.
+            let refresh = wire::Command {
+                name: "RefreshArtist",
+                album_ids: None,
+                artist_id: Some(id),
+            };
+            if let Err(error) = self.send(Method::POST, "command", &refresh).await {
+                tracing::warn!(%error, "Lidarr didn't refresh the artist's albums");
+            }
+        }
+        Ok(())
+    }
+
+    async fn monitor_albums(&self, artist_mbid: &Mbid, mode: MonitorMode) -> Result<()> {
+        let artist = self
+            .tracked_artist(artist_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        let body = json!({
+            "artist": [{ "id": artist.tracked_id() }],
+            "monitoringOptions": { "monitor": monitor_name(mode) },
+        });
+        self.call::<Value>(Method::POST, "albumstudio", &[], Some(&body))
+            .await
+            .map(drop)
+    }
+
+    async fn search_artist_now(&self, artist_mbid: &Mbid) -> Result<usize> {
+        let today = music_core::today();
+        let albums: Vec<i64> = self
+            .discography(artist_mbid)
+            .await?
+            .iter()
+            .filter(|album| album.is_findable(&today))
+            .filter_map(|album| album.provider_id.as_deref()?.parse().ok())
+            .collect();
+        let count = albums.len();
+        if count > 0 {
+            self.search(albums).await?;
+        }
+        Ok(count)
+    }
+
     async fn activity(&self) -> Result<Vec<DownloadItem>> {
         Ok(downloads(self.queue().await?))
     }
@@ -1016,11 +1127,31 @@ mod tests {
         let lookup = json!({ "artistName": "X", "foreignArtistId": "mbid", "images": [] });
         let body = add_artist_body(lookup, "/music", 1, 2, &RequestOptions::default());
         assert_eq!(body["artistName"], "X");
-        assert_eq!(body["monitored"], false);
+        assert_eq!(body["monitored"], true);
         assert_eq!(body["monitorNewItems"], "none");
-        assert_eq!(body["addOptions"]["monitor"], "none");
+        // "none" here would stop Lidarr monitoring the artist.
+        assert_eq!(body["addOptions"]["monitor"], "existing");
+        assert_eq!(body["addOptions"]["albumsToMonitor"], json!([NO_ALBUM]));
         assert_eq!(body["addOptions"]["searchForMissingAlbums"], false);
         assert_eq!(body["rootFolderPath"], "/music");
+    }
+
+    #[test]
+    fn artist_body_with_albums_wanted() {
+        let lookup = json!({ "artistName": "X", "foreignArtistId": "mbid" });
+        let options = RequestOptions {
+            monitor: MonitorMode::Latest,
+            new_albums: NewAlbums::New,
+            search_now: true,
+            ..RequestOptions::default()
+        };
+        let body = add_artist_body(lookup, "/music", 1, 2, &options);
+        assert_eq!(body["monitored"], true);
+        assert_eq!(body["monitorNewItems"], "new");
+        assert_eq!(
+            body["addOptions"],
+            json!({ "monitor": "latest", "searchForMissingAlbums": true })
+        );
     }
 
     #[test]
@@ -1034,7 +1165,8 @@ mod tests {
         let body = add_album_body(lookup, "/music", 1, 2, true);
         assert_eq!(body["monitored"], true);
         assert_eq!(body["addOptions"]["searchForNewAlbum"], true);
-        assert_eq!(body["artist"]["addOptions"]["monitor"], "none");
+        assert_eq!(body["artist"]["monitored"], true);
+        assert_eq!(body["artist"]["addOptions"]["monitor"], "existing");
         assert_eq!(
             body["artist"]["addOptions"]["albumsToMonitor"],
             json!(["rg"])

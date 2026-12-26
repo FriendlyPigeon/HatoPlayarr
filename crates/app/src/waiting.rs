@@ -222,6 +222,7 @@ impl Waiting {
             artist_name: album.artist.clone(),
             artist_mbid: album.artist_mbid.clone(),
             year: album.year,
+            release_date: None,
             release_type: String::new(),
             secondary_types: Vec::new(),
             cover_url: progress.and_then(|progress| progress.cover_url.clone()),
@@ -229,6 +230,7 @@ impl Waiting {
             state: progress
                 .and_then(|progress| progress.state.clone())
                 .unwrap_or(AlbumAcquisitionState::Missing { monitored: true }),
+            monitored: true,
             searched: false,
         }
     }
@@ -570,11 +572,13 @@ mod tests {
             artist_name: "Artist 1".into(),
             artist_mbid: Some(Mbid::new("mbid-ar1")),
             year: None,
+            release_date: None,
             release_type: "album".into(),
             secondary_types: Vec::new(),
             cover_url: Some("https://covers/1".into()),
             track_count: None,
             state,
+            monitored: false,
             searched: false,
         }
     }

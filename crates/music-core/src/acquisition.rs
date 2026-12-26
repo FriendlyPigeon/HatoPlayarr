@@ -1,6 +1,6 @@
 //! The acquisition slot: finding and requesting music you don't have yet.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -39,9 +39,57 @@ pub struct RemoteArtist {
 pub struct TrackedArtist {
     /// The provider's own ID (e.g. the Lidarr artist ID).
     pub provider_id: String,
+    /// Whether the provider gets this artist's wanted albums by itself.
     pub monitored: bool,
+    pub new_albums: NewAlbums,
+    pub quality_profile_id: Option<i64>,
+    pub metadata_profile_id: Option<i64>,
     pub album_count: Option<u32>,
     pub track_file_count: Option<u32>,
+}
+
+impl TrackedArtist {
+    /// The artist once these changes are made.
+    pub fn apply(&mut self, changes: &ArtistChanges) {
+        self.monitored = changes.monitored.unwrap_or(self.monitored);
+        self.new_albums = changes.new_albums.unwrap_or(self.new_albums);
+        self.quality_profile_id = changes.quality_profile_id.or(self.quality_profile_id);
+        self.metadata_profile_id = changes.metadata_profile_id.or(self.metadata_profile_id);
+    }
+}
+
+/// Which albums to want of those that turn up after the artist was added.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NewAlbums {
+    /// Any the provider's list gains, old releases too.
+    All,
+    /// Only those released after the latest one it lists.
+    New,
+    #[default]
+    None,
+}
+
+/// Changes to a tracked artist's settings; `None` leaves one as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtistChanges {
+    pub monitored: Option<bool>,
+    pub new_albums: Option<NewAlbums>,
+    pub quality_profile_id: Option<i64>,
+    pub metadata_profile_id: Option<i64>,
+}
+
+impl ArtistChanges {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Add later changes, which win over these.
+    pub fn merge(&mut self, later: ArtistChanges) {
+        self.monitored = later.monitored.or(self.monitored);
+        self.new_albums = later.new_albums.or(self.new_albums);
+        self.quality_profile_id = later.quality_profile_id.or(self.quality_profile_id);
+        self.metadata_profile_id = later.metadata_profile_id.or(self.metadata_profile_id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +123,8 @@ pub struct RemoteAlbum {
     pub artist_name: String,
     pub artist_mbid: Option<Mbid>,
     pub year: Option<i32>,
+    /// `YYYY-MM-DD`, when the provider knows the day.
+    pub release_date: Option<String>,
     /// Primary type, lowercase: "album", "ep", "single", "broadcast", "other".
     pub release_type: String,
     /// Secondary types, lowercase: "compilation", "live", "soundtrack", ...
@@ -82,9 +132,42 @@ pub struct RemoteAlbum {
     pub cover_url: Option<String>,
     pub track_count: Option<u32>,
     pub state: AlbumAcquisitionState,
+    /// The provider gets the album when it finds it, or a better copy of it.
+    pub monitored: bool,
     /// Whether the provider has looked for a download at least once. `false` also when it
     /// doesn't say.
     pub searched: bool,
+}
+
+impl RemoteAlbum {
+    /// Out by `today` (`YYYY-MM-DD`). Albums without a date don't count as out.
+    pub fn is_released(&self, today: &str) -> bool {
+        self.release_date
+            .as_deref()
+            .is_some_and(|date| date <= today)
+    }
+
+    /// Whether any of its songs are on disk.
+    pub fn has_files(&self) -> bool {
+        matches!(
+            self.state,
+            AlbumAcquisitionState::Available | AlbumAcquisitionState::Partial { .. }
+        )
+    }
+
+    /// Wanted and incomplete, with nothing on its way.
+    pub fn is_wanted(&self) -> bool {
+        self.monitored
+            && matches!(
+                self.state,
+                AlbumAcquisitionState::Missing { .. } | AlbumAcquisitionState::Partial { .. }
+            )
+    }
+
+    /// Wanted, incomplete and already out, so it's worth searching for.
+    pub fn is_findable(&self, today: &str) -> bool {
+        self.is_wanted() && self.is_released(today)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,7 +199,8 @@ pub enum RequestTarget {
     },
 }
 
-/// Which albums to want when adding an artist.
+/// Which of the albums the provider lists to want: when adding an artist, or as a one-time
+/// change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MonitorMode {
     /// Add the artist but want nothing (the safe default: never mass-downloads).
@@ -130,12 +214,74 @@ pub enum MonitorMode {
     First,
 }
 
+impl MonitorMode {
+    /// Which of an artist's albums are monitored after switching to this mode, in the albums'
+    /// order. Follows Lidarr's rules.
+    pub fn monitors(self, albums: &[RemoteAlbum], today: &str) -> Vec<bool> {
+        let only = |chosen: Option<usize>| (0..albums.len()).map(|i| Some(i) == chosen).collect();
+        let dates = || {
+            let dates = albums.iter().map(|album| album.release_date.as_deref());
+            dates.enumerate()
+        };
+        match self {
+            MonitorMode::None => only(None),
+            MonitorMode::All => vec![true; albums.len()],
+            // Of several with the same date, the first.
+            MonitorMode::Latest => only(dates().rev().max_by_key(|(_, date)| *date).map(|a| a.0)),
+            MonitorMode::First => only(dates().min_by_key(|(_, date)| *date).map(|a| a.0)),
+            MonitorMode::Future | MonitorMode::Missing | MonitorMode::Existing => albums
+                .iter()
+                .map(|album| {
+                    if album.has_files() {
+                        self == MonitorMode::Existing
+                    } else if album.is_released(today) {
+                        self == MonitorMode::Missing
+                    } else {
+                        // These leave albums that aren't out yet as they are.
+                        album.monitored
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Today's date as `YYYY-MM-DD` (UTC), which is how release dates are compared.
+pub fn today() -> String {
+    let days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() / 86_400);
+    date_after_epoch(days)
+}
+
+/// The date this many days after 1970-01-01. Years are counted from March, so that leap days
+/// come last, in eras of 400 years.
+fn date_after_epoch(days: u64) -> String {
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestOptions {
     pub root_folder: Option<String>,
     pub quality_profile_id: Option<i64>,
     pub metadata_profile_id: Option<i64>,
     pub monitor: MonitorMode,
+    /// Which albums to want of those that turn up later.
+    pub new_albums: NewAlbums,
     /// Start searching for the wanted albums right away.
     pub search_now: bool,
 }
@@ -325,6 +471,15 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     /// Search indexers for an album now.
     async fn search_album_now(&self, album_mbid: &Mbid) -> Result<()>;
 
+    /// Change a tracked artist's settings. `NotFound` if the artist isn't tracked.
+    async fn change_artist(&self, artist_mbid: &Mbid, changes: &ArtistChanges) -> Result<()>;
+    /// Set which of a tracked artist's listed albums are wanted, once. `None` may also stop
+    /// monitoring the artist.
+    async fn monitor_albums(&self, artist_mbid: &Mbid, mode: MonitorMode) -> Result<()>;
+    /// Search indexers for all the artist's albums that are [`RemoteAlbum::is_findable`].
+    /// Returns how many that is.
+    async fn search_artist_now(&self, artist_mbid: &Mbid) -> Result<usize>;
+
     /// The download queue.
     async fn activity(&self) -> Result<Vec<DownloadItem>>;
     /// Ask for fresh progress now. Providers may only check their download clients now and then;
@@ -352,6 +507,115 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TODAY: &str = "2026-12-26";
+
+    fn album(state: AlbumAcquisitionState, date: Option<&str>, monitored: bool) -> RemoteAlbum {
+        RemoteAlbum {
+            provider_id: Some("1".into()),
+            mbid: Mbid::new("rg"),
+            title: "Album".into(),
+            artist_name: "Band".into(),
+            artist_mbid: None,
+            year: None,
+            release_date: date.map(str::to_owned),
+            release_type: "album".into(),
+            secondary_types: Vec::new(),
+            cover_url: None,
+            track_count: None,
+            state,
+            monitored,
+            searched: false,
+        }
+    }
+
+    #[test]
+    fn monitoring_modes_follow_lidarr() {
+        let missing = AlbumAcquisitionState::Missing { monitored: false };
+        let albums = [
+            album(AlbumAcquisitionState::Available, Some("2001-05-01"), false),
+            album(missing.clone(), Some("2010-01-01"), true),
+            album(
+                AlbumAcquisitionState::Partial { have: 1, total: 9 },
+                Some("2026-12-26"),
+                true,
+            ),
+            album(missing.clone(), Some("2027-03-01"), true),
+            album(missing, None, false),
+        ];
+        let monitors = |mode: MonitorMode| {
+            let marks = mode.monitors(&albums, TODAY);
+            let marks = marks.into_iter().map(|on| if on { 'x' } else { '.' });
+            marks.collect::<String>()
+        };
+        assert_eq!(monitors(MonitorMode::None), ".....");
+        assert_eq!(monitors(MonitorMode::All), "xxxxx");
+        // Albums that aren't out yet, or have no date, stay as they are.
+        assert_eq!(monitors(MonitorMode::Future), "...x.");
+        assert_eq!(monitors(MonitorMode::Missing), ".x.x.");
+        assert_eq!(monitors(MonitorMode::Existing), "x.xx.");
+        assert_eq!(monitors(MonitorMode::Latest), "...x.");
+        // As in Lidarr, no date sorts before any date.
+        assert_eq!(monitors(MonitorMode::First), "....x");
+
+        assert!(MonitorMode::First.monitors(&[], TODAY).is_empty());
+    }
+
+    #[test]
+    fn searches_are_for_wanted_albums_that_are_out() {
+        let missing = AlbumAcquisitionState::Missing { monitored: true };
+        assert!(album(missing.clone(), Some(TODAY), true).is_findable(TODAY));
+        assert!(!album(missing.clone(), Some("2026-12-27"), true).is_findable(TODAY));
+        assert!(!album(missing.clone(), None, true).is_findable(TODAY));
+        assert!(!album(missing, Some(TODAY), false).is_findable(TODAY));
+        let partial = AlbumAcquisitionState::Partial { have: 3, total: 9 };
+        assert!(album(partial, Some(TODAY), true).is_findable(TODAY));
+        assert!(!album(AlbumAcquisitionState::Available, Some(TODAY), true).is_findable(TODAY));
+        let downloading = AlbumAcquisitionState::Downloading { progress: 0.5 };
+        assert!(!album(downloading, Some(TODAY), true).is_findable(TODAY));
+    }
+
+    #[test]
+    fn later_changes_win() {
+        let mut changes = ArtistChanges::default();
+        assert!(changes.is_empty());
+        changes.merge(ArtistChanges {
+            monitored: Some(true),
+            quality_profile_id: Some(1),
+            ..ArtistChanges::default()
+        });
+        changes.merge(ArtistChanges {
+            quality_profile_id: Some(2),
+            new_albums: Some(NewAlbums::New),
+            ..ArtistChanges::default()
+        });
+        assert!(!changes.is_empty());
+
+        let mut artist = TrackedArtist {
+            provider_id: "7".into(),
+            monitored: false,
+            new_albums: NewAlbums::None,
+            quality_profile_id: Some(1),
+            metadata_profile_id: Some(3),
+            album_count: None,
+            track_file_count: None,
+        };
+        artist.apply(&changes);
+        assert!(artist.monitored);
+        assert_eq!(artist.new_albums, NewAlbums::New);
+        assert_eq!(artist.quality_profile_id, Some(2));
+        assert_eq!(artist.metadata_profile_id, Some(3), "left alone");
+    }
+
+    #[test]
+    fn dates_count_from_the_epoch() {
+        assert_eq!(date_after_epoch(0), "1970-01-01");
+        assert_eq!(date_after_epoch(59), "1970-03-01");
+        assert_eq!(date_after_epoch(11_016), "2000-02-29");
+        assert_eq!(date_after_epoch(20_813), "2026-12-26");
+        assert_eq!(date_after_epoch(20_818), "2026-12-31");
+        assert_eq!(date_after_epoch(20_819), "2027-01-01");
+    }
 
     fn named(id: i64) -> NamedOption {
         NamedOption {
