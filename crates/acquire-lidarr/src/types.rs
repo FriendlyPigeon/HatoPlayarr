@@ -196,12 +196,17 @@ pub struct Release {
     pub indexer: Option<String>,
     pub title: String,
     pub quality: Option<QualityModel>,
+    pub quality_weight: Option<i32>,
+    pub custom_format_score: Option<i32>,
     pub size: Option<u64>,
     /// Days.
     pub age: Option<i64>,
+    pub age_minutes: Option<f64>,
     /// "TorrentDownloadProtocol" or "UsenetDownloadProtocol"; "torrent" or "usenet" before.
     pub protocol: Option<String>,
-    pub seeders: Option<u32>,
+    pub seeders: Option<i64>,
+    /// Worked out from other numbers, so it can be negative.
+    pub leechers: Option<i64>,
     pub rejections: Vec<String>,
     /// `false` when Lidarr can't tell from the name which album it is.
     pub download_allowed: Option<bool>,

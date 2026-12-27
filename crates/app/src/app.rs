@@ -2395,6 +2395,18 @@ impl App {
                 }
                 Task::none()
             }
+            Event::Sort(column) => {
+                if let Some(Dialog::Releases(window)) = &mut self.dialog {
+                    window.sort_by(column);
+                }
+                scroll_to(releases::SCROLL, AbsoluteOffset { x: 0.0, y: 0.0 })
+            }
+            Event::More => {
+                if let Some(Dialog::Releases(window)) = &mut self.dialog {
+                    window.show_more();
+                }
+                Task::none()
+            }
             Event::Pick(release) => {
                 let acquisition = self.acquisition();
                 let (Some(Dialog::Releases(window)), Some(acquisition)) =

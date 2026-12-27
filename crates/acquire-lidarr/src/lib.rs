@@ -736,6 +736,12 @@ fn release(found: wire::Release) -> Release {
         rejections.push("Lidarr may need your help to import it".into());
     }
     let protocol = found.protocol.unwrap_or_default().to_lowercase();
+    let people = |count: Option<i64>| count.and_then(|count| u32::try_from(count).ok());
+    let age = match found.age_minutes {
+        // Clocks that don't agree can make a new release come from the future.
+        Some(minutes) => Duration::try_from_secs_f64(minutes.max(0.0) * 60.0).ok(),
+        None => people(found.age).map(|days| Duration::from_secs(u64::from(days) * 86400)),
+    };
     Release {
         id: format!("{}_{}", found.indexer_id, found.guid),
         title: found.title,
@@ -748,9 +754,12 @@ fn release(found: wire::Release) -> Release {
             None
         },
         quality: found.quality.and_then(|quality| quality.quality.name),
+        quality_rank: found.quality_weight,
+        score: found.custom_format_score.unwrap_or(0),
         size: found.size.filter(|size| *size > 0),
-        age_days: found.age.and_then(|days| u32::try_from(days).ok()),
-        seeders: found.seeders,
+        age,
+        seeders: people(found.seeders),
+        leechers: people(found.leechers),
         rejections,
     }
 }

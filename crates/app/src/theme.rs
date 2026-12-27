@@ -354,6 +354,14 @@ pub fn link(_theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// A [`link`] that stands out, as what's chosen among others.
+pub fn accent_link(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        text_color: ACCENT,
+        ..link(theme, status)
+    }
+}
+
 /// Like [`link`] but muted until hovered (secondary lines).
 pub fn muted_link(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {

@@ -376,6 +376,27 @@ pub fn with_tip_below<'a>(
     tip_at(tooltip::Position::Bottom, content, tip)
 }
 
+/// Explain something in a tooltip beside it: what it means, and the reasons for it.
+pub fn with_reasons<'a>(
+    content: impl Into<Element<'a, Message>>,
+    meaning: &'a str,
+    reasons: &'a [String],
+) -> Element<'a, Message> {
+    let reasons = reasons
+        .iter()
+        .map(|reason| text(reason).size(12).color(theme::MUTED).into());
+    tooltip(
+        content,
+        container(column![text(meaning).size(12), column(reasons).spacing(2)].spacing(4))
+            .max_width(360)
+            .padding([6, 10])
+            .style(theme::tooltip),
+        tooltip::Position::Left,
+    )
+    .gap(6)
+    .into()
+}
+
 fn tip_at<'a>(
     position: tooltip::Position,
     content: impl Into<Element<'a, Message>>,

@@ -1,5 +1,7 @@
 //! Lidarr provider against a mock server: request flows, discography state, activity.
 
+use std::time::Duration;
+
 use acquire_lidarr::{LidarrConfig, LidarrProvider};
 use music_core::{
     AcquisitionProvider, AlbumAcquisitionState, ArtistChanges, DownloadState, Mbid, MonitorMode,
@@ -943,14 +945,15 @@ async fn releases_say_why_lidarr_would_skip_them() {
         .respond_with(ok(json!([
             {
                 "guid": "https://indexer/1_a", "indexerId": 3, "indexer": "Tracker",
-                "title": "Band - Album (2020) [FLAC]", "size": 412_000_000, "age": 12,
+                "title": "Band - Album (2020) [FLAC]", "size": 412_000_000,
+                "age": 12, "ageMinutes": 17_300.5, "qualityWeight": 2101, "customFormatScore": -5,
                 "quality": { "quality": { "id": 6, "name": "FLAC" }, "revision": { "version": 1 } },
                 "protocol": "TorrentDownloadProtocol", "seeders": 14, "leechers": 2,
                 "approved": true, "rejections": [], "downloadAllowed": true
             },
             {
                 "guid": "b", "indexerId": 4, "title": "band_album", "protocol": "usenet",
-                "age": -1, "seeders": null, "rejections": ["Unknown Artist"],
+                "age": -1, "seeders": null, "leechers": -3, "rejections": ["Unknown Artist"],
                 "downloadAllowed": false
             }
         ])))
@@ -965,15 +968,19 @@ async fn releases_say_why_lidarr_would_skip_them() {
             indexer: Some("Tracker".into()),
             source: Some(ReleaseSource::Torrent),
             quality: Some("FLAC".into()),
+            quality_rank: Some(2101),
+            score: -5,
             size: Some(412_000_000),
-            age_days: Some(12),
+            age: Some(Duration::from_secs(1_038_030)),
             seeders: Some(14),
+            leechers: Some(2),
             rejections: Vec::new(),
         }
     );
     let other = &releases[1];
     assert_eq!(other.source, Some(ReleaseSource::Usenet));
-    assert_eq!(other.age_days, None);
+    assert_eq!(other.age, None);
+    assert_eq!(other.leechers, None);
     assert_eq!(
         other.rejections,
         ["Unknown Artist", "Lidarr may need your help to import it"]

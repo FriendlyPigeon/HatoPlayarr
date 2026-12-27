@@ -455,11 +455,18 @@ pub struct Release {
     pub source: Option<ReleaseSource>,
     /// Such as "FLAC" or "MP3-320".
     pub quality: Option<String>,
+    /// Higher is better. Only for comparing releases of one search.
+    pub quality_rank: Option<i32>,
+    /// Points from the provider's own rules for what to prefer; 0 without any.
+    pub score: i32,
     /// In bytes.
     pub size: Option<u64>,
-    pub age_days: Option<u32>,
+    /// How long ago it was published.
+    pub age: Option<Duration>,
     /// How many share it, for torrents.
     pub seeders: Option<u32>,
+    /// How many are still downloading it, for torrents.
+    pub leechers: Option<u32>,
     /// Why the provider wouldn't pick it by itself. Empty when it would.
     pub rejections: Vec<String>,
 }

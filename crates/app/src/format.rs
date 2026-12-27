@@ -29,6 +29,16 @@ pub fn count(n: impl Into<u64>, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// How long ago: `40 min`, `30 hours`, `420 days`.
+pub fn age(age: Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    match minutes {
+        0..60 => format!("{} min", minutes.max(1)),
+        60..2880 => count(minutes / 60, "hour", "hours"),
+        _ => count(minutes / 1440, "day", "days"),
+    }
+}
+
 /// `412 MB`, `1.3 GB`: in the units download clients and indexers use.
 pub fn size(bytes: u64) -> String {
     const MB: f64 = 1e6;
@@ -62,6 +72,17 @@ pub fn day(date: &str, today: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ages() {
+        let minutes = |n: u64| age(Duration::from_secs(n * 60));
+        assert_eq!(minutes(0), "1 min");
+        assert_eq!(minutes(59), "59 min");
+        assert_eq!(minutes(60), "1 hour");
+        assert_eq!(minutes(47 * 60), "47 hours");
+        assert_eq!(minutes(48 * 60), "2 days");
+        assert_eq!(minutes(420 * 24 * 60), "420 days");
+    }
 
     #[test]
     fn sizes() {

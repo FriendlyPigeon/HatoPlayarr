@@ -21,7 +21,7 @@ use crate::widgets;
 /// The name field, focused when "New playlist" opens.
 pub const NAME_INPUT: &str = "dialog-name";
 const WIDTH: f32 = 440.0;
-const WIDE: f32 = 760.0;
+const WIDE: f32 = 1160.0;
 /// Kept free around a dialog that's as big as the window allows.
 const MARGIN: f32 = 16.0;
 const LIST_HEIGHT: f32 = 320.0;
@@ -125,10 +125,7 @@ pub fn view<'a>(
         Dialog::SearchWanted { count, busy } => search_wanted(*count, *busy),
         Dialog::Releases(window) => column![
             title_bar(format!("Releases of “{}”", window.title)),
-            releases::status(window),
-            scrollable(releases::view(window))
-                .spacing(8)
-                .style(theme::scrollbar),
+            releases::view(window),
         ]
         .spacing(12)
         .into(),
@@ -143,7 +140,7 @@ pub fn view<'a>(
         .into(),
     };
     let width = match dialog {
-        // Releases have long names.
+        // A table.
         Dialog::Releases(_) => WIDE,
         _ => WIDTH,
     };
