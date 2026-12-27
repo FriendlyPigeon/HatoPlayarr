@@ -1,13 +1,14 @@
-//! The album grid: every album in the library, paged in as you scroll.
+//! The album grid: every album in the library, or a genre's, paged in as you scroll.
 
 use std::fmt;
 
-use iced::widget::{Space, column, pick_list, row, text};
+use iced::widget::{column, pick_list, row, text};
 use iced::{Alignment, Element, Fill, Size};
 use music_core::{Album, AlbumQuery, AlbumSort, Page as ResultPage};
 
 use crate::app::{Message, PageMessage};
 use crate::format;
+use crate::icons::Icon;
 use crate::images::Images;
 use crate::router::Page;
 use crate::theme;
@@ -48,6 +49,8 @@ const SORTS: [SortChoice; 8] = [
 
 #[derive(Debug)]
 pub struct State {
+    /// Only this genre's albums.
+    genre: Option<String>,
     pub sort: AlbumSort,
     pub albums: Vec<Album>,
     pub total: Option<u32>,
@@ -62,6 +65,7 @@ pub struct State {
 impl State {
     pub fn new(sort: AlbumSort) -> Self {
         Self {
+            genre: None,
             sort,
             albums: Vec::new(),
             total: None,
@@ -70,6 +74,13 @@ impl State {
             error: None,
             generation: 0,
             viewport: None,
+        }
+    }
+
+    pub fn of_genre(genre: String) -> Self {
+        Self {
+            genre: Some(genre),
+            ..Self::new(AlbumSort::Name)
         }
     }
 
@@ -85,6 +96,7 @@ impl State {
         *self = Self {
             generation: self.generation + 1,
             viewport: self.viewport,
+            genre: self.genre.take(),
             ..Self::new(sort)
         };
     }
@@ -102,7 +114,10 @@ impl State {
     }
 
     pub fn next_query(&self) -> AlbumQuery {
-        AlbumQuery::new(self.sort, self.albums.len() as u32, PAGE_SIZE)
+        AlbumQuery {
+            genre: self.genre.clone(),
+            ..AlbumQuery::new(self.sort, self.albums.len() as u32, PAGE_SIZE)
+        }
     }
 
     pub fn loaded(&mut self, generation: u64, result: Result<ResultPage<Album>, String>) {
@@ -132,19 +147,35 @@ pub fn view<'a>(page: &'a Page, state: &'a State, images: &'a Images) -> Element
         None => String::new(),
     };
     let id = page.id;
-    let header = row![
-        widgets::heading("Albums"),
-        text(count).color(theme::MUTED),
-        Space::new().width(Fill),
-        pick_list(
-            SORTS,
-            Some(SortChoice(state.sort)),
-            move |choice: SortChoice| { Message::Page(id, PageMessage::AlbumsSort(choice.0)) }
-        )
-        .padding([6, 12]),
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center)
+    let count = text(count).color(theme::MUTED).width(Fill);
+    let sort = pick_list(
+        SORTS,
+        Some(SortChoice(state.sort)),
+        move |choice: SortChoice| Message::Page(id, PageMessage::AlbumsSort(choice.0)),
+    )
+    .padding([6, 12]);
+    let header = match &state.genre {
+        // The name has a line for itself, as it can be long.
+        Some(genre) => {
+            let shuffle = Message::ShuffleGenre(genre.clone());
+            column![
+                widgets::heading_line(genre),
+                row![
+                    count,
+                    widgets::pill_button(Icon::Shuffle, "Shuffle", Some(shuffle)),
+                    sort,
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(4)
+        }
+        None => column![
+            row![widgets::heading("Albums"), count, sort]
+                .spacing(16)
+                .align_y(Alignment::Center)
+        ],
+    }
     .padding([16.0, widgets::PAGE_PADDING]);
 
     let body = if state.albums.is_empty() {
@@ -184,6 +215,15 @@ mod tests {
         assert!(!state.exhausted);
         assert!(!state.wants_more(0.0), "the first screen is covered");
         assert!(state.wants_more(100_000.0), "scrolled far down");
+    }
+
+    #[test]
+    fn sorting_a_genre_keeps_to_it() {
+        let mut state = State::of_genre("Folk".into());
+        state.set_sort(AlbumSort::Year);
+        let query = state.next_query();
+        assert_eq!(query.genre.as_deref(), Some("Folk"));
+        assert_eq!(query.sort, AlbumSort::Year);
     }
 
     #[test]

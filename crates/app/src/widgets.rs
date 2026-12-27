@@ -655,6 +655,15 @@ pub fn heading<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(title).size(28).font(bold()).into()
 }
 
+/// A [`heading`] that stays on one line, for names of any length.
+pub fn heading_line<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    let title = text(title).size(28).font(bold());
+    container(title.wrapping(text::Wrapping::None))
+        .width(Fill)
+        .clip(true)
+        .into()
+}
+
 pub fn section_title<'a>(title: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(title).size(18).font(bold()).into()
 }

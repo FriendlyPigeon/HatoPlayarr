@@ -212,6 +212,7 @@ pub struct NdParticipant {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct NdGenre {
+    pub id: String,
     pub name: String,
 }
 

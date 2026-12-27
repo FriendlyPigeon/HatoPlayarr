@@ -7,9 +7,8 @@ use music_core::{ArtistLink, ArtistProfile, Mbid};
 
 use crate::app::Message;
 use crate::icons::{Icon, icon};
+use crate::screens::genres;
 use crate::theme;
-
-pub const GENRES_SHOWN: usize = 6;
 
 /// The artist-profile provider's view of the artist.
 #[derive(Debug, Default)]
@@ -105,7 +104,7 @@ pub fn links_row<'a>(links: Vec<ArtistLink>) -> Element<'a, Message> {
 
 /// The first few genres, as badges.
 pub fn genre_badges<'a>(genres: &[String]) -> Element<'a, Message> {
-    row(genres.iter().take(GENRES_SHOWN).map(|genre| {
+    row(genres.iter().take(genres::SHOWN).map(|genre| {
         container(text(genre.clone()).size(12))
             .padding([3, 10])
             .style(theme::badge(theme::MUTED))

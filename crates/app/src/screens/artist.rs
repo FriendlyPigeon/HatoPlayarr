@@ -13,6 +13,7 @@ use crate::format;
 use crate::icons::{Icon, icon};
 use crate::images;
 use crate::router::Page;
+use crate::screens::genres;
 use crate::screens::lidarr::{self, Ctx, Section};
 use crate::screens::profile::{self, Profile};
 use crate::suggestions;
@@ -222,7 +223,7 @@ pub fn view<'a>(
         .map(|albums| tag_genres(&state.id, albums))
         .filter(|genres| !genres.is_empty());
     match (&genres, profile) {
-        (Some(genres), _) => details = details.push(profile::genre_badges(genres)),
+        (Some(genres), _) => details = details.push(genres::links(genres)),
         (None, Some(profile)) if !profile.genres.is_empty() => {
             details = details.push(profile::genre_badges(&profile.genres));
         }

@@ -167,6 +167,7 @@ pub fn view<'a>(
             )
             .into(),
             facts: facts(album, state.songs()),
+            genres: &[],
             status: Some(lidarr::long_status(ctx, album)),
             actions: actions(state, ctx, web_url),
         },

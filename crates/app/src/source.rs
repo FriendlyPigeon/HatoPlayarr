@@ -4,12 +4,16 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use music_core::{AlbumId, ArtistId, LibraryProvider, Playlist, PlaylistId, Song, SongId};
+use music_core::{
+    AlbumId, ArtistId, LibraryProvider, Playlist, PlaylistId, RandomSongsQuery, Song, SongId,
+};
 
 use crate::services::describe;
 
 /// How many of an artist's songs "play artist" fetches.
 pub const ARTIST_SONGS: u32 = 300;
+/// How many of a genre's songs "shuffle" fetches: as many as Navidrome gives at once.
+const GENRE_SONGS: u32 = 500;
 
 #[derive(Debug, Clone)]
 pub enum SongSource {
@@ -17,6 +21,8 @@ pub enum SongSource {
     Album(AlbumId),
     Artist(ArtistId),
     Playlist(PlaylistId),
+    /// Random songs of a genre.
+    Genre(String),
 }
 
 impl SongSource {
@@ -26,6 +32,14 @@ impl SongSource {
             SongSource::Album(id) => library.album(&id).await.map(|detail| detail.songs),
             SongSource::Artist(id) => artist_songs(library.as_ref(), &id).await,
             SongSource::Playlist(id) => library.playlist(&id).await.map(|detail| detail.songs),
+            SongSource::Genre(genre) => {
+                let query = RandomSongsQuery {
+                    genre: Some(genre),
+                    limit: GENRE_SONGS,
+                    ..RandomSongsQuery::default()
+                };
+                library.random_songs(&query).await
+            }
         };
         songs.map_err(|e| describe(&e))
     }

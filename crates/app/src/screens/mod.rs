@@ -6,6 +6,7 @@ pub mod albums;
 pub mod artist;
 pub mod artists;
 pub mod favorites;
+pub mod genres;
 pub mod home;
 pub mod lidarr;
 pub mod playlist;
@@ -20,12 +21,14 @@ pub mod wanted;
 
 pub enum Screen {
     Home(home::State),
+    /// All of them, or a genre's.
     Albums(albums::State),
     Album(album::State),
     Artists(artists::State),
     /// Boxed: the biggest page by far.
     Artist(Box<artist::State>),
     Songs(songs::State),
+    Genres(genres::State),
     Favorites(favorites::State),
     /// Lists the app's playlists, kept fresh on the app itself.
     Playlists,

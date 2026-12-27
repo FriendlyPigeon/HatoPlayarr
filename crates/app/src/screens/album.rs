@@ -10,6 +10,7 @@ use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
 use crate::router::Page;
+use crate::screens::genres;
 use crate::source::SongSource;
 use crate::theme;
 use crate::widgets::{self, Ink, artist_line, artist_links, cover, credits, page_scroll};
@@ -77,9 +78,6 @@ pub fn view<'a>(
     }
     facts.push(format::count(detail.songs.len() as u64, "song", "songs"));
     facts.push(format::long(duration));
-    if let Some(genre) = album.genres.first() {
-        facts.push(genre.clone());
-    }
 
     let actions = row![
         button(icon(Icon::Play, 26.0))
@@ -127,6 +125,7 @@ pub fn view<'a>(
                 .map(|id| ImageKey::cover(id, images::LARGE)),
             artists: artist_links(credits(&album.artists, None), 15.0, Ink::Bright).into(),
             facts,
+            genres: &album.genres,
             status: None,
             actions: Some(actions.wrap().vertical_spacing(8).into()),
         },
@@ -159,6 +158,8 @@ pub struct Header<'a> {
     pub cover: Option<ImageKey>,
     pub artists: Element<'a, Message>,
     pub facts: Vec<String>,
+    /// From the library, so there's a page for each.
+    pub genres: &'a [String],
     /// Where the album stands, if it isn't simply there.
     pub status: Option<(String, Color)>,
     pub actions: Option<Element<'a, Message>>,
@@ -180,6 +181,9 @@ pub fn header<'a>(images: &'a Images, header: Header<'a>) -> Element<'a, Message
         line.wrap(),
     ]
     .spacing(6);
+    if !header.genres.is_empty() {
+        about = about.push(genres::links(header.genres));
+    }
     if let Some((status, color)) = header.status {
         about = about.push(text(status).size(14).color(color));
     }

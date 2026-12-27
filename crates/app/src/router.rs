@@ -19,6 +19,9 @@ pub enum Route {
     Artists,
     Artist(ArtistId),
     Songs,
+    Genres,
+    /// The albums of a genre, by name.
+    Genre(String),
     Favorites,
     Playlists,
     Playlist(PlaylistId),
@@ -39,6 +42,7 @@ impl Route {
         match self {
             Route::Album(_) => Route::Albums,
             Route::Artist(_) => Route::Artists,
+            Route::Genre(_) => Route::Genres,
             Route::Playlist(_) => Route::Playlists,
             other => other.clone(),
         }

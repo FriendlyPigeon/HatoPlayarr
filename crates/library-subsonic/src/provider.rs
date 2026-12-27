@@ -16,7 +16,7 @@ use url::Url;
 
 use crate::client::{Params, ServerHello, SubsonicClient};
 use crate::convert;
-use crate::native::{NativeClient, NdAlbum, NdSong};
+use crate::native::{NativeClient, NdAlbum, NdGenre, NdSong};
 use crate::types::{
     AlbumId3, ArtistId3, ArtistInfo2, ArtistsId3, Child, Genres, LyricsList, PlayQueue, Playlists,
     ScanStatus, SearchResult3, SongList, Starred2, WirePlaylist,
@@ -123,11 +123,31 @@ impl NavidromeProvider {
         if let Some((key, value)) = filter {
             params.push((key, value.to_owned()));
         }
+        if let Some(genre) = &query.genre {
+            params.push(("genre_id", self.genre_id(genre).await?));
+        }
         let (albums, total) = self.native.list::<NdAlbum>("album", &params).await?;
         Ok(Page::new(
             albums.into_iter().map(convert::nd_album).collect(),
             total,
         ))
+    }
+
+    /// The native API filters by genre ID, while everything else goes by name.
+    async fn genre_id(&self, name: &str) -> Result<String> {
+        let params = [
+            ("_start", "0".to_owned()),
+            ("_end", "1000".to_owned()),
+            // Also finds genres that only contain the name.
+            ("name", name.to_owned()),
+        ];
+        let (genres, _) = self.native.list::<NdGenre>("genre", &params).await?;
+        let lower = name.to_lowercase();
+        genres
+            .into_iter()
+            .find(|genre| genre.name.to_lowercase() == lower)
+            .map(|genre| genre.id)
+            .ok_or(ProviderError::NotFound)
     }
 
     async fn subsonic_albums(&self, query: &AlbumQuery) -> Result<Page<Album>> {
@@ -317,11 +337,9 @@ impl LibraryProvider for NavidromeProvider {
     }
 
     async fn albums(&self, query: &AlbumQuery) -> Result<Page<Album>> {
-        if query.genre.is_none() {
-            match self.native_albums(query).await {
-                Ok(page) => return Ok(page),
-                Err(error) => tracing::debug!(%error, "native albums failed, using Subsonic"),
-            }
+        match self.native_albums(query).await {
+            Ok(page) => return Ok(page),
+            Err(error) => tracing::debug!(%error, "native albums failed, using Subsonic"),
         }
         self.subsonic_albums(query).await
     }

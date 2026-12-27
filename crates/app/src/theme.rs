@@ -314,6 +314,32 @@ pub fn scrollbar(theme: &Theme, status: scrollable::Status) -> scrollable::Style
     style
 }
 
+/// A [`card`] that opens something.
+pub fn tile(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(match status {
+            button::Status::Hovered => alpha(TEXT, 0.12).into(),
+            button::Status::Pressed => alpha(TEXT, 0.16).into(),
+            _ => SURFACE_RAISED.into(),
+        }),
+        ..list_item(theme, status)
+    }
+}
+
+/// A quiet [`badge`] that opens something.
+pub fn badge_link(theme: &Theme, status: button::Status) -> button::Style {
+    let active = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(alpha(MUTED, if active { 0.28 } else { 0.15 }).into()),
+        text_color: if active { TEXT } else { MUTED },
+        border: Border {
+            radius: 10.0.into(),
+            ..Border::default()
+        },
+        ..list_item(theme, status)
+    }
+}
+
 /// Text that behaves like a hyperlink: plain until hovered.
 pub fn link(_theme: &Theme, status: button::Status) -> button::Style {
     button::Style {

@@ -30,6 +30,11 @@ use crate::waiting;
 use crate::widgets::{self, Ink, artist_line, cover, credits, icon_button};
 
 pub const SIDEBAR_WIDTH: f32 = 220.0;
+const NAV_SPACING: f32 = 4.0;
+/// A sidebar entry and the space below it.
+const NAV_HEIGHT: f32 = 36.0 + NAV_SPACING;
+/// About three playlists.
+const PLAYLISTS_MIN_HEIGHT: f32 = 90.0;
 const QUEUE_ROW_HEIGHT: f32 = 56.0;
 /// Padding either side of the queue's rows.
 const QUEUE_INSET: f32 = 8.0;
@@ -37,31 +42,6 @@ const QUEUE_INSET: f32 = 8.0;
 pub const QUEUE_SCROLL: &str = "queue";
 
 pub fn sidebar(app: &App) -> Element<'_, Message> {
-    let section = app.router.current_route().map(Route::section);
-    let nav_with = |kind: Icon,
-                    label: &'static str,
-                    route: Route,
-                    badge: Option<Element<'static, Message>>|
-     -> Element<'_, Message> {
-        let selected = section.as_ref() == Some(&route);
-        let mut content = row![
-            tinted(kind, 20.0, selected.then_some(theme::ACCENT)),
-            text(label).size(14)
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
-        if let Some(badge) = badge {
-            content = content.push(Space::new().width(Fill)).push(badge);
-        }
-        button(content)
-            .width(Fill)
-            .padding([8, 12])
-            .style(theme::nav(selected))
-            .on_press(Message::Navigate(route))
-            .into()
-    };
-    let nav = |kind, label, route| nav_with(kind, label, route, None);
-
     let history = row![
         icon_button(
             Icon::Back,
@@ -84,38 +64,86 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
             .on_submit(Message::SearchSubmit)
             .style(theme::input)
             .padding([7, 10]);
-        items = items
-            .push(search)
-            .push(Space::new().height(8))
-            .push(nav(Icon::Home, "Home", Route::Home))
-            .push(nav(Icon::Album, "Albums", Route::Albums))
-            .push(nav(Icon::Artist, "Artists", Route::Artists))
-            .push(nav(Icon::Note, "Songs", Route::Songs))
-            .push(nav(Icon::Heart, "Favorites", Route::Favorites));
+        items = items.push(search).push(Space::new().height(8));
     }
-    if app.lidarr.is_some() {
-        items = items
-            .push(nav(Icon::Monitored, "Wanted", Route::Wanted))
-            .push(nav_with(
-                Icon::Activity,
-                "Activity",
-                Route::Activity,
-                downloads_badge(app),
-            ));
-    }
-    if app.library.is_some() {
-        items = items
-            .push(nav(Icon::Playlist, "Playlists", Route::Playlists))
-            .push(sidebar_playlists(app));
-    } else {
-        items = items.push(Space::new().height(Fill));
-    }
-    items = items.push(nav(Icon::Settings, "Settings", Route::Settings));
+    items = items
+        .push(responsive(|size| sidebar_pages(app, size.height)))
+        .push(nav(app, Icon::Settings, "Settings", Route::Settings, None));
 
     container(items.padding(12))
         .width(SIDEBAR_WIDTH)
         .height(Fill)
         .style(theme::sidebar)
+        .into()
+}
+
+/// The pages, with the playlists' names in the space left below them.
+fn sidebar_pages(app: &App, height: f32) -> Element<'_, Message> {
+    let mut pages: Vec<Element<'_, Message>> = Vec::new();
+    let page = |kind, label, route| nav(app, kind, label, route, None);
+    if app.library.is_some() {
+        pages.extend([
+            page(Icon::Home, "Home", Route::Home),
+            page(Icon::Album, "Albums", Route::Albums),
+            page(Icon::Artist, "Artists", Route::Artists),
+            page(Icon::Note, "Songs", Route::Songs),
+            page(Icon::Genre, "Genres", Route::Genres),
+            page(Icon::Heart, "Favorites", Route::Favorites),
+        ]);
+    }
+    if app.lidarr.is_some() {
+        pages.push(page(Icon::Monitored, "Wanted", Route::Wanted));
+        pages.push(nav(
+            app,
+            Icon::Activity,
+            "Activity",
+            Route::Activity,
+            downloads_badge(app),
+        ));
+    }
+    if app.library.is_some() {
+        pages.push(page(Icon::Playlist, "Playlists", Route::Playlists));
+    }
+    let spare = height - pages.len() as f32 * NAV_HEIGHT;
+    let pages = column(pages).spacing(NAV_SPACING);
+    let playlists = sidebar_playlists(app);
+    let list = |content| {
+        scrollable(content)
+            .height(Fill)
+            .style(theme::scrollbar)
+            .into()
+    };
+    if spare >= PLAYLISTS_MIN_HEIGHT {
+        column![pages, list(playlists)].spacing(NAV_SPACING).into()
+    } else {
+        // Too low a window for the playlists to scroll by themselves.
+        list(column![pages, playlists].spacing(NAV_SPACING).into())
+    }
+}
+
+/// A page's entry in the sidebar.
+fn nav<'a>(
+    app: &App,
+    kind: Icon,
+    label: &'a str,
+    route: Route,
+    badge: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let selected = app.router.current_route().map(Route::section).as_ref() == Some(&route);
+    let mut content = row![
+        tinted(kind, 20.0, selected.then_some(theme::ACCENT)),
+        text(label).size(14)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if let Some(badge) = badge {
+        content = content.push(Space::new().width(Fill)).push(badge);
+    }
+    button(content)
+        .width(Fill)
+        .padding([8, 12])
+        .style(theme::nav(selected))
+        .on_press(Message::Navigate(route))
         .into()
 }
 
@@ -135,7 +163,7 @@ fn downloads_badge(app: &App) -> Option<Element<'static, Message>> {
     )
 }
 
-/// The playlists by name under "Playlists", filling the sidebar's free space (scrolls if long).
+/// The playlists by name, for under "Playlists".
 fn sidebar_playlists(app: &App) -> Element<'_, Message> {
     let current = app.router.current_route();
     let mut names = column![].spacing(2);
@@ -157,10 +185,7 @@ fn sidebar_playlists(app: &App) -> Element<'_, Message> {
             Target::Playlist(playlist.clone()),
         ));
     }
-    scrollable(names)
-        .height(Fill)
-        .style(theme::scrollbar)
-        .into()
+    names.into()
 }
 
 /// Space between the player bar's three parts.

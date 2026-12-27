@@ -142,6 +142,54 @@ async fn albums_fall_back_to_subsonic_when_native_api_is_missing() {
     assert_eq!(page.items[0].artists[0].name, "Björk");
 }
 
+/// "Rock" also finds "Art Rock" when asking for genres by name.
+#[tokio::test]
+async fn a_genres_albums_are_sorted_and_counted() {
+    let server = MockServer::start().await;
+    mount_login(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/genre"))
+        .and(query_param("name", "rock"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            {"id": "g1", "name": "Art Rock"}, {"id": "g2", "name": "Rock"}
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/album"))
+        .and(query_param("_sort", "max_year"))
+        .and(query_param("genre_id", "g2"))
+        .respond_with(json("native_album.json").insert_header("x-total-count", "12"))
+        .mount(&server)
+        .await;
+
+    let mut query = AlbumQuery::new(AlbumSort::Year, 0, 50);
+    query.genre = Some("rock".into());
+    let page = provider(&server).albums(&query).await.unwrap();
+    assert_eq!(page.total, Some(12));
+    assert_eq!(page.items[0].name, "In Rainbows");
+}
+
+#[tokio::test]
+async fn a_genres_albums_fall_back_to_subsonic() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/getAlbumList2"))
+        .and(query_param("type", "byGenre"))
+        .and(query_param("genre", "Rock"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "subsonic-response": {"status": "ok", "version": "1.16.1",
+                "albumList2": {"album": [{"id": "a1", "name": "Homogenic"}]}}
+        })))
+        .mount(&server)
+        .await;
+
+    let mut query = AlbumQuery::new(AlbumSort::Name, 0, 50);
+    query.genre = Some("Rock".into());
+    let page = provider(&server).albums(&query).await.unwrap();
+    assert_eq!(page.items[0].name, "Homogenic");
+}
+
 #[tokio::test]
 async fn artists_are_flattened_from_indexes() {
     let server = MockServer::start().await;

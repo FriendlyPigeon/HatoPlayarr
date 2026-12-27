@@ -14,7 +14,7 @@ use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboar
 use music_core::text::normalize_name;
 use music_core::{
     AcquisitionProvider, Album, AlbumAcquisitionState, AlbumDetail, AlbumId, AlbumSort, Artist,
-    ArtistId, ArtistInfo, ArtistProfile, ArtistProfileProvider, DownloadItem, FailedItem,
+    ArtistId, ArtistInfo, ArtistProfile, ArtistProfileProvider, DownloadItem, FailedItem, Genre,
     ImportedItem, LibraryItemId, LibraryProvider, LyricsProvider, Mbid, Page as ResultPage,
     Playlist, PlaylistDetail, PlaylistId, ProviderError, RemoteAlbum, RemoteArtist, RemoteTrack,
     RequestTarget, SearchLimits, SearchResults, SimilarArtist, SimilarityProvider, Song, SongId,
@@ -49,7 +49,7 @@ use crate::screens::profile::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
-    Screen, activity, album, albums, artist, artists, favorites, home, playlist, playlists,
+    Screen, activity, album, albums, artist, artists, favorites, genres, home, playlist, playlists,
     remote_album, remote_artist, search, songs, wanted,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
@@ -171,6 +171,7 @@ pub enum Message {
     PlayArtist(ArtistId, Placement),
     /// Fetch a playlist's songs, then play or queue them.
     PlayPlaylist(PlaylistId, Placement),
+    ShuffleGenre(String),
     Enqueue(Result<Vec<Song>, String>, Placement),
     SeekPreview(f32),
     SeekCommit,
@@ -211,6 +212,7 @@ pub enum PageMessage {
     AlbumsSort(AlbumSort),
     AlbumLoaded(Result<AlbumDetail, String>),
     ArtistsLoaded(Result<Vec<Artist>, String>),
+    GenresLoaded(Result<Vec<Genre>, String>),
     ArtistLoaded(Result<Artist, String>),
     ArtistAlbumsLoaded(Result<Vec<Album>, String>),
     ArtistInfoLoaded(Result<ArtistInfo, String>),
@@ -888,6 +890,9 @@ impl App {
             Message::PlayArtist(id, placement) => {
                 self.play_source(SongSource::Artist(id), false, placement)
             }
+            Message::ShuffleGenre(genre) => {
+                self.play_source(SongSource::Genre(genre), true, Placement::Now)
+            }
             Message::PlayPlaylist(id, placement) => {
                 self.play_source(SongSource::Playlist(id), false, placement)
             }
@@ -1019,6 +1024,7 @@ impl App {
                 }
                 Screen::Songs(state) => songs::view(page, state, &self.images, playing),
                 Screen::Favorites(state) => favorites::view(page, state, &self.images, playing),
+                Screen::Genres(state) => genres::view(page, state),
                 Screen::Playlists => playlists::view(
                     page,
                     self.playlists.as_deref(),
@@ -1129,6 +1135,8 @@ impl App {
             Route::Artists => Screen::Artists(artists::State::default()),
             Route::Artist(id) => Screen::Artist(Box::new(artist::State::new(id.clone()))),
             Route::Songs => Screen::Songs(songs::State::new(SongSort::RecentlyAdded)),
+            Route::Genres => Screen::Genres(genres::State::default()),
+            Route::Genre(genre) => Screen::Albums(albums::State::of_genre(genre.clone())),
             Route::Favorites => Screen::Favorites(favorites::State::default()),
             Route::Playlists => Screen::Playlists,
             Route::Playlist(id) => Screen::Playlist(playlist::State::new(id.clone())),
@@ -1229,6 +1237,16 @@ impl App {
                 Task::perform(
                     async move { library.artists().await.map_err(|e| describe(&e)) },
                     move |result| to_page(PageMessage::ArtistsLoaded(result)),
+                )
+            }
+            Screen::Genres(state) => {
+                if state.genres.is_some() {
+                    return Task::none();
+                }
+                state.error = None;
+                Task::perform(
+                    async move { library.genres().await.map_err(|e| describe(&e)) },
+                    move |result| to_page(PageMessage::GenresLoaded(result)),
                 )
             }
             Screen::Artist(state) => {
@@ -1360,6 +1378,7 @@ impl App {
                     Screen::Artists(state) => state.error = None,
                     Screen::Artist(state) => state.error = None,
                     Screen::Songs(state) => state.error = None,
+                    Screen::Genres(state) => state.error = None,
                     Screen::Favorites(state) => state.error = None,
                     Screen::Playlists => {}
                     Screen::Playlist(state) => state.error = None,
@@ -1391,6 +1410,15 @@ impl App {
                 state.set_filter(filter);
                 page.scroll = 0.0;
                 scroll_to_top()
+            }
+            (PageMessage::Filter(filter), Screen::Genres(state)) => {
+                state.set_filter(filter);
+                page.scroll = 0.0;
+                scroll_to_top()
+            }
+            (PageMessage::GenresLoaded(result), Screen::Genres(state)) => {
+                state.loaded(result);
+                Task::none()
             }
             (PageMessage::HomeLoaded(sort, result), Screen::Home(state)) => {
                 state.loaded(sort, result);
