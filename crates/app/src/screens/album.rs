@@ -128,7 +128,7 @@ pub fn view<'a>(
             artists: artist_links(credits(&album.artists, None), 15.0, Ink::Bright).into(),
             facts,
             status: None,
-            actions: Some(actions.into()),
+            actions: Some(actions.wrap().vertical_spacing(8).into()),
         },
     );
 

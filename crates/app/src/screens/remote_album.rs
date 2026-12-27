@@ -253,7 +253,7 @@ fn actions<'a>(
         any = true;
         actions = actions.push(lidarr::open_button(url));
     }
-    any.then(|| actions.wrap().into())
+    any.then(|| actions.wrap().vertical_spacing(8).into())
 }
 
 /// Year, number of songs and total length, as far as they're known.
