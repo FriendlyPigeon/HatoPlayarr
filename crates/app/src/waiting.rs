@@ -231,7 +231,7 @@ impl Waiting {
                 .and_then(|progress| progress.state.clone())
                 .unwrap_or(AlbumAcquisitionState::Missing { monitored: true }),
             monitored: true,
-            searched: false,
+            last_search: None,
         }
     }
 
@@ -475,7 +475,7 @@ pub async fn check(
                 AlbumAcquisitionState::Partial { have, .. } => Some(have),
                 _ => None,
             };
-            report.searched = album.searched;
+            report.searched = album.last_search.is_some();
             report.cover_url = album.cover_url;
             report.state = Some(album.state);
         }
@@ -579,7 +579,7 @@ mod tests {
             track_count: None,
             state,
             monitored: false,
-            searched: false,
+            last_search: None,
         }
     }
 

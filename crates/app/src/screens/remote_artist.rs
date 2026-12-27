@@ -452,7 +452,7 @@ mod tests {
             track_count: None,
             state: music_core::AlbumAcquisitionState::NotTracked,
             monitored: false,
-            searched: false,
+            last_search: None,
         }
     }
 

@@ -431,6 +431,6 @@ fn release(group: WireReleaseGroup, artist: &str, mbid: &Mbid) -> Option<RemoteA
         track_count: None,
         state: AlbumAcquisitionState::NotTracked,
         monitored: false,
-        searched: false,
+        last_search: None,
     })
 }

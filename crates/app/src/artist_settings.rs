@@ -875,7 +875,7 @@ mod tests {
                 have => AlbumAcquisitionState::Partial { have, total: 10 },
             },
             monitored,
-            searched: false,
+            last_search: None,
         }
     }
 

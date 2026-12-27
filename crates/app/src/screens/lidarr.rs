@@ -14,6 +14,7 @@ use player::{Queue, When};
 use crate::app::{Acquire, Message};
 use crate::artist_settings::{self, Working};
 use crate::downloads::Downloads;
+use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
@@ -89,7 +90,7 @@ fn state_label(state: &AlbumAcquisitionState) -> (String, Color) {
 }
 
 /// Where an album stands, in a few words.
-fn status(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
+pub fn status(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
     if ctx.queue.waiting_album(&album.mbid).is_some() {
         return ("Waiting in your queue".to_owned(), theme::ACCENT);
     }
@@ -102,6 +103,14 @@ fn status(ctx: &Ctx<'_>, album: &RemoteAlbum) -> (String, Color) {
     );
     if unwanted && ctx.requested.contains(&album.mbid) {
         return ("Requested".to_owned(), theme::ACCENT);
+    }
+    if album.state == (AlbumAcquisitionState::Missing { monitored: true })
+        && let Some(date) = &album.release_date
+        && let today = music_core::today()
+        && !album.is_released(&today)
+    {
+        let date = format::day(date, &today);
+        return (format!("Wanted, out {date}"), theme::WARNING);
     }
     state_label(&album.state)
 }
@@ -509,7 +518,7 @@ pub fn missing_section<'a>(
     )
 }
 
-fn release_type_label(album: &RemoteAlbum) -> String {
+pub fn release_type_label(album: &RemoteAlbum) -> String {
     match album.release_type.as_str() {
         "ep" => "EP".to_owned(),
         other => {
@@ -545,7 +554,7 @@ mod tests {
             track_count: None,
             state,
             monitored: false,
-            searched: false,
+            last_search: None,
         }
     }
 

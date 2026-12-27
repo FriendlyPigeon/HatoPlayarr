@@ -284,8 +284,10 @@ async fn album_tracks_come_in_order_and_searches_are_noticed() {
         .await;
 
     let mbid = Mbid::new("rg-2cd");
-    assert!(!lidarr.album(&mbid).await.unwrap().unwrap().searched);
-    assert!(lidarr.album(&mbid).await.unwrap().unwrap().searched);
+    let album = lidarr.album(&mbid).await.unwrap().unwrap();
+    assert_eq!(album.last_search, None);
+    let album = lidarr.album(&mbid).await.unwrap().unwrap();
+    assert!(album.last_search.is_some());
     let tracks = lidarr.album_tracks(&mbid).await.unwrap();
     let titles: Vec<_> = tracks.iter().map(|t| t.title.as_str()).collect();
     assert_eq!(titles, ["One", "Two", "Second disc"]);
@@ -660,6 +662,8 @@ async fn web_link_points_at_the_artist_page() {
     assert!(url.ends_with("/lidarr/album/rg"), "{url}");
     let url = lidarr.web_url_for_downloads().unwrap();
     assert!(url.ends_with("/lidarr/activity/queue"), "{url}");
+    let url = lidarr.web_url_for_wanted().unwrap();
+    assert!(url.ends_with("/lidarr/wanted/missing"), "{url}");
 }
 
 /// Mount a tracked artist, Lidarr ID 5, with these albums.
@@ -841,4 +845,78 @@ async fn an_artist_lidarr_lacks_cant_be_changed() {
         Err(ProviderError::NotFound)
     ));
     assert_eq!(lidarr.search_artist_now(&gone).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn wanted_albums_come_in_pages() {
+    let (server, lidarr) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/wanted/missing"))
+        .and(query_param("page", "3"))
+        .and(query_param("pageSize", "50"))
+        .and(query_param("includeArtist", "true"))
+        .and(query_param("monitored", "true"))
+        .respond_with(ok(json!({
+            "page": 3, "pageSize": 50, "totalRecords": 101,
+            "records": [{
+                "id": 7, "title": "Album", "foreignAlbumId": "rg", "monitored": true,
+                "releaseDate": "2020-05-01T00:00:00Z", "lastSearchTime": "2026-12-01T10:00:00Z",
+                "statistics": { "trackCount": 10, "trackFileCount": 4 },
+                "artist": { "id": 5, "artistName": "Band", "foreignArtistId": "band" }
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let page = lidarr.wanted(100, 50).await.unwrap();
+    assert_eq!(page.total, Some(101));
+    let album = &page.items[0];
+    assert_eq!(album.artist_name, "Band");
+    assert_eq!(album.artist_mbid, Some(Mbid::new("band")));
+    assert_eq!(
+        album.state,
+        AlbumAcquisitionState::Partial { have: 4, total: 10 }
+    );
+    assert_eq!(album.last_search.as_deref(), Some("2026-12-01T10:00:00Z"));
+}
+
+#[tokio::test]
+async fn upcoming_albums_are_wanted_and_not_out_yet() {
+    let (server, lidarr) = setup().await;
+    let album = |title: &str, date: String, files: u32| {
+        json!({ "id": 1, "title": title, "foreignAlbumId": title, "monitored": true,
+                "releaseDate": format!("{date}T00:00:00Z"),
+                "statistics": { "trackCount": 10, "trackFileCount": files } })
+    };
+    let (today, end) = (music_core::today(), music_core::days_from_today(365));
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/calendar"))
+        .and(query_param("start", today.as_str()))
+        .and(query_param("end", end.as_str()))
+        .and(query_param("unmonitored", "false"))
+        .and(query_param("includeArtist", "true"))
+        .respond_with(ok(json!([
+            album("later", music_core::days_from_today(90), 0),
+            album("today", today.clone(), 0),
+            album("leaked", music_core::days_from_today(5), 10),
+            album("next", music_core::days_from_today(3), 0),
+        ])))
+        .mount(&server)
+        .await;
+    let upcoming = lidarr.upcoming().await.unwrap();
+    let titles: Vec<_> = upcoming.iter().map(|album| album.title.as_str()).collect();
+    assert_eq!(titles, ["next", "later"]);
+}
+
+#[tokio::test]
+async fn searching_for_everything_is_lidarrs_own_command() {
+    let (server, lidarr) = setup().await;
+    expect_sent(
+        &server,
+        "POST",
+        "command",
+        json!({ "name": "MissingAlbumSearch" }),
+    )
+    .await;
+    lidarr.search_wanted_now().await.unwrap();
 }

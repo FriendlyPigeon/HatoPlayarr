@@ -16,6 +16,7 @@ pub mod remote_artist;
 pub mod search;
 pub mod settings;
 pub mod songs;
+pub mod wanted;
 
 pub enum Screen {
     Home(home::State),
@@ -34,4 +35,5 @@ pub enum Screen {
     RemoteArtist(remote_artist::State),
     RemoteAlbum(remote_album::State),
     Activity(activity::State),
+    Wanted(wanted::State),
 }

@@ -108,6 +108,13 @@ impl Album {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct AlbumPage {
+    pub total_records: Option<u32>,
+    pub records: Vec<Album>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Track {
     pub title: String,
     pub track_number: Option<String>,

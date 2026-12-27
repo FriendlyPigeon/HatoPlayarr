@@ -447,7 +447,7 @@ mod tests {
             track_count: None,
             state: AlbumAcquisitionState::Missing { monitored: false },
             monitored: false,
-            searched: false,
+            last_search: None,
         }
     }
 

@@ -29,6 +29,8 @@ pub enum Route {
     /// An album that isn't in the library, as far as it's known where it was opened from.
     RemoteAlbum(Arc<RemoteAlbum>),
     Activity,
+    /// Every album Lidarr is looking for.
+    Wanted,
 }
 
 impl Route {

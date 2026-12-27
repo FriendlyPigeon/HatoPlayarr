@@ -29,9 +29,36 @@ pub fn count(n: impl Into<u64>, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// `25 Dec`, or `25 Dec 2025` in another year than `today`'s. Both as `YYYY-MM-DD`; anything else
+/// stays as it is.
+pub fn day(date: &str, today: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts = || {
+        let mut parts = date.split('-');
+        let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+        let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
+        Some((year, *month, day.parse::<u8>().ok()?))
+    };
+    match parts() {
+        Some((year, month, day)) if today.starts_with(year) => format!("{day} {month}"),
+        Some((year, month, day)) => format!("{day} {month} {year}"),
+        None => date.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn days() {
+        assert_eq!(day("2026-12-05", "2026-12-27"), "5 Dec");
+        assert_eq!(day("2027-01-17", "2026-12-27"), "17 Jan 2027");
+        assert_eq!(day("2027-13-17", "2026-12-27"), "2027-13-17");
+        assert_eq!(day("soon", "2026-12-27"), "soon");
+    }
 
     #[test]
     fn clocks() {

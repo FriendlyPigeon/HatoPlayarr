@@ -94,12 +94,14 @@ pub fn sidebar(app: &App) -> Element<'_, Message> {
             .push(nav(Icon::Heart, "Favorites", Route::Favorites));
     }
     if app.lidarr.is_some() {
-        items = items.push(nav_with(
-            Icon::Activity,
-            "Activity",
-            Route::Activity,
-            downloads_badge(app),
-        ));
+        items = items
+            .push(nav(Icon::Monitored, "Wanted", Route::Wanted))
+            .push(nav_with(
+                Icon::Activity,
+                "Activity",
+                Route::Activity,
+                downloads_badge(app),
+            ));
     }
     if app.library.is_some() {
         items = items

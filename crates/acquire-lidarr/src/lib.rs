@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use music_core::{
     AcquisitionCapabilities, AcquisitionOptions, AcquisitionProvider, AcquisitionStatus,
     AlbumAcquisitionState, ArtistChanges, DownloadAlbum, DownloadItem, DownloadState, FailedItem,
-    ImportedItem, Mbid, MonitorMode, NamedOption, NewAlbums, ProviderError, RemoteAlbum,
+    ImportedItem, Mbid, MonitorMode, NamedOption, NewAlbums, Page, ProviderError, RemoteAlbum,
     RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result, RootFolder, TrackedArtist,
 };
 use reqwest::{Method, StatusCode};
@@ -377,7 +377,7 @@ impl LidarrProvider {
             title: album.title,
             state,
             monitored: album.monitored,
-            searched: album.last_search_time.is_some(),
+            last_search: album.last_search_time,
         }
     }
 }
@@ -980,6 +980,59 @@ impl AcquisitionProvider for LidarrProvider {
         Ok(count)
     }
 
+    async fn wanted(&self, offset: u32, limit: u32) -> Result<Page<RemoteAlbum>> {
+        let query = [
+            ("page", (offset / limit.max(1) + 1).to_string()),
+            ("pageSize", limit.to_string()),
+            ("sortKey", "releaseDate".into()),
+            ("sortDirection", "descending".into()),
+            ("includeArtist", "true".into()),
+            // Both the album and its artist.
+            ("monitored", "true".into()),
+        ];
+        let page: wire::AlbumPage = self.get("wanted/missing", &query).await?;
+        let none = HashMap::new();
+        let albums = page.records.into_iter();
+        Ok(Page::new(
+            albums.map(|a| self.remote_album(a, None, &none)).collect(),
+            page.total_records,
+        ))
+    }
+
+    async fn upcoming(&self) -> Result<Vec<RemoteAlbum>> {
+        let today = music_core::today();
+        let query = [
+            ("start", today.clone()),
+            ("end", music_core::days_from_today(365)),
+            ("includeArtist", "true".into()),
+            ("unmonitored", "false".into()),
+        ];
+        let albums: Vec<wire::Album> = self.get("calendar", &query).await?;
+        let none = HashMap::new();
+        let mut upcoming: Vec<RemoteAlbum> = albums
+            .into_iter()
+            .map(|album| self.remote_album(album, None, &none))
+            // Today's are out, and some arrive early.
+            .filter(|album| album.is_wanted() && !album.is_released(&today))
+            .collect();
+        upcoming.sort_by(|a, b| a.release_date.cmp(&b.release_date));
+        Ok(upcoming)
+    }
+
+    async fn search_wanted_now(&self) -> Result<()> {
+        self.send(
+            Method::POST,
+            "command",
+            &wire::Command {
+                name: "MissingAlbumSearch",
+                album_ids: None,
+                artist_id: None,
+            },
+        )
+        .await
+        .map(drop)
+    }
+
     async fn activity(&self) -> Result<Vec<DownloadItem>> {
         Ok(downloads(self.queue().await?))
     }
@@ -1054,6 +1107,10 @@ impl AcquisitionProvider for LidarrProvider {
             .join(&format!("album/{album_mbid}"))
             .ok()
             .map(String::from)
+    }
+
+    fn web_url_for_wanted(&self) -> Option<String> {
+        self.root.join("wanted/missing").ok().map(String::from)
     }
 
     fn web_url_for_downloads(&self) -> Option<String> {

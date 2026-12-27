@@ -49,7 +49,7 @@ use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
 use crate::screens::{
     Screen, activity, album, albums, artist, artists, favorites, home, playlist, playlists,
-    remote_album, remote_artist, search, songs,
+    remote_album, remote_artist, search, songs, wanted,
 };
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{self, NavidromeSettings, Paths, Settings};
@@ -119,6 +119,9 @@ pub enum Message {
     /// Lidarr was asked to get fresh progress from its download clients.
     DownloadsRefreshed(Result<(), String>),
     /// Ask before removing or replacing a download.
+    /// Ask before searching for everything on the Wanted page.
+    AskSearchWanted,
+    WantedSearched(Result<(), String>),
     AskDownload {
         item: Box<DownloadItem>,
         action: downloads::Action,
@@ -240,6 +243,7 @@ pub enum PageMessage {
     RemoteSearchLoaded(Result<RemoteResults, String>),
     /// Recent imports and failures for the Activity page.
     ActivityLoaded(Result<(Vec<ImportedItem>, Vec<FailedItem>), String>),
+    WantedListed(wanted::Range, Result<wanted::Listed, String>),
 }
 
 /// Playlists: loading the list, opening dialogs, and what came of changes.
@@ -763,6 +767,25 @@ impl App {
                 });
                 Task::none()
             }
+            Message::AskSearchWanted => {
+                if let Some(Screen::Wanted(state)) = self.router.current().map(|page| &page.screen)
+                {
+                    self.dialog = Some(Dialog::SearchWanted {
+                        count: state.count(),
+                        busy: false,
+                    });
+                }
+                Task::none()
+            }
+            Message::WantedSearched(result) => {
+                if matches!(self.dialog, Some(Dialog::SearchWanted { .. })) {
+                    self.dialog = None;
+                }
+                match result {
+                    Ok(()) => self.toast("Lidarr is searching for all wanted albums", false),
+                    Err(error) => self.toast(format!("Couldn't start the search: {error}"), true),
+                }
+            }
             Message::DownloadChanged(result) => {
                 if matches!(self.dialog, Some(Dialog::Download { .. })) {
                     self.dialog = None;
@@ -1037,6 +1060,11 @@ impl App {
                         &self.library_artists,
                     )
                 }
+                Screen::Wanted(state) => {
+                    let lidarr = self.lidarr.as_ref();
+                    let web_url = lidarr.and_then(|lidarr| lidarr.provider.web_url_for_wanted());
+                    wanted::view(page, state, ctx, web_url)
+                }
             },
         };
 
@@ -1107,6 +1135,7 @@ impl App {
                 Screen::RemoteAlbum(remote_album::State::new(album.clone()))
             }
             Route::Activity => Screen::Activity(activity::State::default()),
+            Route::Wanted => Screen::Wanted(wanted::State::default()),
         };
         // Refining a search replaces the results page instead of piling up history.
         let page = if matches!(route, Route::Search(_))
@@ -1289,7 +1318,8 @@ impl App {
             Screen::Settings
             | Screen::RemoteArtist(_)
             | Screen::RemoteAlbum(_)
-            | Screen::Activity(_) => Task::none(),
+            | Screen::Activity(_)
+            | Screen::Wanted(_) => Task::none(),
         }
     }
 
@@ -1305,6 +1335,7 @@ impl App {
                 match screen {
                     Screen::Albums(state) => state.viewport = size,
                     Screen::Songs(state) => state.viewport = size,
+                    Screen::Wanted(state) => state.viewport_height = Some(bounds.height),
                     _ => return Task::none(),
                 }
                 self.load_page(id)
@@ -1338,6 +1369,7 @@ impl App {
                         return self.load_remote(id, true);
                     }
                     Screen::Activity(state) => state.error = None,
+                    Screen::Wanted(state) => state.outdated(),
                 }
                 if let Screen::Artist(state) = screen {
                     if matches!(state.remote, Section::Failed(_)) {
@@ -1480,6 +1512,10 @@ impl App {
             (PageMessage::ActivityLoaded(result), Screen::Activity(state)) => {
                 state.loaded(result);
                 Task::none()
+            }
+            (PageMessage::WantedListed(range, result), Screen::Wanted(state)) => {
+                state.listed(range, result);
+                self.load_remote(id, false)
             }
             (PageMessage::ToggleBio, Screen::RemoteArtist(state)) => {
                 state.overview_expanded = !state.overview_expanded;
@@ -2068,6 +2104,19 @@ impl App {
                 // The queue may be from half a minute ago.
                 tasks.push(self.check_downloads(force));
             }
+            Screen::Wanted(state) => {
+                if force {
+                    state.outdated();
+                }
+                if let Some(acquisition) = acquisition
+                    && let Some(range) = state.start(page.scroll)
+                {
+                    tasks.push(Task::perform(
+                        async move { list_wanted(acquisition, range).await },
+                        move |result| to_page(PageMessage::WantedListed(range, result)),
+                    ));
+                }
+            }
             _ => {}
         }
         Task::batch(tasks)
@@ -2090,8 +2139,13 @@ impl App {
         }
     }
 
-    /// Re-check acquisition state on the current page.
+    /// Re-check acquisition state on the current page, and on others once they're shown again.
     fn refresh_acquisition(&mut self) -> Task<Message> {
+        for page in self.router.pages_mut() {
+            if let Screen::Wanted(state) = &mut page.screen {
+                state.outdated();
+            }
+        }
         match self.router.current() {
             Some(page) => {
                 let id = page.id;
@@ -2113,6 +2167,11 @@ impl App {
                 Ok(message) => {
                     if change == Acquired::Unwanted {
                         self.requested.remove(&key);
+                        for page in self.router.pages_mut() {
+                            if let Screen::Wanted(state) = &mut page.screen {
+                                state.remove(&key);
+                            }
+                        }
                     } else {
                         self.requested.insert(key);
                     }
@@ -2486,8 +2545,10 @@ impl App {
         self.failures = HistoryCursor::default();
         self.history_checking = false;
         for page in self.router.pages_mut() {
-            if let Screen::Activity(state) = &mut page.screen {
-                *state = activity::State::default();
+            match &mut page.screen {
+                Screen::Activity(state) => *state = activity::State::default(),
+                Screen::Wanted(state) => *state = wanted::State::default(),
+                _ => {}
             }
         }
     }
@@ -3840,6 +3901,21 @@ impl App {
                         let (item, action) = (item.clone(), *action);
                         return self.change_download(&item, action);
                     }
+                    (_, Dialog::SearchWanted { busy, .. }) if !*busy => {
+                        let Some(acquisition) =
+                            self.lidarr.as_ref().map(|lidarr| lidarr.provider.clone())
+                        else {
+                            return Task::none();
+                        };
+                        *busy = true;
+                        return Task::perform(
+                            async move {
+                                let started = acquisition.search_wanted_now().await;
+                                started.map_err(|e| describe(&e))
+                            },
+                            Message::WantedSearched,
+                        );
+                    }
                     _ => return Task::none(),
                 };
                 Task::perform(
@@ -4219,6 +4295,23 @@ fn playlist_removal(screen: &Screen, index: usize) -> Option<Message> {
             vec![index],
         ))
     })
+}
+
+/// A part of the wanted albums, and the upcoming ones along with the first.
+async fn list_wanted(
+    acquisition: Arc<dyn AcquisitionProvider>,
+    range: wanted::Range,
+) -> Result<wanted::Listed, String> {
+    let (offset, limit) = (range.offset as u32, range.limit as u32);
+    let upcoming = async {
+        match offset {
+            0 => acquisition.upcoming().await.map(Some),
+            _ => Ok(None),
+        }
+    };
+    let (wanted, upcoming) = futures::try_join!(acquisition.wanted(offset, limit), upcoming)
+        .map_err(|e| describe(&e))?;
+    Ok(wanted::Listed { wanted, upcoming })
 }
 
 /// Add the provider's discography when it tracks the artist.

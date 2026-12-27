@@ -17,6 +17,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 - **Lidarr's artist settings:** an artist's page shows whether Lidarr monitors them. Change that,
   which new albums it gets and which profiles it uses, or search for all wanted albums, without
   opening Lidarr.
+- **Wanted:** every album Lidarr is still looking for on one page, and the wanted ones that aren't
+  out yet with their release dates. Search for one or all of them, or stop wanting one.
 - **Auto DJ:** adds fitting songs when the queue is about to run out. It only picks from your
   library and never downloads anything.
 - **Suggestions:** artists similar to the one playing that you don't have, ready to add to

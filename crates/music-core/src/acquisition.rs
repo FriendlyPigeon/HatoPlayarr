@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 use crate::ids::Mbid;
+use crate::model::Page;
 
 /// What an acquisition provider can request and report.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,9 +135,9 @@ pub struct RemoteAlbum {
     pub state: AlbumAcquisitionState,
     /// The provider gets the album when it finds it, or a better copy of it.
     pub monitored: bool,
-    /// Whether the provider has looked for a download at least once. `false` also when it
-    /// doesn't say.
-    pub searched: bool,
+    /// When the provider last looked for a download, as an RFC 3339 timestamp. `None` when it
+    /// never did, or doesn't say.
+    pub last_search: Option<String>,
 }
 
 impl RemoteAlbum {
@@ -248,10 +249,15 @@ impl MonitorMode {
 
 /// Today's date as `YYYY-MM-DD` (UTC), which is how release dates are compared.
 pub fn today() -> String {
-    let days = SystemTime::now()
+    days_from_today(0)
+}
+
+/// The date this many days from today, as [`today`] gives it.
+pub fn days_from_today(days: u64) -> String {
+    let today = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() / 86_400);
-    date_after_epoch(days)
+    date_after_epoch(today + days)
 }
 
 /// The date this many days after 1970-01-01. Years are counted from March, so that leap days
@@ -494,6 +500,14 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     /// Set which of a tracked artist's listed albums are wanted, once. `None` may also stop
     /// monitoring the artist.
     async fn monitor_albums(&self, artist_mbid: &Mbid, mode: MonitorMode) -> Result<()>;
+    /// Albums of all artists that the provider is looking for: wanted, incomplete and out
+    /// already, the latest release first. Leaves out artists that aren't monitored. `offset` has
+    /// to be a multiple of `limit`.
+    async fn wanted(&self, offset: u32, limit: u32) -> Result<Page<RemoteAlbum>>;
+    /// Wanted albums that come out within a year, the next one first.
+    async fn upcoming(&self) -> Result<Vec<RemoteAlbum>>;
+    /// Search indexers for everything that [`AcquisitionProvider::wanted`] lists.
+    async fn search_wanted_now(&self) -> Result<()>;
     /// Search indexers for all the artist's albums that are [`RemoteAlbum::is_findable`].
     /// Returns how many that is.
     async fn search_artist_now(&self, artist_mbid: &Mbid) -> Result<usize>;
@@ -518,6 +532,8 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     fn web_url_for_artist(&self, artist_mbid: &Mbid) -> Option<String>;
     /// A link to open a tracked album in the provider's own web UI, if it has one.
     fn web_url_for_album(&self, album_mbid: &Mbid) -> Option<String>;
+    /// A link to open the list of wanted albums in the provider's own web UI, if it has one.
+    fn web_url_for_wanted(&self) -> Option<String>;
     /// A link to open the download queue in the provider's own web UI, if it has one.
     fn web_url_for_downloads(&self) -> Option<String>;
 }
@@ -543,7 +559,7 @@ mod tests {
             track_count: None,
             state,
             monitored,
-            searched: false,
+            last_search: None,
         }
     }
 

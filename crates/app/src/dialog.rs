@@ -47,6 +47,11 @@ pub enum Dialog {
         action: Action,
         busy: bool,
     },
+    /// Search for every album on the Wanted page.
+    SearchWanted {
+        count: usize,
+        busy: bool,
+    },
     /// An artist's settings in Lidarr.
     Artist(Box<Window>),
 }
@@ -81,6 +86,7 @@ impl Dialog {
             Dialog::AddToPlaylist { busy, .. }
             | Dialog::NewPlaylist { busy, .. }
             | Dialog::Delete { busy, .. }
+            | Dialog::SearchWanted { busy, .. }
             | Dialog::Download { busy, .. } => *busy = value,
             // Kept by artist instead, since that goes on without the window.
             Dialog::Artist(_) => {}
@@ -108,6 +114,7 @@ pub fn view<'a>(
         Dialog::NewPlaylist { name, busy } => new_playlist(name, *busy),
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
         Dialog::Download { item, action, busy } => download(item, *action, *busy),
+        Dialog::SearchWanted { count, busy } => search_wanted(*count, *busy),
         Dialog::Artist(window) => column![
             title_bar(window.title()),
             // For when the app's window is too low for it.
@@ -292,11 +299,36 @@ fn download(item: &DownloadItem, action: Action, busy: bool) -> Element<'_, Mess
     }
 }
 
+fn search_wanted<'a>(count: usize, busy: bool) -> Element<'a, Message> {
+    question(
+        format!(
+            "Search for {}?",
+            format::count(count as u64, "wanted album", "wanted albums")
+        ),
+        "Lidarr asks its indexers for one album after another, which can take a while and can't \
+         be stopped. It downloads what it finds.",
+        "Search",
+        theme::primary_pill,
+        busy,
+    )
+}
+
 /// A question with Cancel and a button that destroys something.
 fn confirm<'a>(
     title: String,
     consequences: &'a str,
     action: &'a str,
+    busy: bool,
+) -> Element<'a, Message> {
+    question(title, consequences, action, theme::danger_pill, busy)
+}
+
+/// A question with Cancel and a button to go ahead.
+fn question<'a>(
+    title: String,
+    consequences: &'a str,
+    action: &'a str,
+    style: fn(&iced::Theme, button::Status) -> button::Style,
     busy: bool,
 ) -> Element<'a, Message> {
     column![
@@ -310,7 +342,7 @@ fn confirm<'a>(
                 .on_press(send(Event::Close)),
             button(text(action).size(14))
                 .padding([8, 16])
-                .style(theme::danger_pill)
+                .style(style)
                 .on_press_maybe((!busy).then(|| send(Event::Confirm))),
         ]
         .spacing(8),
