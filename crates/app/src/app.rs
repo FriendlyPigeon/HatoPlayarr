@@ -40,10 +40,11 @@ use crate::persist::{self, Session};
 use crate::player_bridge;
 use crate::pointer;
 use crate::presence;
+use crate::releases;
 use crate::reorder::{self, Drag, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
-use crate::screens::lidarr::{Ctx, RemoteData, Section, album_action, artist_route, unwant_action};
+use crate::screens::lidarr::{Ctx, RemoteData, Section, album_actions, artist_route};
 use crate::screens::profile::Profile;
 use crate::screens::search::RemoteResults;
 use crate::screens::settings::{self as settings_screen, Form, FormMessage, Status};
@@ -119,6 +120,7 @@ pub enum Message {
     /// Lidarr was asked to get fresh progress from its download clients.
     DownloadsRefreshed(Result<(), String>),
     /// Ask before removing or replacing a download.
+    Releases(releases::Event),
     /// Ask before searching for everything on the Wanted page.
     AskSearchWanted,
     WantedSearched(Result<(), String>),
@@ -374,6 +376,8 @@ pub struct App {
     pub waiting: Waiting,
     /// Changes to artists on their way to Lidarr.
     pub working: Working,
+    /// Counts searches for an album's releases.
+    release_searches: u64,
     imports: ImportWatcher,
     /// Failures have a cursor of their own: the two histories aren't read at the same instant,
     /// so a shared one could skip an entry.
@@ -464,6 +468,7 @@ impl App {
             downloads: Downloads::default(),
             waiting: Waiting::default(),
             working: Working::default(),
+            release_searches: 0,
             imports: ImportWatcher::new(),
             failures: HistoryCursor::default(),
             history_checking: false,
@@ -767,6 +772,7 @@ impl App {
                 });
                 Task::none()
             }
+            Message::Releases(event) => self.releases_event(event),
             Message::AskSearchWanted => {
                 if let Some(Screen::Wanted(state)) = self.router.current().map(|page| &page.screen)
                 {
@@ -2346,6 +2352,101 @@ impl App {
         }
     }
 
+    fn releases_event(&mut self, event: releases::Event) -> Task<Message> {
+        use releases::Event;
+        match event {
+            Event::Open { album, title } => {
+                let window = releases::Window::new(album, title);
+                self.dialog = Some(Dialog::Releases(Box::new(window)));
+                self.search_releases()
+            }
+            Event::Again => self.search_releases(),
+            Event::Found(search, result) => {
+                if let Some(Dialog::Releases(window)) = &mut self.dialog {
+                    window.found(search, result);
+                }
+                Task::none()
+            }
+            Event::Pick(release) => {
+                let acquisition = self.acquisition();
+                let (Some(Dialog::Releases(window)), Some(acquisition)) =
+                    (&mut self.dialog, acquisition)
+                else {
+                    return Task::none();
+                };
+                if !window.pick(&release) {
+                    return Task::none();
+                }
+                let (album, title) = (window.album.clone(), window.title.clone());
+                let picked = album.clone();
+                Task::perform(
+                    async move {
+                        match acquisition.download_release(&album, &release).await {
+                            Ok(()) => Ok(()),
+                            Err(ProviderError::NotFound) => {
+                                Err("this list is too old, so search again".to_owned())
+                            }
+                            Err(error) => Err(describe(&error)),
+                        }
+                    },
+                    move |result| {
+                        Message::Releases(Event::Picked {
+                            album: picked.clone(),
+                            title: title.clone(),
+                            result,
+                        })
+                    },
+                )
+            }
+            Event::Picked {
+                album,
+                title,
+                result,
+            } => {
+                let open = match &mut self.dialog {
+                    Some(Dialog::Releases(window)) if window.album == album => Some(window),
+                    _ => None,
+                };
+                match (result, open) {
+                    (Ok(()), open) => {
+                        if open.is_some() {
+                            self.dialog = None;
+                        }
+                        Task::batch([
+                            self.toast(format!("Downloading “{title}”"), false),
+                            self.check_downloads(true),
+                            self.refresh_acquisition(),
+                        ])
+                    }
+                    (Err(error), Some(window)) => {
+                        window.failed(error);
+                        Task::none()
+                    }
+                    (Err(error), None) => {
+                        self.toast(format!("Couldn't download “{title}”: {error}"), true)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Ask for the releases of the album whose window is open.
+    fn search_releases(&mut self) -> Task<Message> {
+        let acquisition = self.acquisition();
+        let (Some(Dialog::Releases(window)), Some(acquisition)) = (&mut self.dialog, acquisition)
+        else {
+            return Task::none();
+        };
+        self.release_searches += 1;
+        let search = self.release_searches;
+        window.searching(search);
+        let album = window.album.clone();
+        Task::perform(
+            async move { acquisition.releases(&album).await.map_err(|e| describe(&e)) },
+            move |result| Message::Releases(releases::Event::Found(search, result)),
+        )
+    }
+
     /// Read the settings of the artist whose window is open.
     fn load_artist_settings(&mut self) -> Task<Message> {
         let acquisition = self.acquisition();
@@ -2538,7 +2639,10 @@ impl App {
         self.downloads.reset();
         self.waiting.reset();
         self.working.clear();
-        if matches!(self.dialog, Some(Dialog::Artist(_))) {
+        if matches!(
+            self.dialog,
+            Some(Dialog::Artist(_) | Dialog::Releases(_) | Dialog::SearchWanted { .. })
+        ) {
             self.dialog = None;
         }
         self.imports = ImportWatcher::new();
@@ -3437,9 +3541,7 @@ impl App {
     /// its artist's.
     fn remote_entries(&self, menu: &mut menu::Builder, album: &Arc<RemoteAlbum>) {
         menu.group();
-        let ctx = self.acquire_ctx();
-        let asks = [album_action(&ctx, album), unwant_action(&ctx, album)];
-        for action in asks.into_iter().flatten() {
+        for action in album_actions(&self.acquire_ctx(), album) {
             if let Some(message) = action.message {
                 menu.item(action.icon, action.label, message);
             }

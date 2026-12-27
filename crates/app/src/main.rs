@@ -18,6 +18,7 @@ mod persist;
 mod player_bridge;
 mod pointer;
 mod presence;
+mod releases;
 mod reorder;
 mod router;
 mod screens;

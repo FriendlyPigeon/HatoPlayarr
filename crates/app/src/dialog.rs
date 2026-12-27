@@ -13,6 +13,7 @@ use crate::artist_settings::{self, Window, Working};
 use crate::downloads::{self, Action};
 use crate::format;
 use crate::icons::{Icon, tinted};
+use crate::releases;
 use crate::source::SongSource;
 use crate::theme;
 use crate::widgets;
@@ -20,6 +21,9 @@ use crate::widgets;
 /// The name field, focused when "New playlist" opens.
 pub const NAME_INPUT: &str = "dialog-name";
 const WIDTH: f32 = 440.0;
+const WIDE: f32 = 760.0;
+/// Kept free around a dialog that's as big as the window allows.
+const MARGIN: f32 = 16.0;
 const LIST_HEIGHT: f32 = 320.0;
 /// From this many playlists on, a filter box helps find one.
 const FILTER_FROM: usize = 8;
@@ -52,6 +56,8 @@ pub enum Dialog {
         count: usize,
         busy: bool,
     },
+    /// Pick one of the releases Lidarr can find for an album.
+    Releases(Box<releases::Window>),
     /// An artist's settings in Lidarr.
     Artist(Box<Window>),
 }
@@ -90,6 +96,8 @@ impl Dialog {
             | Dialog::Download { busy, .. } => *busy = value,
             // Kept by artist instead, since that goes on without the window.
             Dialog::Artist(_) => {}
+            // Knows which release it is.
+            Dialog::Releases(_) => {}
         }
     }
 }
@@ -115,6 +123,15 @@ pub fn view<'a>(
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
         Dialog::Download { item, action, busy } => download(item, *action, *busy),
         Dialog::SearchWanted { count, busy } => search_wanted(*count, *busy),
+        Dialog::Releases(window) => column![
+            title_bar(format!("Releases of “{}”", window.title)),
+            releases::status(window),
+            scrollable(releases::view(window))
+                .spacing(8)
+                .style(theme::scrollbar),
+        ]
+        .spacing(12)
+        .into(),
         Dialog::Artist(window) => column![
             title_bar(window.title()),
             // For when the app's window is too low for it.
@@ -125,15 +142,26 @@ pub fn view<'a>(
         .spacing(12)
         .into(),
     };
+    let width = match dialog {
+        // Releases have long names.
+        Dialog::Releases(_) => WIDE,
+        _ => WIDTH,
+    };
     let card = opaque(
         container(content)
-            .width(WIDTH)
+            .width(Fill)
+            .max_width(width)
             .padding(20)
             .style(theme::dialog),
     );
     opaque(
-        mouse_area(container(card).center(Fill).style(theme::backdrop))
-            .on_press(send(Event::Close)),
+        mouse_area(
+            container(card)
+                .center(Fill)
+                .padding(MARGIN)
+                .style(theme::backdrop),
+        )
+        .on_press(send(Event::Close)),
     )
 }
 

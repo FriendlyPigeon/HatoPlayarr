@@ -175,6 +175,48 @@ pub struct QueueItem {
     pub status_messages: Vec<StatusMessage>,
 }
 
+/// `quality.quality.name`, next to a revision.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct QualityModel {
+    pub quality: Quality,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Quality {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Release {
+    pub guid: String,
+    pub indexer_id: i64,
+    pub indexer: Option<String>,
+    pub title: String,
+    pub quality: Option<QualityModel>,
+    pub size: Option<u64>,
+    /// Days.
+    pub age: Option<i64>,
+    /// "TorrentDownloadProtocol" or "UsenetDownloadProtocol"; "torrent" or "usenet" before.
+    pub protocol: Option<String>,
+    pub seeders: Option<u32>,
+    pub rejections: Vec<String>,
+    /// `false` when Lidarr can't tell from the name which album it is.
+    pub download_allowed: Option<bool>,
+}
+
+/// `POST /release`: which of the releases found last to download, and for which album if Lidarr
+/// can't tell.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrabRelease {
+    pub guid: String,
+    pub indexer_id: i64,
+    pub album_id: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct HistoryPage {

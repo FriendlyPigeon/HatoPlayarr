@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use music_core::{
     AcquisitionCapabilities, AcquisitionOptions, AcquisitionProvider, AcquisitionStatus,
     AlbumAcquisitionState, ArtistChanges, DownloadAlbum, DownloadItem, DownloadState, FailedItem,
-    ImportedItem, Mbid, MonitorMode, NamedOption, NewAlbums, Page, ProviderError, RemoteAlbum,
-    RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result, RootFolder, TrackedArtist,
+    ImportedItem, Mbid, MonitorMode, NamedOption, NewAlbums, Page, ProviderError, Release,
+    ReleaseSource, RemoteAlbum, RemoteArtist, RemoteTrack, RequestOptions, RequestTarget, Result,
+    RootFolder, TrackedArtist,
 };
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
@@ -22,6 +23,10 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::types as wire;
+
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// For searches that wait for every indexer.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub struct LidarrConfig {
@@ -45,7 +50,6 @@ impl LidarrProvider {
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| ProviderError::Other(e.to_string()))?;
         Ok(Self {
@@ -69,9 +73,21 @@ impl LidarrProvider {
         query: &[(&str, String)],
         body: Option<&Value>,
     ) -> Result<T> {
+        self.call_within(TIMEOUT, method, path, query, body).await
+    }
+
+    async fn call_within<T: DeserializeOwned>(
+        &self,
+        timeout: Duration,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T> {
         let mut request = self
             .http
             .request(method, self.endpoint(path))
+            .timeout(timeout)
             .header("X-Api-Key", &self.api_key)
             .query(query);
         if let Some(body) = body {
@@ -714,6 +730,31 @@ fn failed_item(item: wire::HistoryItem) -> FailedItem {
     }
 }
 
+fn release(found: wire::Release) -> Release {
+    let mut rejections = found.rejections;
+    if found.download_allowed == Some(false) {
+        rejections.push("Lidarr may need your help to import it".into());
+    }
+    let protocol = found.protocol.unwrap_or_default().to_lowercase();
+    Release {
+        id: format!("{}_{}", found.indexer_id, found.guid),
+        title: found.title,
+        indexer: found.indexer.filter(|name| !name.is_empty()),
+        source: if protocol.starts_with("torrent") {
+            Some(ReleaseSource::Torrent)
+        } else if protocol.starts_with("usenet") {
+            Some(ReleaseSource::Usenet)
+        } else {
+            None
+        },
+        quality: found.quality.and_then(|quality| quality.quality.name),
+        size: found.size.filter(|size| *size > 0),
+        age_days: found.age.and_then(|days| u32::try_from(days).ok()),
+        seeders: found.seeders,
+        rejections,
+    }
+}
+
 /// The kinds of history entry the app asks for.
 #[derive(Debug, Clone, Copy)]
 enum Event {
@@ -907,6 +948,49 @@ impl AcquisitionProvider for LidarrProvider {
             .ok_or(ProviderError::NotFound)?;
         self.search(vec![album.tracked_id().expect("tracked")])
             .await
+    }
+
+    async fn releases(&self, album_mbid: &Mbid) -> Result<Vec<Release>> {
+        let album = self
+            .tracked_album(album_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        let id = album.tracked_id().expect("tracked");
+        let found: Vec<wire::Release> = self
+            .call_within(
+                SEARCH_TIMEOUT,
+                Method::GET,
+                "release",
+                &[("albumId", id.to_string())],
+                None,
+            )
+            .await?;
+        Ok(found.into_iter().map(release).collect())
+    }
+
+    async fn download_release(&self, album_mbid: &Mbid, release: &str) -> Result<()> {
+        let (indexer, guid) = release
+            .split_once('_')
+            .and_then(|(indexer, guid)| Some((indexer.parse().ok()?, guid)))
+            .ok_or(ProviderError::NotFound)?;
+        let album = self
+            .tracked_album(album_mbid)
+            .await?
+            .ok_or(ProviderError::NotFound)?;
+        // Answers once the download client has it, which first fetches it from the indexer.
+        self.call_within::<Value>(
+            SEARCH_TIMEOUT,
+            Method::POST,
+            "release",
+            &[],
+            Some(&json!(wire::GrabRelease {
+                guid: guid.to_owned(),
+                indexer_id: indexer,
+                album_id: album.tracked_id().expect("tracked"),
+            })),
+        )
+        .await
+        .map(drop)
     }
 
     async fn change_artist(&self, artist_mbid: &Mbid, changes: &ArtistChanges) -> Result<()> {

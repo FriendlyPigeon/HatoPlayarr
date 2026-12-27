@@ -237,11 +237,7 @@ fn actions<'a>(
                 last.tip,
             ));
     }
-    let asks = [
-        lidarr::album_action(ctx, &state.album),
-        lidarr::unwant_action(ctx, &state.album),
-    ];
-    for action in asks.into_iter().flatten() {
+    for action in lidarr::album_actions(ctx, &state.album) {
         any = true;
         actions = actions.push(widgets::pill_button(
             action.icon,

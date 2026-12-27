@@ -18,6 +18,7 @@ use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
+use crate::releases;
 use crate::router::Route;
 use crate::theme;
 use crate::waiting::{self, Waiting};
@@ -185,6 +186,36 @@ pub fn album_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<Action> {
             message: Some(Message::Acquire(message)),
         }
     })
+}
+
+/// Picking one of an album's releases by hand. `None` when Lidarr doesn't have the album, or has
+/// all of it or a download already.
+pub fn choose_action(ctx: &Ctx<'_>, album: &RemoteAlbum) -> Option<Action> {
+    let missing = matches!(
+        album.state,
+        AlbumAcquisitionState::Missing { .. } | AlbumAcquisitionState::Partial { .. }
+    );
+    if !ctx.connected || !missing || ctx.downloads.find(&album.mbid).is_some() {
+        return None;
+    }
+    Some(Action {
+        icon: Icon::Choose,
+        label: "Choose a release…",
+        message: Some(Message::Releases(releases::Event::Open {
+            album: album.mbid.clone(),
+            title: album.title.clone(),
+        })),
+    })
+}
+
+/// Everything that can be asked of Lidarr about an album.
+pub fn album_actions(ctx: &Ctx<'_>, album: &RemoteAlbum) -> impl Iterator<Item = Action> {
+    let actions = [
+        album_action(ctx, album),
+        choose_action(ctx, album),
+        unwant_action(ctx, album),
+    ];
+    actions.into_iter().flatten()
 }
 
 /// Taking back a request: Lidarr no longer looks for the album. `None` when it isn't wanted, or
@@ -635,6 +666,25 @@ mod tests {
         let action = album_action(&app.ctx(), &wanted).unwrap();
         assert_eq!(action.label, "Working…");
         assert!(action.message.is_none());
+    }
+
+    #[test]
+    fn a_release_can_be_chosen_for_what_lidarr_lacks() {
+        let app = Fixture::new();
+        let offered = |state| choose_action(&app.ctx(), &album(state)).is_some();
+        assert!(offered(WANTED));
+        assert!(offered(UNWANTED));
+        assert!(offered(AlbumAcquisitionState::Partial {
+            have: 1,
+            total: 2
+        }));
+        assert!(!offered(AlbumAcquisitionState::NotTracked));
+        assert!(!offered(AlbumAcquisitionState::Available));
+
+        let labels: Vec<_> = album_actions(&app.ctx(), &album(UNWANTED))
+            .map(|action| action.label)
+            .collect();
+        assert_eq!(labels, ["Request", "Choose a release…"]);
     }
 
     #[test]

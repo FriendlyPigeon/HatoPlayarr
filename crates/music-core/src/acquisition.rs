@@ -437,6 +437,33 @@ impl DownloadItem {
     }
 }
 
+/// How a release is downloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReleaseSource {
+    Torrent,
+    Usenet,
+}
+
+/// One download that the indexers offer for an album.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// The provider's name for it, only good for a while after the search that found it.
+    pub id: String,
+    /// The release's name.
+    pub title: String,
+    pub indexer: Option<String>,
+    pub source: Option<ReleaseSource>,
+    /// Such as "FLAC" or "MP3-320".
+    pub quality: Option<String>,
+    /// In bytes.
+    pub size: Option<u64>,
+    pub age_days: Option<u32>,
+    /// How many share it, for torrents.
+    pub seeders: Option<u32>,
+    /// Why the provider wouldn't pick it by itself. Empty when it would.
+    pub rejections: Vec<String>,
+}
+
 /// Something finished importing into the music folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportedItem {
@@ -494,6 +521,13 @@ pub trait AcquisitionProvider: Send + Sync + 'static {
     async fn set_album_monitored(&self, album_mbid: &Mbid, monitored: bool) -> Result<()>;
     /// Search indexers for an album now.
     async fn search_album_now(&self, album_mbid: &Mbid) -> Result<()>;
+
+    /// Ask the indexers what they have for a tracked album, the provider's favorite first. Can
+    /// take minutes.
+    async fn releases(&self, album_mbid: &Mbid) -> Result<Vec<Release>>;
+    /// Download one of the releases that [`AcquisitionProvider::releases`] found for the album,
+    /// even if the provider wouldn't. `NotFound` when that search was too long ago.
+    async fn download_release(&self, album_mbid: &Mbid, release: &str) -> Result<()>;
 
     /// Change a tracked artist's settings. `NotFound` if the artist isn't tracked.
     async fn change_artist(&self, artist_mbid: &Mbid, changes: &ArtistChanges) -> Result<()>;

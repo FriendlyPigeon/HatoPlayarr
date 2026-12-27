@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use iced::widget::{Space, button, column, container, row, text};
-use iced::{Alignment, Color, Element, Fill, Length};
+use iced::widget::{button, column, container, responsive, row, text};
+use iced::{Alignment, Color, Element, Fill, Length, Size};
 use music_core::{AlbumAcquisitionState, Mbid, Page as ResultPage, RemoteAlbum};
 
 use crate::app::Message;
@@ -23,6 +23,10 @@ const TITLE_HEIGHT: f32 = 112.0;
 const ERROR_HEIGHT: f32 = 28.0;
 const UPCOMING_HEIGHT: f32 = 316.0;
 const SECTION_HEIGHT: f32 = 40.0;
+/// Room for three buttons, also in rows with fewer.
+const ACTIONS_WIDTH: f32 = 88.0;
+/// How wide the page has to be for "Open in Lidarr" to fit next to its title.
+const OPEN_FROM: f32 = 520.0;
 /// Assumed until the list reports its real height.
 const DEFAULT_HEIGHT: f32 = 1000.0;
 
@@ -228,38 +232,39 @@ pub fn view<'a>(
 }
 
 fn header<'a>(state: &'a State, ctx: &Ctx<'a>, web_url: Option<String>) -> Element<'a, Message> {
-    let search = (!state.wanted.is_empty()).then(|| {
-        widgets::pill_button(
-            Icon::Refresh,
-            "Search for all",
-            Some(Message::AskSearchWanted),
-        )
-    });
-    let title = row![
-        widgets::heading("Wanted"),
-        text(format::count(state.count() as u64, "album", "albums")).color(theme::MUTED),
-        Space::new().width(Fill),
-    ]
-    .push(search)
-    .push(web_url.map(lidarr::open_button))
-    .spacing(16)
-    .align_y(Alignment::Center);
-    let about = "Albums Lidarr keeps looking for. Artists that aren't monitored are left out.";
+    let title = move |size: Size| {
+        let search = (!state.wanted.is_empty()).then(|| {
+            widgets::pill_button(Icon::Refresh, "Search all", Some(Message::AskSearchWanted))
+        });
+        let open = web_url.clone().filter(|_| size.width >= OPEN_FROM);
+        let title = row![
+            widgets::heading("Wanted"),
+            text(format::count(state.count() as u64, "album", "albums"))
+                .color(theme::MUTED)
+                .width(Fill),
+        ]
+        .push(search)
+        .push(open.map(lidarr::open_button))
+        .spacing(16)
+        .align_y(Alignment::Center);
+        let about = "Albums Lidarr keeps looking for. Artists that aren't monitored are left out.";
+        column![title, widgets::muted_line(about, 13.0)]
+            .spacing(8)
+            .into()
+    };
     let mut content = column![
-        container(column![title, text(about).size(13).color(theme::MUTED)].spacing(8))
+        container(responsive(title))
             .padding(iced::Padding::ZERO.top(widgets::PAGE_PADDING))
             .height(TITLE_HEIGHT)
     ];
     if let Some(error) = &state.error {
         content = content.push(
-            container(
-                line(format!("Couldn't refresh: {error}"), 13.0), //
-            )
-            .style(|_| container::Style {
-                text_color: Some(theme::DANGER),
-                ..container::Style::default()
-            })
-            .height(ERROR_HEIGHT),
+            container(line(format!("Couldn't refresh: {error}"), 13.0))
+                .style(|_| container::Style {
+                    text_color: Some(theme::DANGER),
+                    ..container::Style::default()
+                })
+                .height(ERROR_HEIGHT),
         );
     }
     if !state.upcoming.is_empty() {
@@ -328,19 +333,16 @@ fn album_row<'a>(ctx: &Ctx<'a>, album: &'a Arc<RemoteAlbum>, today: &str) -> Ele
     .style(theme::row(false))
     .on_press(Message::Navigate(Route::RemoteAlbum(album.clone())));
 
-    let actions = [
-        lidarr::album_action(ctx, album),
-        lidarr::unwant_action(ctx, album),
-    ];
-    let mut entry = row![about].spacing(2).align_y(Alignment::Center);
-    for action in actions.into_iter().flatten() {
-        entry = entry.push(widgets::icon_tip(
-            action.icon,
-            16.0,
-            action.label,
-            action.message,
-        ));
-    }
+    let actions = lidarr::album_actions(ctx, album)
+        .map(|action| widgets::icon_tip(action.icon, 16.0, action.label, action.message));
+    let entry = row![
+        about,
+        container(row(actions).spacing(2))
+            .width(ACTIONS_WIDTH)
+            .align_x(Alignment::End),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
     widgets::with_menu(entry, Target::RemoteAlbum(album.clone()))
 }
 

@@ -29,6 +29,17 @@ pub fn count(n: impl Into<u64>, singular: &str, plural: &str) -> String {
     format!("{n} {}", if n == 1 { singular } else { plural })
 }
 
+/// `412 MB`, `1.3 GB`: in the units download clients and indexers use.
+pub fn size(bytes: u64) -> String {
+    const MB: f64 = 1e6;
+    let bytes = bytes as f64;
+    if bytes >= 1e3 * MB {
+        format!("{:.1} GB", bytes / 1e3 / MB)
+    } else {
+        format!("{:.0} MB", (bytes / MB).max(1.0))
+    }
+}
+
 /// `25 Dec`, or `25 Dec 2025` in another year than `today`'s. Both as `YYYY-MM-DD`; anything else
 /// stays as it is.
 pub fn day(date: &str, today: &str) -> String {
@@ -51,6 +62,13 @@ pub fn day(date: &str, today: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size(412_300_000), "412 MB");
+        assert_eq!(size(1_340_000_000), "1.3 GB");
+        assert_eq!(size(20_000), "1 MB");
+    }
 
     #[test]
     fn days() {

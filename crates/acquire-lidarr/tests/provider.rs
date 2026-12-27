@@ -3,7 +3,7 @@
 use acquire_lidarr::{LidarrConfig, LidarrProvider};
 use music_core::{
     AcquisitionProvider, AlbumAcquisitionState, ArtistChanges, DownloadState, Mbid, MonitorMode,
-    NewAlbums, ProviderError, RequestOptions, RequestTarget,
+    NewAlbums, ProviderError, Release, ReleaseSource, RequestOptions, RequestTarget,
 };
 use serde_json::{Value, json};
 use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
@@ -919,4 +919,86 @@ async fn searching_for_everything_is_lidarrs_own_command() {
     )
     .await;
     lidarr.search_wanted_now().await.unwrap();
+}
+
+/// Mount a wanted album, Lidarr ID 7.
+async fn mount_tracked_album(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/album"))
+        .and(query_param("foreignAlbumId", "rg"))
+        .respond_with(ok(
+            json!([{ "id": 7, "title": "Album", "foreignAlbumId": "rg" }]),
+        ))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn releases_say_why_lidarr_would_skip_them() {
+    let (server, lidarr) = setup().await;
+    mount_tracked_album(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/lidarr/api/v1/release"))
+        .and(query_param("albumId", "7"))
+        .respond_with(ok(json!([
+            {
+                "guid": "https://indexer/1_a", "indexerId": 3, "indexer": "Tracker",
+                "title": "Band - Album (2020) [FLAC]", "size": 412_000_000, "age": 12,
+                "quality": { "quality": { "id": 6, "name": "FLAC" }, "revision": { "version": 1 } },
+                "protocol": "TorrentDownloadProtocol", "seeders": 14, "leechers": 2,
+                "approved": true, "rejections": [], "downloadAllowed": true
+            },
+            {
+                "guid": "b", "indexerId": 4, "title": "band_album", "protocol": "usenet",
+                "age": -1, "seeders": null, "rejections": ["Unknown Artist"],
+                "downloadAllowed": false
+            }
+        ])))
+        .mount(&server)
+        .await;
+    let releases = lidarr.releases(&Mbid::new("rg")).await.unwrap();
+    assert_eq!(
+        releases[0],
+        Release {
+            id: "3_https://indexer/1_a".into(),
+            title: "Band - Album (2020) [FLAC]".into(),
+            indexer: Some("Tracker".into()),
+            source: Some(ReleaseSource::Torrent),
+            quality: Some("FLAC".into()),
+            size: Some(412_000_000),
+            age_days: Some(12),
+            seeders: Some(14),
+            rejections: Vec::new(),
+        }
+    );
+    let other = &releases[1];
+    assert_eq!(other.source, Some(ReleaseSource::Usenet));
+    assert_eq!(other.age_days, None);
+    assert_eq!(
+        other.rejections,
+        ["Unknown Artist", "Lidarr may need your help to import it"]
+    );
+}
+
+#[tokio::test]
+async fn a_chosen_release_is_downloaded_for_its_album() {
+    let (server, lidarr) = setup().await;
+    mount_tracked_album(&server).await;
+    expect_sent(
+        &server,
+        "POST",
+        "release",
+        json!({ "guid": "https://indexer/1_a", "indexerId": 3, "albumId": 7 }),
+    )
+    .await;
+    let album = Mbid::new("rg");
+    lidarr
+        .download_release(&album, "3_https://indexer/1_a")
+        .await
+        .unwrap();
+    // Lidarr answers 404 once it has forgotten the search.
+    assert!(matches!(
+        lidarr.download_release(&album, "3_old").await,
+        Err(ProviderError::NotFound)
+    ));
 }
