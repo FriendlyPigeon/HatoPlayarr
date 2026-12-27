@@ -123,10 +123,7 @@ impl SubsonicClient {
             });
         }
 
-        let body: Value = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::Decode(e.to_string()))?;
+        let body: Value = response.json().await.map_err(network_error)?;
         unwrap_envelope(body)
     }
 
@@ -206,7 +203,12 @@ fn map_subsonic_error(code: i64, message: String) -> ProviderError {
     }
 }
 
-pub fn network_error(error: reqwest::Error) -> ProviderError {
+/// Errors name the address they're about. Its query is left out, as it has the username and a
+/// token that logs in, and errors end up on the screen and in the log.
+pub fn network_error(mut error: reqwest::Error) -> ProviderError {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
     if error.is_decode() {
         ProviderError::Decode(error.to_string())
     } else {

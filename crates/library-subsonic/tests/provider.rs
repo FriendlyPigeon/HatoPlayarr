@@ -190,6 +190,36 @@ async fn a_genres_albums_fall_back_to_subsonic() {
     assert_eq!(page.items[0].name, "Homogenic");
 }
 
+/// Errors are shown and logged, and every Subsonic address logs in by itself.
+#[tokio::test]
+async fn errors_dont_tell_how_to_log_in() {
+    let server = MockServer::start().await;
+    Mock::given(path("/rest/getGenres"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+        .mount(&server)
+        .await;
+    let garbled = provider(&server).genres().await.unwrap_err();
+    assert!(matches!(garbled, ProviderError::Decode(_)), "{garbled:?}");
+
+    let offline = NavidromeProvider::new(NavidromeConfig {
+        url: "http://127.0.0.1:1/music".parse().unwrap(),
+        username: "alice".into(),
+        password: "sesame".into(),
+        client_name: "test".into(),
+    })
+    .unwrap();
+    let offline = offline.genres().await.unwrap_err();
+    assert!(matches!(offline, ProviderError::Network(_)), "{offline:?}");
+
+    for error in [garbled, offline] {
+        let error = format!("{error} {error:?}");
+        assert!(error.contains("/rest/getGenres"), "{error}");
+        for secret in ["alice", "sesame", "t=", "s=", "?"] {
+            assert!(!error.contains(secret), "{secret} in {error}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn artists_are_flattened_from_indexes() {
     let server = MockServer::start().await;

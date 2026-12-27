@@ -76,10 +76,7 @@ impl NativeClient {
             // Not a Navidrome server, or the native API is disabled.
             return Err(ProviderError::Unsupported("Navidrome native API"));
         }
-        let login: LoginResponse = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::Decode(e.to_string()))?;
+        let login: LoginResponse = response.json().await.map_err(network_error)?;
         let session = Session {
             token: login.token,
             is_admin: login.is_admin,
@@ -122,10 +119,7 @@ impl NativeClient {
             .get("x-total-count")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok());
-        let items = response
-            .json()
-            .await
-            .map_err(|e| ProviderError::Decode(format!("native {resource}: {e}")))?;
+        let items = response.json().await.map_err(network_error)?;
         Ok((items, total))
     }
 

@@ -1,6 +1,7 @@
 //! Cover art and artist images: fetched on demand (when a card scrolls into view), cached on
 //! disk, decoded off the UI thread and kept in a bounded in-memory LRU.
 
+use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -25,12 +26,25 @@ pub const LARGE: u32 = 600;
 pub const FULL: u32 = 1600;
 pub const TINY: u32 = 96;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ImageSource {
     /// Library cover art, fetched through the library provider.
     Cover(CoverArtId),
     /// A plain URL (artist images from external agents, Lidarr posters).
     Url(String),
+}
+
+/// Without a URL's query, as this gets logged and Lidarr's URLs have its API key in there.
+impl fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageSource::Cover(id) => f.debug_tuple("Cover").field(id).finish(),
+            ImageSource::Url(url) => {
+                let address = url.split('?').next().unwrap_or_default();
+                f.debug_tuple("Url").field(&address).finish()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -154,10 +168,10 @@ impl ImageLoader {
                     .send()
                     .await
                     .and_then(reqwest::Response::error_for_status)
-                    .map_err(|e| e.to_string())?
+                    .map_err(fetch_error)?
                     .bytes()
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(fetch_error)?
                     .to_vec();
                 if let Err(error) = write_cache(&path, &bytes).await {
                     tracing::debug!(%error, "couldn't cache image");
@@ -170,6 +184,14 @@ impl ImageLoader {
             .await
             .map_err(|e| e.to_string())?
     }
+}
+
+/// What went wrong, without the address's query: a login for Navidrome, an API key for Lidarr.
+fn fetch_error(mut error: reqwest::Error) -> String {
+    if let Some(url) = error.url_mut() {
+        url.set_query(None);
+    }
+    error.to_string()
 }
 
 async fn read_fresh(path: &std::path::Path) -> Option<Vec<u8>> {
@@ -204,4 +226,21 @@ fn decode(bytes: &[u8], size: u32) -> Result<Handle, String> {
         rgba.height(),
         rgba.into_raw(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_image_doesnt_log_its_key() {
+        let url = "http://127.0.0.1:1/MediaCover/1/poster.jpg?apikey=secret";
+        let key = ImageKey::url(url, THUMB);
+        let cache = std::env::temp_dir().join("hatoplayarr-test-no-images");
+        let loader = Images::new(cache).loader;
+        let error = loader.load(key.clone(), url.parse().unwrap()).await;
+        let logged = format!("{key:?} {}", error.unwrap_err());
+        assert_eq!(logged.matches("/MediaCover/1/poster.jpg").count(), 2);
+        assert!(!logged.contains("secret"), "{logged}");
+    }
 }
