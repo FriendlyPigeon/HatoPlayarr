@@ -4,11 +4,11 @@
 use std::time::{Duration, Instant};
 
 use iced::widget::{
-    Space, button, column, container, responsive, rich_text, row, scrollable, slider, span, text,
-    text_input,
+    Space, button, column, container, hover, mouse_area, responsive, rich_text, row, scrollable,
+    slider, span, text, text_input,
 };
-use iced::{Alignment, Element, Fill, Length, Size};
-use music_core::LibraryItemId;
+use iced::{Alignment, Element, Fill, Length, Size, mouse};
+use music_core::{LibraryItemId, Song};
 use player::{
     Content, Origin, PlaybackStatus, PlayerCommand, QueueItem, Repeat, WaitingAlbum, WaitingTrack,
 };
@@ -19,6 +19,7 @@ use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
 use crate::lyrics;
 use crate::menu::Target;
+use crate::now_playing;
 use crate::panels::{self, Panel};
 use crate::reorder::{self, ListId};
 use crate::router::Route;
@@ -188,6 +189,8 @@ fn sidebar_playlists(app: &App) -> Element<'_, Message> {
     names.into()
 }
 
+/// The cover in the player bar.
+const COVER_SIZE: f32 = 56.0;
 /// Space between the player bar's three parts.
 const BAR_SPACING: f32 = 16.0;
 
@@ -241,25 +244,29 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     let control = |command: PlayerCommand| Some(Message::Control(command));
     let has_queue = snapshot.queue.has_songs();
 
-    // Left: what's playing.
+    // Left: what's playing, or what comes next while the large view shows what's playing.
     let now_playing: Element<'_, Message> = match current.map(|item| (item, item.song())) {
+        _ if app.now_playing.open => up_next(app),
         Some((item, Some(song))) => {
             let title = button(widgets::line(&song.title, 14.0))
                 .padding(0)
                 .style(theme::link)
-                .on_press_maybe(
-                    song.album_id
-                        .clone()
-                        .map(|id| Message::Navigate(Route::Album(id))),
-                );
-            let row = row![
-                cover(
-                    &app.images,
-                    song.cover_art
-                        .as_ref()
-                        .map(|id| ImageKey::cover(id, images::TINY)),
-                    56.0
+                .on_press_maybe(now_playing::album_page(song));
+            let art = hover(
+                bar_cover(app, song),
+                widgets::with_tip(
+                    mouse_area(
+                        container(tinted(Icon::Enlarge, 24.0, Some(theme::TEXT)))
+                            .center(COVER_SIZE)
+                            .style(theme::art_overlay(theme::RADIUS)),
+                    )
+                    .interaction(mouse::Interaction::Pointer)
+                    .on_press(Message::NowPlaying(now_playing::Event::Open)),
+                    "Full-screen view (F)",
                 ),
+            );
+            let row = row![
+                art,
                 column![
                     title,
                     artist_line(credits(&song.artists, None), None, 12.0, Ink::Bright)
@@ -361,7 +368,7 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     let auto_dj = snapshot.auto_dj.enabled;
     let volume = app.volume_preview.unwrap_or(snapshot.volume);
     let muted = snapshot.muted;
-    let side_open = app.side_open;
+    let side_open = app.side_open && !app.now_playing.open;
     let lyrics_open = app.lyrics_visible();
     let extras = row![
         button(
@@ -442,6 +449,35 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     .into()
 }
 
+fn bar_cover<'a>(app: &'a App, song: &Song) -> Element<'a, Message> {
+    let art = song.cover_art.as_ref();
+    let key = art.map(|id| ImageKey::cover(id, images::TINY));
+    cover(&app.images, key, COVER_SIZE)
+}
+
+/// The song that plays after this one.
+fn up_next(app: &App) -> Element<'_, Message> {
+    let queue = &app.snapshot.queue;
+    let next = queue
+        .peek_next(true)
+        .filter(|next| Some(*next) != queue.current_index())
+        .and_then(|next| queue.get(next))
+        .and_then(|item| Some((item.uid, item.song()?)));
+    let Some((uid, song)) = next else {
+        return Space::new().into();
+    };
+    let about = column![
+        text("Next").size(12).color(theme::MUTED),
+        widgets::line(&song.title, 14.0),
+        artist_line(credits(&song.artists, None), None, 12.0, Ink::Bright)
+    ]
+    .spacing(2);
+    let row = row![bar_cover(app, song), about]
+        .spacing(12)
+        .align_y(Alignment::Center);
+    widgets::with_menu(row, Target::QueueItem(uid))
+}
+
 /// The queue, lyrics and suggestions on top of each other, in the order the user likes.
 pub fn side_panel(app: &App) -> Element<'_, Message> {
     let side = app.panels();
@@ -453,7 +489,12 @@ pub fn side_panel(app: &App) -> Element<'_, Message> {
                 "Lyrics".to_owned(),
                 // While folded, lyrics don't follow what's playing.
                 lyrics::caption(&app.lyrics).filter(|_| !folded),
-                lyrics::view(&app.lyrics),
+                // Covered up by the large ones, and only one of them can follow the song.
+                if app.now_playing.open {
+                    Space::new().into()
+                } else {
+                    lyrics::view(&app.lyrics)
+                },
             ),
             Panel::Suggestions => (suggestions_label(app), None, suggestions(app)),
         };

@@ -9,7 +9,7 @@ use discovery::{HistoryCursor, ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
 use iced::widget::operation::{focus, scroll_by, scroll_to};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
-use iced::widget::{Stack, column, container, row};
+use iced::widget::{Stack, column, container, row, stack};
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
 use music_core::text::normalize_name;
 use music_core::{
@@ -35,6 +35,7 @@ use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
 use crate::media_controls::{self, Mpris};
 use crate::menu::{self, Menu, Target};
+use crate::now_playing;
 use crate::panels::{self, Panel, SidePanel};
 use crate::persist::{self, Session};
 use crate::player_bridge;
@@ -186,6 +187,8 @@ pub enum Message {
     VolumeCommit,
     MediaKey(MediaControlEvent),
 
+    /// The large view of what's playing.
+    NowPlaying(now_playing::Event),
     /// Open or close the side bar with the queue, lyrics and suggestions.
     ToggleSide,
     Panels(panels::Event),
@@ -400,6 +403,7 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// A picture enlarged over the window.
     pub viewer: Option<Viewer>,
+    pub now_playing: now_playing::State,
     /// Where the last press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
@@ -486,6 +490,7 @@ impl App {
             playlists_error: None,
             dialog: None,
             viewer: None,
+            now_playing: now_playing::State::default(),
             pointer: Point::ORIGIN,
             menu: None,
             drag: None,
@@ -650,7 +655,12 @@ impl App {
                 self.drag = None;
                 Task::none()
             }
-            Message::Navigate(route) => self.navigate(route),
+            Message::Navigate(route) => {
+                let closed = self.close_now_playing();
+                Task::batch([closed, self.navigate(route)])
+            }
+            Message::Back if self.now_playing.open => self.close_now_playing(),
+            Message::Forward if self.now_playing.open => Task::none(),
             Message::Back => {
                 self.close_viewer();
                 if self.router.back() {
@@ -874,7 +884,9 @@ impl App {
             }
             Message::ImageLoaded(key, result) => {
                 // A full-size picture is only kept while it's open.
-                if key.size == images::FULL && self.viewer.as_ref().map(Viewer::full) != Some(&key)
+                if key.size == images::FULL
+                    && self.viewer.as_ref().map(Viewer::full) != Some(&key)
+                    && self.now_playing.cover.as_ref() != Some(&key)
                 {
                     return Task::none();
                 }
@@ -950,9 +962,21 @@ impl App {
             Message::MediaKey(event) => self.media_key(event),
 
             Message::WindowResized => self.lyrics_rewrapped(),
+            Message::NowPlaying(event) => self.now_playing_event(event),
+            // Covered up, so this means the queue rather than the side bar.
+            Message::ToggleSide if self.now_playing.open => {
+                self.side_open = true;
+                let closed = self.close_now_playing();
+                let queue = self.fold_panel(Panel::Queue, false);
+                Task::batch([closed, queue, self.side_changed()])
+            }
             Message::ToggleSide => {
                 self.side_open = !self.side_open;
                 self.side_changed()
+            }
+            Message::ToggleLyrics if self.now_playing.open => {
+                self.now_playing.lyrics = !self.now_playing.lyrics;
+                self.lyrics_shown()
             }
             Message::ToggleLyrics => {
                 let show = !self.lyrics_visible();
@@ -1108,6 +1132,11 @@ impl App {
         ];
         if self.side_open {
             main = main.push(ui::side_panel(self));
+        }
+        // Over the page rather than in its place, so the page is as it was afterwards.
+        let mut main = stack![main.height(Fill)];
+        if self.now_playing.open {
+            main = main.push(now_playing::view(self));
         }
         let layout = column![main.height(Fill), ui::player_bar(self)];
         let mut layers: Vec<Element<'_, Message>> = vec![layout.into()];
@@ -3193,6 +3222,9 @@ impl App {
     }
 
     pub fn lyrics_visible(&self) -> bool {
+        if self.now_playing.open {
+            return self.now_playing.lyrics;
+        }
         self.side_open && !self.settings.side_panel.is_folded(Panel::Lyrics)
     }
 
@@ -3249,12 +3281,71 @@ impl App {
 
     /// The side bar opened, or the lyrics in it did.
     fn side_changed(&mut self) -> Task<Message> {
-        let suggestions = self.refresh_suggestions(false);
+        Task::batch([self.refresh_suggestions(false), self.lyrics_shown()])
+    }
+
+    /// The lyrics may have become visible, here or there.
+    fn lyrics_shown(&mut self) -> Task<Message> {
         if !self.lyrics_visible() {
-            return suggestions;
+            return Task::none();
         }
         self.lyrics.view_created(Instant::now());
-        Task::batch([suggestions, self.refresh_lyrics()])
+        self.refresh_lyrics()
+    }
+
+    // --- The large view of what's playing ---
+
+    fn now_playing_event(&mut self, event: now_playing::Event) -> Task<Message> {
+        match event {
+            now_playing::Event::Open => {
+                if self.now_playing.open || self.snapshot.current_song().is_none() {
+                    return Task::none();
+                }
+                self.close_viewer();
+                self.menu = None;
+                self.drag = None;
+                self.now_playing.open = true;
+                Task::batch([self.refresh_large_cover(), self.lyrics_shown()])
+            }
+            now_playing::Event::Close => self.close_now_playing(),
+            now_playing::Event::WholeScreen => window::latest().and_then(|id| {
+                window::mode(id)
+                    .map(move |mode| Message::NowPlaying(now_playing::Event::Mode(id, mode)))
+            }),
+            now_playing::Event::Mode(id, mode) => {
+                let fill = mode != window::Mode::Fullscreen;
+                self.now_playing.whole_screen = fill && self.now_playing.open;
+                window::set_mode(id, window_mode(fill))
+            }
+        }
+    }
+
+    fn close_now_playing(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.now_playing.open) {
+            return Task::none();
+        }
+        let restore = if std::mem::take(&mut self.now_playing.whole_screen) {
+            window::latest().and_then(|id| window::set_mode(id, window_mode(false)))
+        } else {
+            Task::none()
+        };
+        Task::batch([restore, self.refresh_large_cover(), self.lyrics_shown()])
+    }
+
+    /// Load the playing song's cover at full size while it's shown large, and let go of others.
+    fn refresh_large_cover(&mut self) -> Task<Message> {
+        let song = self.snapshot.current_song();
+        let wanted = song
+            .and_then(|song| song.cover_art.as_ref())
+            .filter(|_| self.now_playing.open)
+            .map(|id| ImageKey::cover(id, images::FULL));
+        if wanted == self.now_playing.cover {
+            return Task::none();
+        }
+        if let Some(old) = std::mem::replace(&mut self.now_playing.cover, wanted.clone()) {
+            self.images.forget(&old);
+        }
+        wanted.map_or_else(Task::none, |key| self.load_image(key))
     }
 
     /// While the side bar is open, look up artists similar to the one playing, unless they
@@ -4155,7 +4246,7 @@ impl App {
                 self.snapshot = snapshot;
                 let (cover, lyrics, suggestions) = if track_changed {
                     (
-                        self.track_cover(),
+                        Task::batch([self.track_cover(), self.refresh_large_cover()]),
                         self.refresh_lyrics(),
                         self.refresh_suggestions(false),
                     )
@@ -4357,7 +4448,13 @@ impl App {
 
     fn keyboard(&mut self, event: keyboard::Event) -> Task<Message> {
         use keyboard::key::Named;
-        let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+        let keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        } = event
+        else {
             return Task::none();
         };
         match key.as_ref() {
@@ -4365,6 +4462,19 @@ impl App {
             keyboard::Key::Named(Named::Escape) if self.menu.is_some() => self.menu = None,
             keyboard::Key::Named(Named::Escape) if self.viewer.is_some() => self.close_viewer(),
             keyboard::Key::Named(Named::Escape) if self.dialog.is_some() => self.dialog = None,
+            keyboard::Key::Named(Named::Escape) if self.now_playing.open => {
+                return self.close_now_playing();
+            }
+            keyboard::Key::Named(Named::F11) => {
+                return self.now_playing_event(now_playing::Event::WholeScreen);
+            }
+            keyboard::Key::Character("f") if modifiers.is_empty() && !repeat => {
+                return self.now_playing_event(if self.now_playing.open {
+                    now_playing::Event::Close
+                } else {
+                    now_playing::Event::Open
+                });
+            }
             keyboard::Key::Named(Named::Space) if modifiers.is_empty() => {
                 self.send(PlayerCommand::TogglePause);
             }
@@ -4380,11 +4490,15 @@ impl App {
             keyboard::Key::Named(Named::ArrowRight) if modifiers.alt() => {
                 return self.update(Message::Forward);
             }
-            keyboard::Key::Character("k") if modifiers.command() => return focus(SEARCH_INPUT),
-            keyboard::Key::Character("/") if modifiers.is_empty() => return focus(SEARCH_INPUT),
+            keyboard::Key::Character("k") if modifiers.command() => return self.focus_search(),
+            keyboard::Key::Character("/") if modifiers.is_empty() => return self.focus_search(),
             _ => {}
         }
         Task::none()
+    }
+
+    fn focus_search(&mut self) -> Task<Message> {
+        Task::batch([self.close_now_playing(), focus(SEARCH_INPUT)])
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) -> Task<Message> {
@@ -4447,6 +4561,14 @@ fn start_media_keys(window: Option<isize>) -> Option<Mpris> {
     Mpris::start(window)
         .inspect_err(|error| tracing::warn!(%error, "media keys unavailable"))
         .ok()
+}
+
+fn window_mode(whole_screen: bool) -> window::Mode {
+    if whole_screen {
+        window::Mode::Fullscreen
+    } else {
+        window::Mode::Windowed
+    }
 }
 
 fn scroll_to_top() -> Task<Message> {

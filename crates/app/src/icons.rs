@@ -47,6 +47,9 @@ pub enum Icon {
     Ascending,
     Descending,
     Radio,
+    Enlarge,
+    FullScreen,
+    ExitFullScreen,
 }
 
 impl Icon {
@@ -139,6 +142,13 @@ impl Icon {
             }
             Icon::Radio => {
                 "M3.24 6.15C2.51 6.43 2 7.17 2 8v12c0 1.1.89 2 2 2h16c1.11 0 2-.9 2-2V8c0-1.11-.89-2-2-2H8.3l8.26-3.34L15.88 1 3.24 6.15zM7 20c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm13-8h-2v-2h-2v2H4V8h16v4z"
+            }
+            Icon::Enlarge => "M21 11V3h-8l3.29 3.29-10 10L3 13v8h8l-3.29-3.29 10-10z",
+            Icon::FullScreen => {
+                "M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z"
+            }
+            Icon::ExitFullScreen => {
+                "M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z"
             }
             // Bookmarks, as in Lidarr.
             Icon::Monitored => "M17 3H7c-1.1 0-1.99.9-1.99 2L5 21l7-3 7 3V5c0-1.1-.9-2-2-2z",

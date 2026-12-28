@@ -3,7 +3,7 @@
 use iced::border::Radius;
 use iced::theme::Palette;
 use iced::widget::{button, container, scrollable, slider, text_input};
-use iced::{Border, Color, Font, Shadow, Theme, Vector};
+use iced::{Border, Color, Degrees, Font, Shadow, Theme, Vector, gradient};
 
 pub const ACCENT: Color = Color::from_rgb(0.42, 0.55, 1.0);
 /// The window background; also the ink on light buttons.
@@ -397,6 +397,17 @@ pub fn rounded_placeholder(radius: f32) -> impl Fn(&Theme) -> container::Style {
 /// Dims everything behind a dialog.
 pub fn backdrop(_theme: &Theme) -> container::Style {
     container::Style::default().background(alpha(Color::BLACK, 0.55))
+}
+
+/// Behind the large view of what's playing: a shade of its cover, fading out downwards.
+pub fn now_playing(tint: Option<Color>) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| {
+        let top = tint.unwrap_or(SURFACE);
+        let fade = gradient::Linear::new(Degrees(180.0))
+            .add_stop(0.0, top)
+            .add_stop(1.0, BACKGROUND);
+        container::Style::default().background(fade)
+    }
 }
 
 /// A dialog's card: a raised surface floating over the backdrop.

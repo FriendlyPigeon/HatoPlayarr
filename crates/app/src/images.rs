@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use iced::Color;
 use iced::widget::image::Handle;
 use lru::LruCache;
 use music_core::CoverArtId;
@@ -186,6 +187,56 @@ impl ImageLoader {
     }
 }
 
+/// A dark shade of an image's strongest color, for behind it. Dark enough for text on top.
+pub fn mood(image: &Handle) -> Option<Color> {
+    /// The brightest any of its red, green and blue may be.
+    const BRIGHTEST: f32 = 0.34;
+    let Handle::Rgba { pixels, .. } = image else {
+        return None;
+    };
+    let pixels = pixels.as_chunks::<4>().0;
+    // Similar colors are added up, so that different ones don't mix to brown. Each sum is of
+    // red, green, blue and their weight; the last one is for gray, which only counts when
+    // there's hardly anything else.
+    let mut sums = [[0.0_f32; 4]; 13];
+    // About a thousand pixels say enough.
+    for [red, green, blue, _] in pixels.iter().step_by((pixels.len() / 1000).max(1)) {
+        let color = [*red, *green, *blue].map(|part| f32::from(part) / 255.0);
+        let brightest = color.into_iter().fold(0.0, f32::max);
+        let range = brightest - color.into_iter().fold(1.0, f32::min);
+        add(&mut sums[12], color, 0.02);
+        if range > 0.1 {
+            let [red, green, blue] = color;
+            // Around the color wheel, 0 to 6.
+            let hue = if brightest == red {
+                ((green - blue) / range).rem_euclid(6.0)
+            } else if brightest == green {
+                (blue - red) / range + 2.0
+            } else {
+                (red - green) / range + 4.0
+            };
+            add(
+                &mut sums[(2.0 * hue) as usize % 12],
+                color,
+                brightest * range,
+            );
+        }
+    }
+    let [red, green, blue, weight] = sums.into_iter().max_by(|a, b| a[3].total_cmp(&b[3]))?;
+    if weight == 0.0 {
+        return None;
+    }
+    let brightest = red.max(green).max(blue) / weight;
+    let scale = BRIGHTEST / brightest.max(BRIGHTEST) / weight;
+    Some(Color::from_rgb(red * scale, green * scale, blue * scale))
+}
+
+fn add(sum: &mut [f32; 4], [red, green, blue]: [f32; 3], weight: f32) {
+    for (sum, part) in sum.iter_mut().zip([red, green, blue, 1.0]) {
+        *sum += weight * part;
+    }
+}
+
 /// What went wrong, without the address's query: a login for Navidrome, an API key for Lidarr.
 fn fetch_error(mut error: reqwest::Error) -> String {
     if let Some(url) = error.url_mut() {
@@ -231,6 +282,34 @@ fn decode(bytes: &[u8], size: u32) -> Result<Handle, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mood_is_a_dark_shade_of_the_strongest_color() {
+        let image = |colors: &[[u8; 3]]| {
+            let pixels = (0..64 * 64).flat_map(|i| {
+                let [r, g, b] = colors[i % colors.len()];
+                [r, g, b, 255]
+            });
+            mood(&Handle::from_rgba(64, 64, pixels.collect::<Vec<_>>())).unwrap()
+        };
+        let close = |color: Color, [r, g, b]: [f32; 3]| {
+            let off = [color.r - r, color.g - g, color.b - b];
+            assert!(off.iter().all(|off| off.abs() < 0.01), "{color:?}");
+        };
+        // Mostly white, black and gray, with some red.
+        let red = [220, 30, 40];
+        let scaled = [0.34, 0.34 * 30.0 / 220.0, 0.34 * 40.0 / 220.0];
+        close(image(&[[255; 3], [0; 3], [128; 3], red, [90; 3]]), scaled);
+        // Red and teal: one of them, not brown.
+        close(image(&[red, red, [20, 120, 120]]), scaled);
+        close(image(&[[255; 3], [255; 3], [0; 3]]), [0.34; 3]);
+        // What's dark already stays as it is.
+        close(
+            image(&[[10, 20, 40]]),
+            [10.0, 20.0, 40.0].map(|part| part / 255.0),
+        );
+        close(image(&[[0; 3]]), [0.0; 3]);
+    }
 
     #[tokio::test]
     async fn a_failed_image_doesnt_log_its_key() {

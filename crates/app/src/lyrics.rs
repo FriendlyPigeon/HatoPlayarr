@@ -1,6 +1,7 @@
-//! The side bar's Lyrics panel, after Feishin's sidebar lyrics: the current song's lyrics
+//! Lyrics, in the side bar's panel and larger beside the cover when what's playing fills the
+//! window. After Feishin's sidebar lyrics: the current song's lyrics
 //! (the library's own, else an online lyrics database), with the line being sung lit up and
-//! kept in the middle of the panel. Clicking a line seeks to it; scrolling by hand pauses the
+//! kept in the middle. Clicking a line seeks to it; scrolling by hand pauses the
 //! following for a couple of seconds.
 
 use std::num::NonZeroUsize;
@@ -34,7 +35,6 @@ const SETTLE: Duration = Duration::from_millis(150);
 const DRIFT: f32 = 3.0;
 const CACHE_SIZE: usize = 32;
 const LINE_SIZE: f32 = 20.0;
-const LINE_GAP: f32 = 14.0;
 
 /// Lyrics for a song and where they came from.
 #[derive(Debug)]
@@ -76,6 +76,8 @@ struct Animation {
 pub struct State {
     song: Option<SongId>,
     status: Status,
+    /// The last song that was looked up has lyrics.
+    had_any: bool,
     cache: LruCache<SongId, Option<Arc<Found>>>,
     /// The line lit up.
     active: Option<usize>,
@@ -99,6 +101,7 @@ impl State {
         Self {
             song: None,
             status: Status::Idle,
+            had_any: false,
             cache: LruCache::new(NonZeroUsize::new(CACHE_SIZE).expect("non-zero")),
             active: None,
             focus: None,
@@ -125,6 +128,24 @@ impl State {
             .filter(|lyrics| lyrics.synced)
     }
 
+    /// Whether there are lyrics to show. While they're being looked up it's as with the song
+    /// before, so that the view doesn't change back and forth.
+    pub fn expected(&self) -> bool {
+        match &self.status {
+            Status::Loading => self.had_any,
+            _ => self.found().is_some(),
+        }
+    }
+
+    /// Why there are none.
+    pub fn problem(&self) -> Option<&'static str> {
+        match &self.status {
+            Status::Ready(None) => Some("No lyrics found for this song."),
+            Status::Failed(_) => Some("Couldn't look up lyrics."),
+            Status::Idle | Status::Loading | Status::Ready(Some(_)) => None,
+        }
+    }
+
     pub fn animating(&self) -> bool {
         self.animation.is_some()
     }
@@ -138,6 +159,9 @@ impl State {
 
     /// The lyrics view was just built: a new scrollable starts at the top.
     pub fn view_created(&mut self, now: Instant) {
+        if let Status::Ready(found) = &self.status {
+            self.had_any = found.is_some();
+        }
         self.offset = 0.0;
         self.placed = Some(0.0);
         self.settle_until = Some(now + SETTLE);
@@ -423,7 +447,17 @@ pub fn caption(state: &State) -> Option<String> {
     Some(format!("{kind} · {}", found.source))
 }
 
+/// The lyrics for the side bar.
 pub fn view(state: &State) -> Element<'_, Message> {
+    sized(state, false)
+}
+
+/// The lyrics to read from further away: larger the more room there is, and without a scrollbar.
+pub fn big(state: &State) -> Element<'_, Message> {
+    sized(state, true)
+}
+
+fn sized(state: &State, big: bool) -> Element<'_, Message> {
     match &state.status {
         Status::Idle => widgets::empty("Play a song to see its lyrics."),
         Status::Loading => widgets::empty("Looking for lyrics…"),
@@ -443,17 +477,23 @@ pub fn view(state: &State) -> Element<'_, Message> {
         .center(Fill)
         .into(),
         Status::Ready(None) => widgets::empty("No lyrics found for this song."),
-        Status::Ready(Some(found)) if found.lyrics.synced => synced(state, found),
-        Status::Ready(Some(found)) => plain(found),
+        Status::Ready(Some(found)) if found.lyrics.synced => synced(state, found, big),
+        Status::Ready(Some(found)) => plain(found, big),
     }
 }
 
-fn synced<'a>(state: &'a State, found: &'a Found) -> Element<'a, Message> {
+fn synced<'a>(state: &'a State, found: &'a Found, big: bool) -> Element<'a, Message> {
     let active = state.active;
     responsive(move |size: Size| {
+        let line_size = if big {
+            let fitting = (size.width / 20.0).min(size.height / 8.0);
+            fitting.clamp(22.0, 44.0).round()
+        } else {
+            LINE_SIZE
+        };
         // Room above the first line and below the last, so either can sit in the middle.
-        let pad = (size.height / 2.0 - LINE_SIZE).max(0.0);
-        let mut lines = column![Space::new().height(pad)].spacing(LINE_GAP);
+        let pad = (size.height / 2.0 - line_size).max(0.0);
+        let mut lines = column![Space::new().height(pad)].spacing(line_size * 0.7);
         for (i, line) in found.lyrics.lines.iter().enumerate() {
             let label = if line.text.is_empty() {
                 "♪"
@@ -465,7 +505,7 @@ fn synced<'a>(state: &'a State, found: &'a Found) -> Element<'a, Message> {
                 container(
                     button(
                         text(label)
-                            .size(LINE_SIZE)
+                            .size(line_size)
                             .font(widgets::bold())
                             .width(Fill),
                     )
@@ -481,6 +521,7 @@ fn synced<'a>(state: &'a State, found: &'a Found) -> Element<'a, Message> {
         scrollable(container(lines).padding([0, 20]).width(Fill))
             .id(SCROLL_ID)
             .height(Fill)
+            .direction(scrollbar(big))
             .style(theme::scrollbar)
             .on_scroll(|viewport| Message::Lyrics(Event::Scrolled(viewport)))
             .into()
@@ -488,19 +529,29 @@ fn synced<'a>(state: &'a State, found: &'a Found) -> Element<'a, Message> {
     .into()
 }
 
-fn plain(found: &Found) -> Element<'_, Message> {
+fn scrollbar(big: bool) -> scrollable::Direction {
+    scrollable::Direction::Vertical(if big {
+        scrollable::Scrollbar::hidden()
+    } else {
+        scrollable::Scrollbar::default()
+    })
+}
+
+fn plain(found: &Found, big: bool) -> Element<'_, Message> {
+    let size = if big { 20.0 } else { 15.0 };
     let lines = found
         .lyrics
         .lines
         .iter()
-        .map(|line| text(&line.text).size(15).into());
+        .map(move |line| text(&line.text).size(size).into());
     scrollable(
-        container(column(lines).spacing(6))
+        container(column(lines).spacing(size * 0.4))
             .padding([12, 20])
             .width(Fill),
     )
     .id(SCROLL_ID)
     .height(Fill)
+    .direction(scrollbar(big))
     .style(theme::scrollbar)
     .into()
 }
@@ -539,6 +590,24 @@ mod tests {
             state.next_change(Duration::from_millis(4300)),
             Some(Duration::from_millis(700))
         );
+    }
+
+    #[test]
+    fn the_large_view_doesnt_change_while_looking_up_the_next_song() {
+        let now = Instant::now();
+        let mut state = state_with("[00:02.00]a");
+        assert!(state.expected());
+        for (song, found) in [("b", None), ("c", None), ("s", None)] {
+            let id = SongId::new(song);
+            let before = state.expected();
+            if state.show(Some(&id), now) {
+                assert_eq!(state.expected(), before, "while looking up {song}");
+                state.loaded(id, Ok(found), now);
+                assert!(!state.expected() && state.problem().is_some());
+            } else {
+                assert!(state.expected(), "{song} was looked up before");
+            }
+        }
     }
 
     #[test]

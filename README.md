@@ -30,6 +30,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
   stuck imports, and can remove a download or search for another release.
 - **Lyrics:** synced lyrics from your server or [LRCLIB](https://lrclib.net). Click a line to
   jump to it.
+- **Full-screen view:** click the cover in the player bar for the song's cover, details and lyrics,
+  large. Escape closes it.
 - **Side bar your way:** the queue, lyrics and suggestions sit on top of each other. Drag a
   title bar to reorder them, click it to fold one, and drag the line between two to resize them.
   Drag the side bar's left edge to make it wider or narrower.
