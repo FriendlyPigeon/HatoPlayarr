@@ -12,6 +12,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 - **Your library:** albums, artists, songs, genres and playlists from Navidrome, and a page with
   all your favorites. Gapless playback, optional crossfade and even volume, a choice of sound
   device, and scrobbling.
+- **Playlists:** drag songs, albums or artists onto a playlist in the sidebar to add them, with an
+  Undo. Create, rename and reorder your own playlists.
 - **Queue albums you don't have yet:** artist pages and search also show what's missing from
   your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
   the queue, showing its progress, until its songs arrive.

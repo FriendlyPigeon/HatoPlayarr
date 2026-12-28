@@ -13,6 +13,8 @@ use crate::services::describe;
 
 /// How many of an artist's songs "play artist" fetches.
 pub const ARTIST_SONGS: u32 = 300;
+/// More songs than an artist has.
+const ALL_SONGS: u32 = 10_000;
 /// How many of a genre's songs "shuffle" fetches: as many as Navidrome gives at once.
 const GENRE_SONGS: u32 = 500;
 /// How many of an artist's songs their radio picks its first one from.
@@ -33,7 +35,7 @@ impl SongSource {
         let songs = match self {
             SongSource::Songs(songs) => return Ok(songs),
             SongSource::Album(id) => library.album(&id).await.map(|detail| detail.songs),
-            SongSource::Artist(id) => artist_songs(library.as_ref(), &id).await,
+            SongSource::Artist(id) => artist_songs(library.as_ref(), &id, ARTIST_SONGS).await,
             SongSource::Playlist(id) => library.playlist(&id).await.map(|detail| detail.songs),
             SongSource::Genre(genre) => {
                 let query = RandomSongsQuery {
@@ -46,14 +48,25 @@ impl SongSource {
         };
         songs.map_err(|e| describe(&e))
     }
+
+    /// [`Self::resolve`] for keeping them: all of an artist's songs, not just enough to play.
+    async fn resolve_all(self, library: Arc<dyn LibraryProvider>) -> Result<Vec<Song>, String> {
+        match self {
+            SongSource::Artist(id) => artist_songs(library.as_ref(), &id, ALL_SONGS)
+                .await
+                .map_err(|e| describe(&e)),
+            other => other.resolve(library).await,
+        }
+    }
 }
 
 /// An artist's songs in discography order: oldest album first, then disc and track.
 pub async fn artist_songs(
     library: &dyn LibraryProvider,
     artist: &ArtistId,
+    limit: u32,
 ) -> music_core::Result<Vec<Song>> {
-    let mut songs = library.artist_songs(artist, ARTIST_SONGS).await?;
+    let mut songs = library.artist_songs(artist, limit).await?;
     songs.sort_by(|a, b| {
         (a.year, &a.album, a.disc, a.track).cmp(&(b.year, &b.album, b.disc, b.track))
     });
@@ -92,7 +105,7 @@ fn pick_seed(mut songs: Vec<Song>, artist: &ArtistId) -> Option<Song> {
 pub struct Added {
     pub playlist: PlaylistId,
     pub name: String,
-    pub added: usize,
+    pub added: Vec<SongId>,
     /// Songs that were in the playlist already, so weren't added again.
     pub already: usize,
 }
@@ -100,7 +113,7 @@ pub struct Added {
 impl Added {
     pub fn summary(&self) -> String {
         let name = &self.name;
-        match (self.added, self.already) {
+        match (self.added.len(), self.already) {
             (0, 0) => format!("Nothing to add to {name}"),
             (0, _) => format!("Already in {name}"),
             (added, 0) => format!("Added {} to {name}", count(added)),
@@ -121,7 +134,7 @@ pub async fn add_to_playlist(
     playlist: PlaylistId,
     source: SongSource,
 ) -> Result<Added, String> {
-    let songs = source.resolve(library.clone()).await?;
+    let songs = source.resolve_all(library.clone()).await?;
     let current = library
         .playlist(&playlist)
         .await
@@ -136,9 +149,35 @@ pub async fn add_to_playlist(
     Ok(Added {
         playlist,
         name: current.playlist.name,
-        added: new.len(),
+        added: new,
         already,
     })
+}
+
+/// Take what was added out of the playlist again, wherever it is by now. Returns how many songs
+/// that were.
+pub async fn undo_add(library: Arc<dyn LibraryProvider>, added: Added) -> Result<usize, String> {
+    let current = library
+        .playlist(&added.playlist)
+        .await
+        .map_err(|e| describe(&e))?;
+    let positions = positions_of(&current.songs, &added.added);
+    library
+        .remove_from_playlist(&added.playlist, &positions)
+        .await
+        .map_err(|e| describe(&e))?;
+    Ok(positions.len())
+}
+
+/// Where these songs are, each once: the last place, should one be there twice by now.
+fn positions_of(songs: &[Song], wanted: &[SongId]) -> Vec<usize> {
+    let mut wanted: HashSet<&SongId> = wanted.iter().collect();
+    let mut positions: Vec<usize> = (0..songs.len())
+        .rev()
+        .filter(|&i| wanted.remove(&songs[i].id))
+        .collect();
+    positions.reverse();
+    positions
 }
 
 /// Create a playlist, with songs if there are any.
@@ -148,7 +187,7 @@ pub async fn create_playlist(
     source: Option<SongSource>,
 ) -> Result<Playlist, String> {
     let songs = match source {
-        Some(source) => source.resolve(library.clone()).await?,
+        Some(source) => source.resolve_all(library.clone()).await?,
         None => Vec::new(),
     };
     let (ids, _) = new_songs(&[], &songs);
@@ -204,6 +243,14 @@ mod tests {
     }
 
     #[test]
+    fn undoing_finds_the_songs_where_they_are_now() {
+        let now = songs(&["new", "old", "x", "new", "newer"]);
+        let added = ["new".into(), "newer".into(), "removed since".into()];
+        assert_eq!(positions_of(&now, &added), [3, 4]);
+        assert_eq!(positions_of(&now, &[]), [0_usize; 0]);
+    }
+
+    #[test]
     fn an_artists_radio_starts_with_a_song_of_their_own() {
         let by = |name: &str| ArtistRef {
             id: Some(name.into()),
@@ -230,10 +277,10 @@ mod tests {
 
     #[test]
     fn summaries() {
-        let added = |added, already| Added {
+        let added = |added: usize, already| Added {
             playlist: "p".into(),
             name: "Road Trip".into(),
-            added,
+            added: (0..added).map(|i| i.to_string().into()).collect(),
             already,
         };
         assert_eq!(added(12, 0).summary(), "Added 12 songs to Road Trip");

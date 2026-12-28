@@ -12,6 +12,7 @@ use crate::app::{Message, PageMessage};
 use crate::format;
 use crate::icons::{Icon, icon};
 use crate::images;
+use crate::menu::Target;
 use crate::router::Page;
 use crate::screens::genres;
 use crate::screens::lidarr::{self, Ctx, Section};
@@ -245,6 +246,7 @@ pub fn view<'a>(
             images,
             image_key.as_ref(),
             portrait(images, image_key.clone(), widgets::PORTRAIT_SIZE),
+            Some(Target::Artist(artist.clone())),
         ),
         details.push(Space::new().height(8)).push(actions),
     ]

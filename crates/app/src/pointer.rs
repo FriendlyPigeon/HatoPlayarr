@@ -5,19 +5,24 @@
 //! press it reports the position *before* passing the press on, so the report arrives ahead of
 //! whatever the press opens (iced handles messages in the order they're published).
 //!
-//! It can also report every left release, as a fallback that ends a drag whose list went away.
+//! During a drag it also reports where the pointer is, for the label that follows it, and every left
+//! release, as a fallback that ends a drag whose list went away.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
+/// What a move and a left release publish during a drag.
+type OnDrag<Message> = Option<(fn(Point) -> Message, Message)>;
+
 /// Wrap `content`; every left or right press anywhere in it publishes `on_press(position)` first.
-/// With `on_release`, every left release publishes it too, after `content` has seen the release.
+/// With `drag`, so does every move, and every left release publishes the message in there, after
+/// `content` has seen the release.
 pub fn track<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
     on_press: fn(Point) -> Message,
-    on_release: Option<Message>,
+    drag: OnDrag<Message>,
 ) -> Element<'a, Message, Theme, Renderer>
 where
     Message: Clone + 'a,
@@ -27,14 +32,14 @@ where
     Element::new(Tracker {
         content: content.into(),
         on_press,
-        on_release,
+        drag,
     })
 }
 
 struct Tracker<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_press: fn(Point) -> Message,
-    on_release: Option<Message>,
+    drag: OnDrag<Message>,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -95,6 +100,12 @@ where
         {
             shell.publish((self.on_press)(position));
         }
+        if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
+            && let Some((on_move, _)) = &self.drag
+            && let Some(position) = cursor.land().position()
+        {
+            shell.publish(on_move(position));
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -106,7 +117,7 @@ where
             viewport,
         );
         if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event
-            && let Some(message) = &self.on_release
+            && let Some((_, message)) = &self.drag
         {
             shell.publish(message.clone());
         }

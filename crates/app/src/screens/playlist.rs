@@ -143,6 +143,12 @@ fn header<'a>(
     .align_y(Alignment::Center);
     if playlist.editable {
         actions = actions.push(widgets::icon_tip(
+            Icon::Edit,
+            20.0,
+            "Rename playlist",
+            Some(Message::Playlist(PlaylistMessage::Rename(playlist.clone()))),
+        ));
+        actions = actions.push(widgets::icon_tip(
             Icon::Delete,
             20.0,
             "Delete playlist",

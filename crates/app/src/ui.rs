@@ -15,6 +15,7 @@ use player::{
 };
 
 use crate::app::{Acquire, App, Message, PlaylistMessage, SEARCH_INPUT, Toast};
+use crate::drag;
 use crate::format;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey};
@@ -42,6 +43,8 @@ const QUEUE_ROW_HEIGHT: f32 = 56.0;
 const QUEUE_INSET: f32 = 8.0;
 /// The queue list's scrollable, for auto-scrolling during a drag.
 pub const QUEUE_SCROLL: &str = "queue";
+/// The same, for the playlists in the sidebar.
+pub const PLAYLISTS_SCROLL: &str = "playlists";
 
 pub fn sidebar(app: &App) -> Element<'_, Message> {
     let history = row![
@@ -110,10 +113,11 @@ fn sidebar_pages(app: &App, height: f32) -> Element<'_, Message> {
     let pages = column(pages).spacing(NAV_SPACING);
     let playlists = sidebar_playlists(app);
     let list = |content| {
-        scrollable(content)
+        let list = scrollable(content)
+            .id(PLAYLISTS_SCROLL)
             .height(Fill)
-            .style(theme::scrollbar)
-            .into()
+            .style(theme::scrollbar);
+        drag::edges(list, carries_songs(app))
     };
     if spare >= PLAYLISTS_MIN_HEIGHT {
         column![pages, list(playlists)].spacing(NAV_SPACING).into()
@@ -165,15 +169,28 @@ fn downloads_badge(app: &App) -> Option<Element<'static, Message>> {
     )
 }
 
-/// The playlists by name, for under "Playlists".
+/// Whether something is being dragged that can go in a playlist.
+fn carries_songs(app: &App) -> bool {
+    app.drag.as_ref().is_some_and(|drag| drag.songs.is_some())
+}
+
+/// The playlists by name, for under "Playlists". Songs, albums and artists can be dropped on the
+/// ones the user can change; the others are dimmed meanwhile.
 fn sidebar_playlists(app: &App) -> Element<'_, Message> {
     let current = app.router.current_route();
+    let dropping = carries_songs(app);
     let mut names = column![].spacing(2);
     for playlist in app.playlists.iter().flatten() {
         let route = Route::Playlist(playlist.id.clone());
         let selected = current == Some(&route);
-        names = names.push(widgets::with_menu(
-            button(widgets::line(&playlist.name, 13.0))
+        let takes = playlist.editable;
+        let name = if dropping && !takes {
+            widgets::faint_line(&playlist.name, 13.0)
+        } else {
+            widgets::line(&playlist.name, 13.0)
+        };
+        let entry = widgets::with_menu(
+            button(name)
                 .width(Fill)
                 // Indented to line up with the nav labels, past their icons.
                 .padding(iced::Padding {
@@ -183,8 +200,14 @@ fn sidebar_playlists(app: &App) -> Element<'_, Message> {
                     left: 44.0,
                 })
                 .style(theme::nav(selected))
-                .on_press(Message::Navigate(route)),
+                // Nothing to light up for where it can't go.
+                .on_press_maybe((!dropping || takes).then_some(Message::Navigate(route))),
             Target::Playlist(playlist.clone()),
+        );
+        names = names.push(drag::playlist(
+            entry,
+            playlist.id.clone(),
+            dropping && takes,
         ));
     }
     names.into()
@@ -288,7 +311,7 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
             ]
             .spacing(12)
             .align_y(Alignment::Center);
-            widgets::with_menu(row, Target::QueueItem(item.uid))
+            widgets::item(row, Target::QueueItem(item.uid))
         }
         _ => Space::new().into(),
     };
@@ -626,7 +649,7 @@ fn queue_list(app: &App) -> Element<'_, Message> {
     let dragging = app
         .drag
         .as_ref()
-        .is_some_and(|drag| drag.list == ListId::Queue);
+        .is_some_and(|drag| drag.is_in(ListId::Queue));
     responsive(move |size: Size| {
         let count = queue.len();
         let scroll =
@@ -932,12 +955,20 @@ pub fn toasts(app: &App) -> Element<'_, Message> {
 
 fn toast_view(toast: &Toast) -> Element<'_, Message> {
     container(
-        row![
-            text(&toast.text).size(14).width(Fill),
-            icon_button(Icon::Close, 14.0, Some(Message::DismissToast(toast.id))),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        row![text(&toast.text).size(14).width(Fill)]
+            .push(toast.action.as_ref().map(|(label, _)| {
+                button(text(*label).size(14).font(widgets::bold()))
+                    .padding([2, 6])
+                    .style(theme::accent_link)
+                    .on_press(Message::ToastAction(toast.id))
+            }))
+            .push(icon_button(
+                Icon::Close,
+                14.0,
+                Some(Message::DismissToast(toast.id)),
+            ))
+            .spacing(8)
+            .align_y(Alignment::Center),
     )
     .padding([8, 8])
     .padding(iced::Padding {

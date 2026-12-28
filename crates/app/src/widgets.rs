@@ -11,6 +11,7 @@ use iced::{Alignment, Color, Element, Fill, Length, Size, mouse};
 use music_core::{Album, ArtistId, ArtistRef, LibraryItemId};
 
 use crate::app::{Message, PageMessage, Placement};
+use crate::drag;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
@@ -50,18 +51,23 @@ pub fn faded_cover<'a>(
 /// The artist photo on artist pages.
 pub const PORTRAIT_SIZE: f32 = 200.0;
 
-/// A picture that opens enlarged when clicked, once it has loaded.
+/// A picture that opens enlarged when clicked, once it has loaded. If it stands for something in
+/// the library, that can be dragged by it.
 pub fn enlargeable<'a>(
     images: &Images,
     key: Option<&ImageKey>,
     picture: Element<'a, Message>,
+    target: Option<Target>,
 ) -> Element<'a, Message> {
-    match key.filter(|key| images.get(key).is_some()) {
-        Some(key) => mouse_area(picture)
-            .interaction(mouse::Interaction::ZoomIn)
-            .on_press(Message::ViewImage(key.clone()))
-            .into(),
-        None => picture,
+    let enlarge = key
+        .filter(|key| images.get(key).is_some())
+        .map(|key| Message::ViewImage(key.clone()));
+    let zoom = |picture| mouse_area(picture).interaction(mouse::Interaction::ZoomIn);
+    match (enlarge, target) {
+        (Some(enlarge), Some(target)) => drag::clickable(zoom(picture), target, enlarge),
+        (Some(enlarge), None) => zoom(picture).on_press(enlarge).into(),
+        (None, Some(target)) => drag::handle(picture, target),
+        (None, None) => picture,
     }
 }
 
@@ -211,7 +217,7 @@ pub fn album_card<'a>(
     .style(theme::flat(false))
     .on_press(Message::Navigate(Route::Album(album.id.clone())))
     .into();
-    with_menu(card, Target::Album(album.clone()))
+    item(card, Target::Album(album.clone()))
 }
 
 /// A playlist in a grid: its cover (the server's mosaic), name, size, and owner if not yours.
@@ -765,7 +771,7 @@ pub fn artist_card<'a>(
     .style(theme::flat(false))
     .on_press(Message::Navigate(Route::Artist(artist.id.clone())))
     .into();
-    with_menu(card, Target::Artist(artist.clone()))
+    item(card, Target::Artist(artist.clone()))
 }
 
 /// Fixed-size cards that wrap onto new lines (artist page sections, search results).
@@ -871,7 +877,7 @@ pub fn song_row<'a>(
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    with_menu(entry, Target::PageSong { page, index })
+    item(entry, Target::PageSong { page, index })
 }
 
 /// Right-clicking `content` opens the menu for `target`.
@@ -882,6 +888,11 @@ pub fn with_menu<'a>(
     mouse_area(content)
         .on_right_press(Message::OpenMenu(target))
         .into()
+}
+
+/// A song, album or artist from the library: it has a menu, and can be dragged into a playlist.
+pub fn item<'a>(content: impl Into<Element<'a, Message>>, target: Target) -> Element<'a, Message> {
+    drag::handle(with_menu(content, target.clone()), target)
 }
 
 /// A windowed list of fixed-height rows inside the page's main scrollable.

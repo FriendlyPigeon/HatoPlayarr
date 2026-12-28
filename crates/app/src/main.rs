@@ -7,6 +7,7 @@ mod app;
 mod artist_settings;
 mod dialog;
 mod downloads;
+mod drag;
 mod format;
 mod icons;
 mod images;

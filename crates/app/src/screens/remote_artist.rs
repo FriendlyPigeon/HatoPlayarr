@@ -183,6 +183,7 @@ fn header<'a>(
             ctx.images,
             image_key.as_ref(),
             portrait(ctx.images, image_key.clone(), widgets::PORTRAIT_SIZE),
+            None,
         ),
         details,
     ]

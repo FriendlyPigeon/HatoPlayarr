@@ -22,7 +22,7 @@ use crate::types::{
     ScanStatus, SearchResult3, SongList, Starred2, WirePlaylist,
 };
 
-/// Songs per `updatePlaylist` call. Each adds ~35 bytes to the URL; 100 stays well under the 8 KiB
+/// Songs per `updatePlaylist` call. Each one to add takes ~35 bytes to the URL; 100 stays well under the 8 KiB
 /// many proxies allow.
 const PLAYLIST_BATCH: usize = 100;
 
@@ -464,7 +464,9 @@ impl LibraryProvider for NavidromeProvider {
                 let mut albums = self.subsonic_artist(artist).await?.album;
                 albums.shuffle(&mut rand::rng());
                 let mut pool = Vec::new();
-                for album in albums.into_iter().take(4) {
+                // Enough albums of a usual length, and a few for variety.
+                let enough = limit.div_ceil(12).max(4) as usize;
+                for album in albums.into_iter().take(enough) {
                     pool.extend(self.album(&AlbumId(album.id)).await?.songs);
                 }
                 pool.shuffle(&mut rand::rng());
@@ -575,16 +577,16 @@ impl LibraryProvider for NavidromeProvider {
     }
 
     async fn remove_from_playlist(&self, id: &PlaylistId, positions: &[usize]) -> Result<()> {
-        if positions.is_empty() {
-            return Ok(());
+        // From the end, so the positions in the next batch still hold.
+        let mut positions = positions.to_vec();
+        positions.sort_unstable_by(|a, b| b.cmp(a));
+        positions.dedup();
+        for batch in positions.chunks(PLAYLIST_BATCH) {
+            let mut params: Params = vec![("playlistId", id.to_string())];
+            params.extend(batch.iter().map(|i| ("songIndexToRemove", i.to_string())));
+            self.subsonic.call("updatePlaylist", &params).await?;
         }
-        let mut params: Params = vec![("playlistId", id.to_string())];
-        params.extend(
-            positions
-                .iter()
-                .map(|i| ("songIndexToRemove", i.to_string())),
-        );
-        self.subsonic.call("updatePlaylist", &params).await
+        Ok(())
     }
 
     async fn move_in_playlist(&self, id: &PlaylistId, from: usize, to: usize) -> Result<()> {
@@ -594,6 +596,11 @@ impl LibraryProvider for NavidromeProvider {
         self.native
             .put_json(&format!("playlist/{id}/tracks/{}", from + 1), &body)
             .await
+    }
+
+    async fn rename_playlist(&self, id: &PlaylistId, name: &str) -> Result<()> {
+        let params = [("playlistId", id.to_string()), ("name", name.to_owned())];
+        self.subsonic.call("updatePlaylist", &params).await
     }
 
     async fn delete_playlist(&self, id: &PlaylistId) -> Result<()> {

@@ -123,6 +123,7 @@ pub fn view<'a>(
                 .cover_art
                 .as_ref()
                 .map(|id| ImageKey::cover(id, images::LARGE)),
+            target: Some(Target::Album(album.clone())),
             artists: artist_links(credits(&album.artists, None), 15.0, Ink::Bright).into(),
             facts,
             genres: &album.genres,
@@ -156,6 +157,8 @@ pub struct Header<'a> {
     pub place: Option<widgets::Place>,
     pub title: &'a str,
     pub cover: Option<ImageKey>,
+    /// What dragging the cover carries.
+    pub target: Option<Target>,
     pub artists: Element<'a, Message>,
     pub facts: Vec<String>,
     /// From the library, so there's a page for each.
@@ -194,6 +197,7 @@ pub fn header<'a>(images: &'a Images, header: Header<'a>) -> Element<'a, Message
         images,
         header.cover.as_ref(),
         cover(images, header.cover.clone(), COVER_SIZE),
+        header.target,
     );
     row![picture, about]
         .spacing(28)
@@ -305,7 +309,7 @@ pub fn track_row<'a>(
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    widgets::with_menu(entry, Target::PageSong { page, index })
+    widgets::item(entry, Target::PageSong { page, index })
 }
 
 #[cfg(test)]

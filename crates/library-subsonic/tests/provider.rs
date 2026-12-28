@@ -513,6 +513,67 @@ async fn removal_sends_positions() {
 }
 
 #[tokio::test]
+async fn large_removals_go_in_batches_from_the_end() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/updatePlaylist"))
+        .respond_with(subsonic_ok("", serde_json::Value::Null))
+        .mount(&server)
+        .await;
+
+    let positions: Vec<usize> = (10..160).collect();
+    provider(&server)
+        .remove_from_playlist(&"p1".into(), &positions)
+        .await
+        .unwrap();
+
+    let batches: Vec<Vec<usize>> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            r.url
+                .query_pairs()
+                .filter(|(key, _)| key == "songIndexToRemove")
+                .map(|(_, value)| value.parse().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0], (60..160).rev().collect::<Vec<_>>());
+    assert_eq!(batches[1], (10..60).rev().collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn renaming_sends_only_the_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rest/updatePlaylist"))
+        .and(query_param("playlistId", "p1"))
+        .and(query_param("name", "Road Trip & more"))
+        .respond_with(subsonic_ok("", serde_json::Value::Null))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    provider(&server)
+        .rename_playlist(&"p1".into(), "Road Trip & more")
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    let sent: Vec<String> = requests[0]
+        .url
+        .query_pairs()
+        .map(|(key, _)| key.into_owned())
+        .collect();
+    for other in ["comment", "public", "songIdToAdd", "songIndexToRemove"] {
+        assert!(!sent.iter().any(|key| key == other), "{sent:?}");
+    }
+}
+
+#[tokio::test]
 async fn moves_use_navidromes_one_based_positions() {
     let server = MockServer::start().await;
     mount_login(&server).await;

@@ -6,32 +6,28 @@
 //! zone draws the dimmed row and the drop line itself.
 //!
 //! The press lives in the zone's widget state rather than the app's, so a press, drag and release
-//! that arrive in one batch of events still pair up. The app hears when a drag starts, where the
-//! pointer is (for the label that follows it and for auto-scrolling), and where it was dropped.
+//! that arrive in one batch of events still pair up. The app hears when a drag starts, how fast to
+//! auto-scroll, and where it was dropped. See [`crate::drag`] for dropping it outside the list.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
-use iced::widget::{container, pin, responsive};
 use iced::{
     Border, Color, Element, Length, Point, Rectangle, Renderer, Shadow, Size, Theme, Vector,
 };
 use music_core::SongId;
 
 use crate::app::Message;
+use crate::drag::THRESHOLD;
 use crate::router::PageId;
-use crate::{theme, widgets};
+use crate::theme;
 
-/// How far the pointer moves with the button held before a press becomes a drag, so clicks
-/// still play songs.
-const THRESHOLD: f32 = 5.0;
 /// Bands at the top and bottom of a list that scroll it while dragging.
 const EDGE: f32 = 48.0;
 /// Auto-scroll speed with the pointer at the very edge, in pixels per frame.
 const MAX_SPEED: f32 = 16.0;
 /// Presses this close to a list's right edge are on its scrollbar, not a row.
 const SCROLLBAR: f32 = 14.0;
-const LABEL_WIDTH: f32 = 260.0;
 
 /// Which list a drag belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,19 +43,6 @@ pub enum Key {
     Song(SongId),
 }
 
-/// A drag the app accepted.
-#[derive(Debug, Clone)]
-pub struct Drag {
-    pub list: ListId,
-    pub key: Key,
-    /// The song's title, shown next to the pointer.
-    pub label: String,
-    /// The pointer, in window coordinates.
-    pub at: Point,
-    /// Auto-scroll speed in pixels per frame (negative is up).
-    pub speed: f32,
-}
-
 #[derive(Debug, Clone)]
 pub enum Event {
     /// A press on row `index` moved far enough to become a drag.
@@ -68,8 +51,8 @@ pub enum Event {
         index: usize,
         at: Point,
     },
-    /// The pointer moved during a drag.
-    Move { at: Point, speed: f32 },
+    /// The pointer moved during a drag: how fast to scroll the list.
+    Edge { speed: f32 },
     /// The button was let go: `slot` is the gap under the pointer, or `None` outside the list.
     Drop {
         list: ListId,
@@ -175,23 +158,6 @@ pub fn zone<'a>(
         options,
         geometry,
     })
-}
-
-/// The song title that follows the pointer during a drag (a layer over the whole window).
-pub fn label(drag: &Drag) -> Element<'_, Message> {
-    let at = drag.at;
-    responsive(move |size: Size| {
-        let x = (at.x + 16.0).min(size.width - LABEL_WIDTH - 8.0).max(0.0);
-        let y = (at.y + 12.0).min(size.height - 40.0).max(0.0);
-        pin(container(widgets::line(&drag.label, 13.0))
-            .padding([6, 10])
-            .max_width(LABEL_WIDTH)
-            .style(theme::menu))
-        .x(x)
-        .y(y)
-        .into()
-    })
-    .into()
 }
 
 struct Zone<'a> {
@@ -308,7 +274,7 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
                         } else {
                             0.0
                         };
-                        self.publish(shell, Event::Move { at, speed });
+                        self.publish(shell, Event::Edge { speed });
                     }
                 }
             }

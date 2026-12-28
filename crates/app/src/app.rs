@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use audio_engine::{MpvMeter, PlaybackEngine};
 use discovery::{HistoryCursor, ImportWatcher, LibraryArtists};
 use iced::widget::image::Handle;
-use iced::widget::operation::{focus, scroll_by, scroll_to};
+use iced::widget::operation::{focus, scroll_by, scroll_to, select_all};
 use iced::widget::scrollable::{AbsoluteOffset, Viewport};
 use iced::widget::{Stack, column, container, row, stack};
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme, event, keyboard, mouse, window};
@@ -30,6 +30,7 @@ use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use crate::artist_settings::{self, Step, Window, Working};
 use crate::dialog::{self, Dialog};
 use crate::downloads::{self, Downloads};
+use crate::drag::{self, Drag};
 use crate::icons::Icon;
 use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
@@ -42,7 +43,7 @@ use crate::player_bridge;
 use crate::pointer;
 use crate::presence;
 use crate::releases;
-use crate::reorder::{self, Drag, Key, ListId};
+use crate::reorder::{self, Key, ListId};
 use crate::router::{PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Ctx, RemoteData, Section, album_actions, artist_route};
@@ -64,6 +65,8 @@ use crate::waiting::{self, Waiting};
 use crate::widgets::{self, MAIN_SCROLL};
 
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
+/// For a message with a button.
+const TOAST_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// How often new loudness measurements are saved: a big file, and cheap to lose a few of.
 const SAVE_LEVELS_INTERVAL: Duration = Duration::from_secs(30);
@@ -160,7 +163,11 @@ pub enum Message {
     PointerAt(Point),
     /// A drag in the queue or a playlist.
     Reorder(reorder::Event),
-    /// Auto-scroll the list being dragged in by one frame's worth.
+    /// Something being dragged into a playlist.
+    Drag(drag::Event),
+    /// The pointer moved during a drag.
+    DragMoved(Point),
+    /// Auto-scroll what's under the drag by one frame's worth.
     DragFrame,
     /// The left button was let go anywhere (ends a drag whose list went away).
     DragReleased,
@@ -208,7 +215,11 @@ pub enum Message {
     Presence(presence::Event),
     QueueScrolled(Viewport),
     DismissToast(u64),
+    /// The button in a message was clicked.
+    ToastAction(u64),
     Keyboard(keyboard::Event),
+    /// Escape was pressed in a text field, which keeps the key to itself.
+    LeftField,
     SaveTick,
     Saved(Result<(), String>),
     CloseRequested(window::Id),
@@ -289,7 +300,20 @@ pub enum PlaylistMessage {
         /// Open its page (an empty playlist, made from the Playlists page).
         open: bool,
     },
-    Added(Result<Added, String>),
+    Added {
+        result: Result<Added, String>,
+        /// Picked in the dialog, not dropped in the sidebar.
+        dialog: bool,
+    },
+    /// Take songs out again that were just added.
+    Undo(Added),
+    /// Open "Rename playlist".
+    Rename(Playlist),
+    Renamed {
+        id: PlaylistId,
+        name: String,
+        result: Result<(), String>,
+    },
     Deleted(Playlist, Result<(), String>),
     Removed(PlaylistId, Result<usize, String>),
     /// A dragged song was saved at its new place (or not).
@@ -343,6 +367,8 @@ pub struct Toast {
     pub id: u64,
     pub text: String,
     pub error: bool,
+    /// A button in it, and what that does.
+    pub action: Option<(&'static str, Message)>,
 }
 
 pub struct App {
@@ -419,8 +445,11 @@ pub struct App {
     /// Where the last press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
-    /// A song being dragged to a new place in the queue or a playlist.
+    /// What's being dragged into a playlist, or to a new place in its list.
     pub drag: Option<Drag>,
+    /// Held while adding songs to a playlist or taking them out again. One after the other, so
+    /// each sees what's there already.
+    changing_playlist: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl App {
@@ -507,6 +536,7 @@ impl App {
             pointer: Point::ORIGIN,
             menu: None,
             drag: None,
+            changing_playlist: Arc::default(),
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
         app.profiles = services::artist_profiles(app.settings.discovery.listenbrainz);
@@ -554,13 +584,17 @@ impl App {
         let mut subscriptions = vec![
             keyboard::listen().map(Message::Keyboard),
             // Side buttons go back/forward like in a browser, wherever the pointer is.
-            event::listen_with(|event, _status, _window| match event {
+            event::listen_with(|event, status, _window| match event {
                 iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
                     Some(Message::Back)
                 }
                 iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
                     Some(Message::Forward)
                 }
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) if status == event::Status::Captured => Some(Message::LeftField),
                 _ => None,
             }),
             window::close_requests().map(Message::CloseRequested),
@@ -581,7 +615,7 @@ impl App {
             subscriptions
                 .push(window::frames().map(|at| Message::Lyrics(lyrics::Event::Frame(at))));
         }
-        if self.drag.as_ref().is_some_and(|drag| drag.speed != 0.0) {
+        if self.drag.as_ref().is_some_and(Drag::scrolls) {
             subscriptions.push(window::frames().map(|_| Message::DragFrame));
         }
         if self.lidarr.is_some() {
@@ -629,6 +663,8 @@ impl App {
         match message {
             Message::PointerAt(point) => {
                 self.pointer = point;
+                // Whatever was dragged was let go without this window hearing of it.
+                self.drag = None;
                 Task::none()
             }
             Message::OpenMenu(target) => {
@@ -648,22 +684,25 @@ impl App {
                 Task::none()
             }
             Message::Reorder(event) => self.reorder_event(event),
-            Message::DragFrame => match &self.drag {
-                Some(drag) if drag.speed != 0.0 => {
-                    let list = match drag.list {
-                        ListId::Queue => ui::QUEUE_SCROLL,
-                        ListId::Page(_) => MAIN_SCROLL,
-                    };
-                    scroll_by(
-                        list,
-                        AbsoluteOffset {
-                            x: 0.0,
-                            y: drag.speed,
-                        },
-                    )
+            Message::Drag(event) => self.drag_event(event),
+            Message::DragMoved(at) => {
+                if let Some(drag) = &mut self.drag {
+                    drag.at = at;
                 }
-                _ => Task::none(),
-            },
+                Task::none()
+            }
+            Message::DragFrame => {
+                let Some(drag) = &self.drag else {
+                    return Task::none();
+                };
+                let by = |list, y| scroll_by(list, AbsoluteOffset { x: 0.0, y });
+                let list = match &drag.place {
+                    Some((ListId::Queue, _)) => by(ui::QUEUE_SCROLL, drag.speed),
+                    Some((ListId::Page(_), _)) => by(MAIN_SCROLL, drag.speed),
+                    None => Task::none(),
+                };
+                Task::batch([list, by(ui::PLAYLISTS_SCROLL, drag.playlists_speed)])
+            }
             Message::DragReleased => {
                 self.drag = None;
                 Task::none()
@@ -1006,11 +1045,27 @@ impl App {
                 self.queue_scroll = viewport.absolute_offset().y;
                 Task::none()
             }
+            Message::ToastAction(id) => {
+                let Some(at) = self.toasts.iter().position(|toast| toast.id == id) else {
+                    return Task::none();
+                };
+                match self.toasts.remove(at).action {
+                    Some((_, message)) => self.update(message),
+                    None => Task::none(),
+                }
+            }
             Message::DismissToast(id) => {
                 self.toasts.retain(|toast| toast.id != id);
                 Task::none()
             }
             Message::Keyboard(event) => self.keyboard(event),
+            Message::LeftField => {
+                // Its window should go at once, not only on a second press.
+                if self.dialog.as_ref().is_some_and(Dialog::has_field) {
+                    self.dialog = None;
+                }
+                Task::none()
+            }
             Message::SaveTick => {
                 let volume = if self.volume_dirty {
                     self.save_settings()
@@ -1175,13 +1230,15 @@ impl App {
             layers.push(viewer::view(open, &self.images));
         }
         if let Some(drag) = &self.drag {
-            layers.push(reorder::label(drag));
+            layers.push(drag::label(drag));
         }
         layers.push(ui::toasts(self));
         pointer::track(
             Stack::with_children(layers),
             Message::PointerAt,
-            self.drag.is_some().then_some(Message::DragReleased),
+            self.drag
+                .is_some()
+                .then_some((Message::DragMoved, Message::DragReleased)),
         )
     }
 
@@ -3733,11 +3790,17 @@ impl App {
                     )),
                 );
                 if playlist.editable {
-                    menu.group().danger(
-                        Icon::Delete,
-                        "Delete playlist…",
-                        Message::Playlist(PlaylistMessage::ConfirmDelete(playlist.clone())),
-                    );
+                    menu.group()
+                        .item(
+                            Icon::Edit,
+                            "Rename…",
+                            Message::Playlist(PlaylistMessage::Rename(playlist.clone())),
+                        )
+                        .danger(
+                            Icon::Delete,
+                            "Delete playlist…",
+                            Message::Playlist(PlaylistMessage::ConfirmDelete(playlist.clone())),
+                        );
                 }
             }
             Target::RemoteAlbum(album) => match self.snapshot.queue.waiting_album(&album.mbid) {
@@ -3864,36 +3927,99 @@ impl App {
         menu.group().favorite(item, starred);
     }
 
-    // --- Drag to reorder ---
+    // --- Dragging ---
+
+    fn drag_event(&mut self, event: drag::Event) -> Task<Message> {
+        match event {
+            drag::Event::Start(target) => {
+                // In a list that can be reordered, the list has started it already.
+                if self.drag.is_none()
+                    && !self.now_playing.open
+                    && let Some((label, songs)) = self.carried(&target)
+                {
+                    self.menu = None;
+                    self.drag = Some(Drag {
+                        label,
+                        songs: Some(songs),
+                        place: None,
+                        at: self.pointer,
+                        speed: 0.0,
+                        playlists_speed: 0.0,
+                    });
+                }
+                Task::none()
+            }
+            drag::Event::Playlists { speed } => {
+                if let Some(drag) = &mut self.drag {
+                    drag.playlists_speed = speed;
+                }
+                Task::none()
+            }
+            drag::Event::Drop(playlist) => {
+                let Some(songs) = self.drag.take().and_then(|drag| drag.songs) else {
+                    return Task::none();
+                };
+                let takes = self
+                    .playlists
+                    .iter()
+                    .flatten()
+                    .any(|p| p.id == playlist && p.editable);
+                if takes {
+                    self.add_to_playlist(playlist, songs, false)
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    /// The name and songs of something in the library that can go in a playlist.
+    fn carried(&self, target: &Target) -> Option<(String, SongSource)> {
+        let song = |song: &Song| (song.title.clone(), SongSource::Songs(vec![song.clone()]));
+        match target {
+            Target::PageSong { page, index } => {
+                let screen = &self.router.page(*page)?.screen;
+                page_song_list(screen).get(*index).map(song)
+            }
+            Target::QueueItem(uid) => {
+                let queue = &self.snapshot.queue;
+                queue.get(queue.position_of(*uid)?)?.song().map(song)
+            }
+            Target::Album(album) => Some((album.name.clone(), SongSource::Album(album.id.clone()))),
+            Target::Artist(artist) => {
+                Some((artist.name.clone(), SongSource::Artist(artist.id.clone())))
+            }
+            Target::Playlist(_) | Target::RemoteAlbum(_) | Target::SleepTimer => None,
+        }
+    }
 
     fn reorder_event(&mut self, event: reorder::Event) -> Task<Message> {
         match event {
             reorder::Event::Start { list, index, at } => {
                 self.menu = None;
-                self.drag = self.draggable(list, index).map(|(key, label)| Drag {
-                    list,
-                    key,
+                self.drag = self.draggable(list, index).map(|(key, label, songs)| Drag {
                     label,
+                    songs,
+                    place: Some((list, key)),
                     at,
                     speed: 0.0,
+                    playlists_speed: 0.0,
                 });
                 Task::none()
             }
-            reorder::Event::Move { at, speed } => {
+            reorder::Event::Edge { speed } => {
                 if let Some(drag) = &mut self.drag {
-                    drag.at = at;
                     drag.speed = speed;
                 }
                 Task::none()
             }
             reorder::Event::Drop { list, from, slot } => {
-                let Some(drag) = self.drag.take().filter(|drag| drag.list == list) else {
+                let place = self.drag.take().and_then(|drag| drag.place);
+                let (Some((_, key)), Some(slot)) = (place.filter(|(from, _)| *from == list), slot)
+                else {
                     return Task::none();
                 };
-                let Some(slot) = slot else {
-                    return Task::none();
-                };
-                match drag.key {
+                match key {
                     Key::Queue(uid) => {
                         // Songs may have come and gone during the drag; go by where it is now.
                         let to = self
@@ -3915,18 +4041,23 @@ impl App {
         }
     }
 
-    /// What a drag starting on row `index` of `list` moves, if that row can move now.
-    fn draggable(&self, list: ListId, index: usize) -> Option<(Key, String)> {
+    /// What a drag starting on row `index` of `list` moves, its name, and what it would add to a
+    /// playlist. Nothing if that row can't move now.
+    fn draggable(&self, list: ListId, index: usize) -> Option<(Key, String, Option<SongSource>)> {
+        let source = |song: &Song| Some(SongSource::Songs(vec![song.clone()]));
         match list {
             ListId::Queue => {
                 let queue = &self.snapshot.queue;
                 let item = queue.get(index)?;
-                let label = match (item.song(), item.waiting()) {
-                    (Some(song), _) => song.title.clone(),
+                let (label, songs) = match (item.song(), item.waiting()) {
+                    (Some(song), _) => (song.title.clone(), source(song)),
                     // An album that isn't here yet moves as a whole.
-                    (None, track) => queue.waiting_album(&track?.album)?.title.clone(),
+                    (None, track) => {
+                        let album = queue.waiting_album(&track?.album)?;
+                        (album.title.clone(), None)
+                    }
                 };
-                Some((Key::Queue(item.uid), label))
+                Some((Key::Queue(item.uid), label, songs))
             }
             ListId::Page(page) => {
                 let Screen::Playlist(state) = &self.router.page(page)?.screen else {
@@ -3936,7 +4067,7 @@ impl App {
                     .enabled
                     .then(|| state.songs().get(index))
                     .flatten()
-                    .map(|song| (Key::Song(song.id.clone()), song.title.clone()))
+                    .map(|song| (Key::Song(song.id.clone()), song.title.clone(), source(song)))
             }
         }
     }
@@ -3956,7 +4087,7 @@ impl App {
         (editable && supported).then(|| reorder::Options {
             list,
             enabled: !state.moving,
-            dragging: self.drag.as_ref().is_some_and(|drag| drag.list == list),
+            dragging: self.drag.as_ref().is_some_and(|drag| drag.is_in(list)),
         })
     }
 
@@ -4094,13 +4225,57 @@ impl App {
                 }
                 Err(error) => self.dialog_failed(format!("Couldn't create the playlist: {error}")),
             },
-            PlaylistMessage::Added(result) => match result {
+            PlaylistMessage::Added { result, dialog } => match result {
                 Ok(added) => {
-                    self.dialog = None;
-                    let toast = self.toast(added.summary(), false);
-                    Task::batch([toast, self.playlist_changed(&added.playlist)])
+                    if dialog {
+                        self.dialog = None;
+                    }
+                    let changed = self.playlist_changed(&added.playlist);
+                    let undo = (!added.added.is_empty()).then(|| {
+                        let undo = Message::Playlist(PlaylistMessage::Undo(added.clone()));
+                        ("Undo", undo)
+                    });
+                    Task::batch([self.push_toast(added.summary(), false, undo), changed])
                 }
-                Err(error) => self.dialog_failed(format!("Couldn't add to the playlist: {error}")),
+                Err(error) => {
+                    let error = format!("Couldn't add to the playlist: {error}");
+                    if dialog {
+                        self.dialog_failed(error)
+                    } else {
+                        self.toast(error, true)
+                    }
+                }
+            },
+            PlaylistMessage::Undo(added) => {
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                let turn = self.changing_playlist.clone();
+                let id = added.playlist.clone();
+                Task::perform(
+                    async move {
+                        let _turn = turn.lock().await;
+                        source::undo_add(library, added).await
+                    },
+                    move |result| Message::Playlist(PlaylistMessage::Removed(id.clone(), result)),
+                )
+            }
+            PlaylistMessage::Rename(playlist) => {
+                self.dialog = Some(Dialog::Rename {
+                    name: playlist.name.clone(),
+                    playlist,
+                    busy: false,
+                });
+                focus(dialog::NAME_INPUT).chain(select_all(dialog::NAME_INPUT))
+            }
+            PlaylistMessage::Renamed { id, name, result } => match result {
+                Ok(()) => {
+                    self.dialog = None;
+                    self.show_new_name(&id, &name);
+                    let toast = self.toast(format!("Renamed to {name}"), false);
+                    Task::batch([toast, self.playlist_changed(&id)])
+                }
+                Err(error) => self.dialog_failed(format!("Couldn't rename the playlist: {error}")),
             },
             PlaylistMessage::Deleted(playlist, result) => match result {
                 Ok(()) => {
@@ -4149,6 +4324,44 @@ impl App {
                         Task::batch([toast, self.playlist_changed(&playlist)])
                     }
                 }
+            }
+        }
+    }
+
+    /// Add songs to a playlist, picked in the dialog or dropped in the sidebar.
+    fn add_to_playlist(
+        &mut self,
+        playlist: PlaylistId,
+        songs: SongSource,
+        dialog: bool,
+    ) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        let turn = self.changing_playlist.clone();
+        Task::perform(
+            async move {
+                let _turn = turn.lock().await;
+                source::add_to_playlist(library, playlist, songs).await
+            },
+            move |result| Message::Playlist(PlaylistMessage::Added { result, dialog }),
+        )
+    }
+
+    /// Use a playlist's new name everywhere right away, before the server's list is back.
+    fn show_new_name(&mut self, id: &PlaylistId, name: &str) {
+        if let Some(playlists) = &mut self.playlists {
+            for playlist in playlists.iter_mut().filter(|p| &p.id == id) {
+                playlist.name = name.to_owned();
+            }
+            playlists.sort_by_cached_key(|p| p.name.to_lowercase());
+        }
+        for page in self.router.pages_mut() {
+            if let Screen::Playlist(state) = &mut page.screen
+                && &state.id == id
+                && let Some(detail) = &mut state.detail
+            {
+                detail.playlist.name = name.to_owned();
             }
         }
     }
@@ -4205,7 +4418,9 @@ impl App {
                 Task::none()
             }
             dialog::Event::Name(value) => {
-                if let Dialog::AddToPlaylist { name, .. } | Dialog::NewPlaylist { name, .. } = open
+                if let Dialog::AddToPlaylist { name, .. }
+                | Dialog::NewPlaylist { name, .. }
+                | Dialog::Rename { name, .. } = open
                 {
                     *name = value;
                 }
@@ -4239,25 +4454,48 @@ impl App {
                 )
             }
             dialog::Event::Pick(playlist) => {
-                let (Some(library), Dialog::AddToPlaylist { source, busy, .. }) =
-                    (library, &mut *open)
-                else {
+                let Dialog::AddToPlaylist { source, busy, .. } = open else {
                     return Task::none();
                 };
                 if *busy {
                     return Task::none();
                 }
                 *busy = true;
-                Task::perform(
-                    source::add_to_playlist(library, playlist, source.clone()),
-                    |result| Message::Playlist(PlaylistMessage::Added(result)),
-                )
+                let songs = source.clone();
+                self.add_to_playlist(playlist, songs, true)
             }
             dialog::Event::Confirm => {
                 let (library, playlist) = match (library, &mut *open) {
                     (Some(library), Dialog::Delete { playlist, busy }) if !*busy => {
                         *busy = true;
                         (library, playlist.clone())
+                    }
+                    (
+                        Some(library),
+                        Dialog::Rename {
+                            playlist,
+                            name,
+                            busy,
+                        },
+                    ) if !*busy => {
+                        let (id, name) = (playlist.id.clone(), name.trim().to_owned());
+                        if name.is_empty() {
+                            return Task::none();
+                        }
+                        if name == playlist.name {
+                            self.dialog = None;
+                            return Task::none();
+                        }
+                        *busy = true;
+                        return Task::perform(
+                            async move {
+                                let result = library.rename_playlist(&id, &name).await;
+                                (id, name, result.map_err(|e| describe(&e)))
+                            },
+                            |(id, name, result)| {
+                                Message::Playlist(PlaylistMessage::Renamed { id, name, result })
+                            },
+                        );
                     }
                     (_, Dialog::Download { item, action, busy }) if !*busy => {
                         *busy = true;
@@ -4623,17 +4861,36 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>, error: bool) -> Task<Message> {
-        let text = text.into();
+        self.push_toast(text.into(), error, None)
+    }
+
+    /// A [`Self::toast`], with a button if there's an `action`.
+    fn push_toast(
+        &mut self,
+        text: String,
+        error: bool,
+        action: Option<(&'static str, Message)>,
+    ) -> Task<Message> {
+        let timeout = if action.is_some() {
+            TOAST_ACTION_TIMEOUT
+        } else {
+            TOAST_TIMEOUT
+        };
         if error {
             tracing::warn!("{text}");
         }
         self.next_toast += 1;
         let id = self.next_toast;
-        self.toasts.push(Toast { id, text, error });
+        self.toasts.push(Toast {
+            id,
+            text,
+            error,
+            action,
+        });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
-        Task::perform(tokio::time::sleep(TOAST_TIMEOUT), move |()| {
+        Task::perform(tokio::time::sleep(timeout), move |()| {
             Message::DismissToast(id)
         })
     }

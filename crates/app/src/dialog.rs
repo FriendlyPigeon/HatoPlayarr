@@ -1,4 +1,4 @@
-//! Modal dialogs over the whole window: adding songs to a playlist, naming a new playlist, and
+//! Modal dialogs over the whole window: adding songs to a playlist, naming a playlist, and
 //! confirming a delete or what to do with a download, and an artist's settings in Lidarr. The app
 //! keeps at most one open.
 
@@ -18,7 +18,7 @@ use crate::source::SongSource;
 use crate::theme;
 use crate::widgets;
 
-/// The name field, focused when "New playlist" opens.
+/// The name field, focused when "New playlist" or "Rename playlist" opens.
 pub const NAME_INPUT: &str = "dialog-name";
 const WIDTH: f32 = 440.0;
 const WIDE: f32 = 1160.0;
@@ -38,6 +38,11 @@ pub enum Dialog {
         busy: bool,
     },
     NewPlaylist {
+        name: String,
+        busy: bool,
+    },
+    Rename {
+        playlist: Playlist,
         name: String,
         busy: bool,
     },
@@ -86,11 +91,20 @@ impl Dialog {
         }
     }
 
+    /// Whether it's about typing or finding a name.
+    pub fn has_field(&self) -> bool {
+        matches!(
+            self,
+            Dialog::AddToPlaylist { .. } | Dialog::NewPlaylist { .. } | Dialog::Rename { .. }
+        )
+    }
+
     /// Mark that a request is running (or done), so buttons don't fire twice.
     pub fn set_busy(&mut self, value: bool) {
         match self {
             Dialog::AddToPlaylist { busy, .. }
             | Dialog::NewPlaylist { busy, .. }
+            | Dialog::Rename { busy, .. }
             | Dialog::Delete { busy, .. }
             | Dialog::SearchWanted { busy, .. }
             | Dialog::Download { busy, .. } => *busy = value,
@@ -120,6 +134,7 @@ pub fn view<'a>(
             ..
         } => add_to_playlist(what, filter, name, *busy, playlists),
         Dialog::NewPlaylist { name, busy } => new_playlist(name, *busy),
+        Dialog::Rename { name, busy, .. } => rename(name, *busy),
         Dialog::Delete { playlist, busy } => delete(playlist, *busy),
         Dialog::Download { item, action, busy } => download(item, *action, *busy),
         Dialog::SearchWanted { count, busy } => search_wanted(*count, *busy),
@@ -171,7 +186,13 @@ fn title_bar(title: impl text::IntoFragment<'static>) -> Element<'static, Messag
     .into()
 }
 
-fn name_input<'a>(placeholder: &'a str, name: &'a str, busy: bool) -> Element<'a, Message> {
+/// `submit` is what Enter does.
+fn name_input<'a>(
+    placeholder: &'a str,
+    name: &'a str,
+    busy: bool,
+    submit: Event,
+) -> Element<'a, Message> {
     let mut input = text_input(placeholder, name)
         .id(NAME_INPUT)
         .style(theme::input)
@@ -179,7 +200,7 @@ fn name_input<'a>(placeholder: &'a str, name: &'a str, busy: bool) -> Element<'a
     if !busy {
         input = input
             .on_input(|name| send(Event::Name(name)))
-            .on_submit(send(Event::Create));
+            .on_submit(send(submit));
     }
     input.into()
 }
@@ -214,7 +235,6 @@ fn add_to_playlist<'a>(
                 row![
                     tinted(Icon::Playlist, 18.0, Some(theme::MUTED)),
                     widgets::line(&playlist.name, 14.0),
-                    Space::new().width(Fill),
                     text(format::count(playlist.song_count, "song", "songs"))
                         .size(12)
                         .color(theme::MUTED),
@@ -253,7 +273,7 @@ fn add_to_playlist<'a>(
         title_bar("Add to playlist"),
         widgets::muted_line(status, 13.0),
         row![
-            name_input("New playlist name", name, busy),
+            name_input("New playlist name", name, busy, Event::Create),
             create_button(name, busy)
         ]
         .spacing(8)
@@ -274,7 +294,7 @@ fn add_to_playlist<'a>(
 fn new_playlist(name: &str, busy: bool) -> Element<'_, Message> {
     column![
         title_bar("New playlist"),
-        name_input("Name", name, busy),
+        name_input("Name", name, busy, Event::Create),
         row![
             Space::new().width(Fill),
             button(text("Cancel").size(14))
@@ -282,6 +302,27 @@ fn new_playlist(name: &str, busy: bool) -> Element<'_, Message> {
                 .style(theme::pill)
                 .on_press(send(Event::Close)),
             create_button(name, busy),
+        ]
+        .spacing(8),
+    ]
+    .spacing(16)
+    .into()
+}
+
+fn rename(name: &str, busy: bool) -> Element<'_, Message> {
+    column![
+        title_bar("Rename playlist"),
+        name_input("Name", name, busy, Event::Confirm),
+        row![
+            Space::new().width(Fill),
+            button(text("Cancel").size(14))
+                .padding([8, 16])
+                .style(theme::pill)
+                .on_press(send(Event::Close)),
+            button(text("Save").size(14))
+                .padding([8, 16])
+                .style(theme::primary_pill)
+                .on_press_maybe((!busy && !name.trim().is_empty()).then(|| send(Event::Confirm))),
         ]
         .spacing(8),
     ]

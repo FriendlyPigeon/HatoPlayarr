@@ -160,6 +160,7 @@ pub fn view<'a>(
             place: Some(widgets::Place::Missing),
             title: &album.title,
             cover: cover_url.map(|url| ImageKey::url(url, images::LARGE)),
+            target: None,
             artists: widgets::artist_links(
                 lidarr::album_credits(ctx, album),
                 15.0,

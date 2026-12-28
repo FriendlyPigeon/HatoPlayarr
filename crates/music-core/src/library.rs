@@ -188,6 +188,9 @@ pub trait LibraryProvider: Send + Sync + 'static {
     async fn move_in_playlist(&self, _id: &PlaylistId, _from: usize, _to: usize) -> Result<()> {
         Err(ProviderError::Unsupported("reordering playlists"))
     }
+    async fn rename_playlist(&self, _id: &PlaylistId, _name: &str) -> Result<()> {
+        Err(ProviderError::Unsupported("playlists"))
+    }
     async fn delete_playlist(&self, _id: &PlaylistId) -> Result<()> {
         Err(ProviderError::Unsupported("playlists"))
     }
