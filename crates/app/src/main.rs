@@ -39,8 +39,10 @@ use tracing_subscriber::EnvFilter;
 fn main() -> iced::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info,wgpu=warn,naga=warn,iced_wgpu=warn")),
+            // iced_winit would print every pixel of the window's icon.
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                EnvFilter::new("info,wgpu=warn,naga=warn,iced_wgpu=warn,iced_winit=warn")
+            }),
         )
         .init();
 
