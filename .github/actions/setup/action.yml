@@ -1,0 +1,27 @@
+name: Set up Nix and Rust
+description: The same tools as on the developer's computer, in the versions from flake.lock
+inputs:
+  cache:
+    description: Keeps compiled dependencies between runs, under this name. Empty for no cache.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+    - name: Use the nixpkgs version from flake.lock
+      shell: bash
+      run: |
+        revision=$(jq -er .nodes.nixpkgs.locked.rev flake.lock)
+        echo "NIX_PATH=nixpkgs=https://github.com/NixOS/nixpkgs/archive/$revision.tar.gz" >> "$GITHUB_ENV"
+    - name: Install Rust
+      shell: bash
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal \
+          --component clippy,rustfmt --target x86_64-pc-windows-gnu
+        rustup default "$RUST_VERSION"
+    - if: inputs.cache != ''
+      uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache }}
+        # Branches read what main saved. Saving theirs too would push it out.
+        save-if: ${{ github.ref == 'refs/heads/main' }}

@@ -1,0 +1,220 @@
+# Tests every push. On main (and on branches named ci…) it also builds the downloads for Linux
+# and Windows, and for a tag like v0.2.0 it puts them in a draft release.
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' && github.ref_name != 'main' }}
+
+env:
+  # The compiler, and with it what clippy complains about. Raise it when the development
+  # computer has a newer one.
+  RUST_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Smaller and faster test builds; nobody debugs here.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  check-version:
+    name: Check the version
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] && exit
+          echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says version $version."
+          exit 1
+
+  test-linux:
+    name: Test on Linux
+    # A pull request from this repository was tested when its branch was pushed.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: linux
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Get the libraries
+        run: nix-shell --run true
+      - name: Clippy
+        run: nix-shell --run 'cargo clippy --workspace --all-targets --locked -- -D warnings'
+      - name: Tests
+        run: nix-shell --run 'cargo test --workspace --locked'
+
+  test-windows:
+    name: Test for Windows, in Wine
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          cache: windows
+      - name: Get the compiler and Wine
+        run: nix-shell windows.nix --run true
+      - name: Tests
+        run: nix-shell windows.nix --run 'cargo test --workspace --locked'
+
+  build-windows:
+    name: Build the Windows zip
+    if: github.event_name == 'push' && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+      - run: nix-shell windows.nix --run scripts/package-windows.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: target/hatoplayarr-*.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  start-windows:
+    name: Start it on Windows
+    needs: build-windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+      - run: .github/scripts/start-windows.ps1
+        shell: pwsh
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: started-on-windows
+          path: started/*
+          retention-days: 14
+
+  build-linux:
+    name: Build the Linux AppImage
+    if: github.event_name == 'push' && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'ci'))
+    runs-on: ubuntu-24.04
+    container: debian:13
+    timeout-minutes: 60
+    steps:
+      - name: Install what it's built with
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends build-essential ca-certificates cmake curl \
+            desktop-file-utils file git imagemagick libdbus-1-dev libmpv-dev pkg-config
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        env:
+          DEBIAN_FRONTEND: noninteractive
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/package-appimage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux
+          path: target/hatoplayarr-*.AppImage
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  start-linux:
+    name: Start it on Ubuntu
+    needs: build-linux
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+      - name: Install what every desktop has, and a pretend screen
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends ca-certificates fonts-dejavu-core fuse3 imagemagick \
+            libasound2t64 libegl1 libfontconfig1 libgl1 libharfbuzz0b libpipewire-0.3-0t64 \
+            libwayland-client0 libxcursor1 libxi6 libxkbcommon-x11-0 libxrandr2 \
+            mesa-vulkan-drivers x11-utils xvfb
+      - run: .github/scripts/start-linux.sh hatoplayarr-*.AppImage
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: started-on-linux
+          path: started/*
+          retention-days: 14
+
+  build-nix:
+    name: Build the Nix package
+    if: github.event_name == 'push' && (github.ref_type == 'tag' || github.ref_name == 'main' || startsWith(github.ref_name, 'ci'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - run: nix build --print-build-logs
+
+  release:
+    name: Make a draft release
+    if: github.ref_type == 'tag'
+    needs: [check-version, test-linux, test-windows, start-windows, start-linux, build-nix]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # All commits and tags, for the list of changes.
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows
+          path: files
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux
+          path: files
+      - name: List the changes
+        run: .github/scripts/release-notes.sh "$GITHUB_REF_NAME" > notes.md
+      - name: Add checksums
+        run: cd files && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Make the draft
+        run: |
+          gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag \
+            --title "HatoPlayarr ${GITHUB_REF_NAME#v}" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

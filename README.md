@@ -46,13 +46,26 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 
 ## Requirements
 
-- Linux; it's developed on NixOS with sway. There's also an **experimental** version for
-  64-bit Windows 10 and newer.
+- Linux with mpv 0.38 or newer (the AppImage brings its own); it's developed on NixOS with sway.
+  There's also an **experimental** version for 64-bit Windows 10 and newer.
 - A Navidrome server. Other OpenSubsonic servers mostly work too.
 - Lidarr, only if you want to find and download missing music.
 
 Music tagged with MusicBrainz IDs (for example by [Picard](https://picard.musicbrainz.org))
 gives the best results, because those IDs tie your library, Lidarr and ListenBrainz together.
+
+## Download
+
+The [releases page](https://github.com/FriendlyPigeon/HatoPlayarr/releases) has files that need no
+installing:
+
+- **Windows:** unpack the zip anywhere and start `hatoplayarr.exe`. It isn't signed, so Windows may
+  ask for confirmation the first time.
+- **Linux:** make the AppImage executable (`chmod +x hatoplayarr-*.AppImage`) and start it. It
+  needs a system as new as Debian 13 or Ubuntu 26.04; it doesn't start on Ubuntu 24.04 or Linux
+  Mint 22.
+
+On NixOS, use the package below instead.
 
 ## Install on NixOS
 
@@ -87,7 +100,9 @@ With direnv, `direnv allow` replaces the first step. The finished program is
 `target/release/hatoplayarr`; on NixOS, start it from the same shell so it finds its libraries.
 
 Without Nix, install a C compiler, CMake, pkg-config, and the development files for libmpv
-and D-Bus, then run the same `cargo` command.
+(from mpv 0.38 or newer) and D-Bus, then run the same `cargo` command. On Debian 13,
+`scripts/package-appimage.sh` makes the AppImage; the workflow in `.github/workflows` lists the
+packages it needs.
 
 ### For Windows
 
@@ -98,9 +113,13 @@ rustup target add x86_64-pc-windows-gnu
 nix-shell windows.nix --run scripts/package-windows.sh
 ```
 
-This makes a zip in `target`. Unpack it anywhere on the Windows PC and start
-`hatoplayarr.exe`; nothing needs installing. The program isn't signed, so Windows may ask for
-confirmation the first time.
+This makes the same zip as on the releases page, in `target`.
+
+### Releasing
+
+GitHub tests every push, and builds both downloads for every push to `main`. For a release, raise
+`version` in `Cargo.toml`, then push a tag with the same number, such as `v0.2.0`. GitHub makes a
+draft release with the files, which stays private until you publish it.
 
 ## Setting up
 
