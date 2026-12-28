@@ -16,5 +16,5 @@ pub use controller::{
     SleepTimer, spawn,
 };
 pub use levels::{LevelStore, Levels, MeasuringProgress};
-pub use queue::{Content, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
+pub use queue::{Content, Gap, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 pub use transition::Crossfade;

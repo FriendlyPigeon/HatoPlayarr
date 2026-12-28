@@ -5,24 +5,24 @@
 //! press it reports the position *before* passing the press on, so the report arrives ahead of
 //! whatever the press opens (iced handles messages in the order they're published).
 //!
-//! During a drag it also reports where the pointer is, for the label that follows it, and every left
-//! release, as a fallback that ends a drag whose list went away.
+//! It also reports where the pointer is during a drag, for the label that follows it, and the end of
+//! every drag, once everything in the window had its chance to take what was dragged.
 
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
-/// What a move and a left release publish during a drag.
-type OnDrag<Message> = Option<(fn(Point) -> Message, Message)>;
+use crate::drag::THRESHOLD;
 
 /// Wrap `content`; every left or right press anywhere in it publishes `on_press(position)` first.
-/// With `drag`, so does every move, and every left release publishes the message in there, after
-/// `content` has seen the release.
+/// With `on_move`, so does every move. A left press that moved publishes `on_dropped` when it's let
+/// go, after `content` has seen the release.
 pub fn track<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
     on_press: fn(Point) -> Message,
-    drag: OnDrag<Message>,
+    on_move: Option<fn(Point) -> Message>,
+    on_dropped: Message,
 ) -> Element<'a, Message, Theme, Renderer>
 where
     Message: Clone + 'a,
@@ -32,14 +32,23 @@ where
     Element::new(Tracker {
         content: content.into(),
         on_press,
-        drag,
+        on_move,
+        on_dropped,
     })
 }
 
 struct Tracker<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     on_press: fn(Point) -> Message,
-    drag: OnDrag<Message>,
+    on_move: Option<fn(Point) -> Message>,
+    on_dropped: Message,
+}
+
+/// The left button, while it's held.
+#[derive(Debug, Default)]
+struct State {
+    pressed: Option<Point>,
+    moved: bool,
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -48,6 +57,14 @@ where
     Message: Clone,
     Renderer: renderer::Renderer,
 {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -94,17 +111,34 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left | mouse::Button::Right)) =
-            event
-            && let Some(position) = cursor.position()
-        {
-            shell.publish((self.on_press)(position));
-        }
-        if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
-            && let Some((on_move, _)) = &self.drag
-            && let Some(position) = cursor.land().position()
-        {
-            shell.publish(on_move(position));
+        let state = tree.state.downcast_mut::<State>();
+        let mut dropped = false;
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(
+                button @ (mouse::Button::Left | mouse::Button::Right),
+            )) => {
+                if *button == mouse::Button::Left {
+                    state.pressed = cursor.land().position();
+                    state.moved = false;
+                }
+                if let Some(position) = cursor.position() {
+                    shell.publish((self.on_press)(position));
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(position) = cursor.land().position() {
+                    state.moved |= state
+                        .pressed
+                        .is_some_and(|from| from.distance(position) > THRESHOLD);
+                    if let Some(on_move) = self.on_move {
+                        shell.publish(on_move(position));
+                    }
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                dropped = state.pressed.take().is_some() && state.moved;
+            }
+            _ => {}
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
@@ -116,10 +150,8 @@ where
             shell,
             viewport,
         );
-        if let Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) = event
-            && let Some((_, message)) = &self.drag
-        {
-            shell.publish(message.clone());
+        if dropped {
+            shell.publish(self.on_dropped.clone());
         }
     }
 

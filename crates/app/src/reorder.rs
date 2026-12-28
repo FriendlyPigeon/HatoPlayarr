@@ -18,7 +18,7 @@ use iced::{
 use music_core::SongId;
 
 use crate::app::Message;
-use crate::drag::THRESHOLD;
+use crate::drag::{self, THRESHOLD};
 use crate::router::PageId;
 use crate::theme;
 
@@ -52,13 +52,16 @@ pub enum Event {
         at: Point,
     },
     /// The pointer moved during a drag: how fast to scroll the list.
-    Edge { speed: f32 },
-    /// The button was let go: `slot` is the gap under the pointer, or `None` outside the list.
+    Edge { list: ListId, speed: f32 },
+    /// A row was let go in the list it's from: `slot` is the gap under the pointer.
     Drop {
         list: ListId,
         from: usize,
-        slot: Option<usize>,
+        slot: usize,
     },
+    /// The button was let go over the queue with no row of its own held, whether or not something
+    /// from elsewhere was dragged there.
+    Insert { slot: usize },
 }
 
 /// How a list takes part in reordering.
@@ -69,6 +72,8 @@ pub struct Options {
     pub enabled: bool,
     /// The app accepted a drag on this list, so the drop line should show.
     pub dragging: bool,
+    /// Something from elsewhere is being dragged that can be dropped in this list.
+    pub accepts: bool,
 }
 
 /// Where a list's rows are, as drawn.
@@ -183,6 +188,12 @@ impl Zone<'_> {
     fn publish(&self, shell: &mut Shell<'_, Message>, event: Event) {
         shell.publish(Message::Reorder(event));
     }
+
+    /// The gap under the pointer, if it's over the list.
+    fn slot_under(&self, cursor: mouse::Cursor, bounds: Rectangle) -> Option<usize> {
+        let at = cursor.land().position().filter(|at| bounds.contains(*at))?;
+        Some(self.geometry.slot_at(at.y - bounds.y))
+    }
 }
 
 impl Widget<Message, Theme, Renderer> for Zone<'_> {
@@ -260,35 +271,39 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
             }
             iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 // Track the pointer anywhere in the window, even over other layers.
-                if let Some(press) = &mut state.press
-                    && let Some(at) = cursor.land().position()
-                {
-                    if !press.active && at.distance(press.origin) > THRESHOLD {
+                if let Some(at) = cursor.land().position() {
+                    if let Some(press) = &mut state.press
+                        && !press.active
+                        && at.distance(press.origin) > THRESHOLD
+                    {
                         press.active = true;
                         let index = press.index;
                         self.publish(shell, Event::Start { list, index, at });
                     }
-                    if press.active {
+                    if self.options.accepts || state.press.is_some_and(|press| press.active) {
                         let speed = if (bounds.x..=bounds.x + bounds.width).contains(&at.x) {
                             edge_speed(at.y - bounds.y, bounds.height)
                         } else {
                             0.0
                         };
-                        self.publish(shell, Event::Edge { speed });
+                        self.publish(shell, Event::Edge { list, speed });
                     }
                 }
             }
             iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if let Some(press) = state.press.take()
-                    && press.active
-                {
-                    let slot = cursor
-                        .land()
-                        .position()
-                        .filter(|at| bounds.contains(*at))
-                        .map(|at| self.geometry.slot_at(at.y - bounds.y));
-                    let from = press.index;
-                    self.publish(shell, Event::Drop { list, from, slot });
+                let held = state.press.take().filter(|press| press.active);
+                let slot = self.slot_under(cursor, bounds);
+                match (held, slot) {
+                    (Some(press), Some(slot)) => {
+                        let from = press.index;
+                        self.publish(shell, Event::Drop { list, from, slot });
+                    }
+                    (None, Some(slot)) if list == ListId::Queue => {
+                        self.publish(shell, Event::Insert { slot });
+                    }
+                    _ => {}
+                }
+                if held.is_some() {
                     // The row that was pressed must not take this release as a click.
                     content_cursor = mouse::Cursor::Unavailable;
                 }
@@ -349,38 +364,47 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
         );
 
         let state = tree.state.downcast_ref::<State>();
-        let Some(press) = state.press.filter(|press| press.active) else {
-            return;
-        };
-        if !self.options.dragging {
+        // The row being moved, if it's one of this list.
+        let held = state
+            .press
+            .filter(|press| press.active && self.options.dragging);
+        if held.is_none() && !self.options.accepts {
             return;
         }
         let bounds = layout.bounds();
         let geometry = &self.geometry;
+        let slot = self.slot_under(cursor, bounds);
+        if geometry.count == 0 {
+            if slot.is_some() {
+                drag::highlight(renderer, bounds);
+            }
+            return;
+        }
         let left = bounds.x + geometry.inset;
         let width = (bounds.width - 2.0 * geometry.inset).max(0.0);
         renderer.with_layer(bounds, |renderer| {
             // Dim the row being moved.
-            fill(
-                renderer,
-                Rectangle {
-                    x: left,
-                    y: bounds.y + geometry.top_of(press.index),
-                    width,
-                    height: geometry.row_height,
-                },
-                Color {
-                    a: 0.6,
-                    ..theme::BACKGROUND
-                },
-                theme::RADIUS,
-            );
+            if let Some(press) = held {
+                fill(
+                    renderer,
+                    Rectangle {
+                        x: left,
+                        y: bounds.y + geometry.top_of(press.index),
+                        width,
+                        height: geometry.row_height,
+                    },
+                    Color {
+                        a: 0.6,
+                        ..theme::BACKGROUND
+                    },
+                    theme::RADIUS,
+                );
+            }
             // Mark the gap it would land in.
-            let Some(at) = cursor.land().position().filter(|at| bounds.contains(*at)) else {
+            let Some(slot) = slot else {
                 return;
             };
-            let slot = geometry.slot_at(at.y - bounds.y);
-            if destination(press.index, slot).is_some() {
+            if held.is_none_or(|press| destination(press.index, slot).is_some()) {
                 // Centred on the gap, but kept whole at the list's very top and bottom.
                 let y = (bounds.y + geometry.top_of(slot) - 1.0)
                     .clamp(bounds.y, bounds.y + bounds.height - 2.0);

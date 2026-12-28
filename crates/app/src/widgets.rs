@@ -726,7 +726,7 @@ pub fn failed<'a>(page: PageId, error: &'a str) -> Element<'a, Message> {
 }
 
 pub fn empty<'a>(message: &'a str) -> Element<'a, Message> {
-    container(text(message).color(theme::MUTED))
+    container(text(message).color(theme::MUTED).align_x(Alignment::Center))
         .center(Fill)
         .into()
 }

@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
 use crate::levels::LevelStore;
 use crate::measure::{self, Measured, Measurer, Wanted};
-use crate::queue::{Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
+use crate::queue::{Gap, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
 use crate::scrobble::ScrobbleTracker;
 use crate::transition::{self, Crossfade};
 
@@ -114,6 +114,8 @@ pub enum PlayerEvent {
         name: String,
         count: usize,
     },
+    /// The songs of a [`PlayerCommand::Insert`] are in the queue, as these items.
+    Inserted(Vec<u64>),
     /// The [`LevelStore`] has something new.
     Measured,
     /// Measuring the whole library ended by itself; the error is a message for people.
@@ -137,6 +139,11 @@ pub enum PlayerCommand {
     },
     PlayNext(Vec<Song>),
     AddLast(Vec<Song>),
+    /// Put songs somewhere in the queue; [`PlayerEvent::Inserted`] follows.
+    Insert {
+        songs: Vec<Song>,
+        gap: Gap,
+    },
     /// Queue an album that isn't in the library yet, or change when a waiting one plays.
     Wait(WaitingAlbum),
     /// Show a waiting album's tracks, once they're known.
@@ -199,6 +206,7 @@ impl std::fmt::Debug for PlayerCommand {
             Self::StartRadio { seed, .. } => write!(f, "StartRadio({})", seed.id),
             Self::PlayNext(s) => write!(f, "PlayNext({})", s.len()),
             Self::AddLast(s) => write!(f, "AddLast({})", s.len()),
+            Self::Insert { songs, gap } => write!(f, "Insert({}, {gap:?})", songs.len()),
             Self::Wait(album) => write!(f, "Wait({}, {:?})", album.mbid, album.when),
             Self::WaitingTracks { album, tracks } => {
                 write!(f, "WaitingTracks({album}, {})", tracks.len())
@@ -524,6 +532,11 @@ impl Controller {
             PlayerCommand::AddLast(songs) => {
                 self.queue.add_last(songs, Origin::User);
                 self.after_queue_edit();
+            }
+            PlayerCommand::Insert { songs, gap } => {
+                let uids = self.queue.insert(songs, gap);
+                self.after_queue_edit();
+                self.send(PlayerEvent::Inserted(uids));
             }
             PlayerCommand::Wait(album) => {
                 // Asked for just now, so it may start by itself again.

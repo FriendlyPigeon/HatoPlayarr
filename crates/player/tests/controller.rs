@@ -8,9 +8,9 @@ use audio_engine::{EngineEvent, Transition};
 use music_core::memory::MemoryLibrary;
 use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
-    AutoDjSettings, Crossfade, LevelStore, Origin, PlaybackStatus, PlayerCommand, PlayerConfig,
-    PlayerEvent, PlayerHandle, PlayerSnapshot, Queue, Repeat, Sleep, SleepTimer, WaitingAlbum,
-    When,
+    AutoDjSettings, Crossfade, Gap, LevelStore, Origin, PlaybackStatus, PlayerCommand,
+    PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, Queue, Repeat, Sleep, SleepTimer,
+    WaitingAlbum, When,
 };
 
 struct Harness {
@@ -1151,4 +1151,36 @@ async fn playing_three() -> Harness {
     until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
     h.engine.take_calls();
     h
+}
+
+#[tokio::test]
+async fn songs_dropped_after_the_current_one_play_next() {
+    let h = playing_three().await;
+    let mut events = h.player.subscribe();
+    let queue = h.player.snapshot().queue.clone();
+    let gap = Gap {
+        after: Some(queue.items()[0].uid),
+        before: Some(queue.items()[1].uid),
+    };
+    let songs = h.library.songs[2..].to_vec();
+    h.player.send(PlayerCommand::Insert { songs, gap });
+    let inserted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(PlayerEvent::Inserted(uids)) = events.recv().await {
+                return uids;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let snapshot = h.player.snapshot();
+    assert_eq!(snapshot.queue.len(), 4);
+    assert_eq!(snapshot.queue.items()[1].uid, inserted[0]);
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.1"));
+    assert_eq!(loads_and_preloads(&h.engine.take_calls()), ["next so1.1.3"]);
+
+    // Taken out again, what was next before is next.
+    h.player.send(PlayerCommand::Remove(inserted));
+    until(&h.player, |s| s.queue.len() == 3).await;
+    assert_eq!(loads_and_preloads(&h.engine.take_calls()), ["next so1.1.2"]);
 }

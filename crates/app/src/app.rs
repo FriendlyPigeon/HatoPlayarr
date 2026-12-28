@@ -21,8 +21,8 @@ use music_core::{
     SongSort, StreamOptions,
 };
 use player::{
-    LevelStore, Levels, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle,
-    PlayerSnapshot, SleepTimer, WaitingAlbum, When,
+    Gap, LevelStore, Levels, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent,
+    PlayerHandle, PlayerSnapshot, SleepTimer, WaitingAlbum, When,
 };
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -30,7 +30,7 @@ use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
 use crate::artist_settings::{self, Step, Window, Working};
 use crate::dialog::{self, Dialog};
 use crate::downloads::{self, Downloads};
-use crate::drag::{self, Drag};
+use crate::drag::{self, Drag, Speeds};
 use crate::icons::Icon;
 use crate::images::{self, ImageKey, ImageSource, Images};
 use crate::lyrics;
@@ -163,13 +163,13 @@ pub enum Message {
     PointerAt(Point),
     /// A drag in the queue or a playlist.
     Reorder(reorder::Event),
-    /// Something being dragged into a playlist.
+    /// Something being dragged into a playlist or the queue.
     Drag(drag::Event),
     /// The pointer moved during a drag.
     DragMoved(Point),
     /// Auto-scroll what's under the drag by one frame's worth.
     DragFrame,
-    /// The left button was let go anywhere (ends a drag whose list went away).
+    /// The left button was let go after moving, which ends any drag.
     DragReleased,
     OpenMenu(Target),
     /// An entry was chosen: close the menu and do it.
@@ -217,6 +217,8 @@ pub enum Message {
     DismissToast(u64),
     /// The button in a message was clicked.
     ToastAction(u64),
+    /// Take songs out of the queue again that were just dropped there.
+    TakeOut(Vec<u64>),
     Keyboard(keyboard::Event),
     /// Escape was pressed in a text field, which keeps the key to itself.
     LeftField,
@@ -361,6 +363,8 @@ pub enum Placement {
     Next,
     /// At the end of the queue.
     Last,
+    /// Where it was dropped in the queue.
+    At(Gap),
 }
 
 pub struct Toast {
@@ -445,7 +449,7 @@ pub struct App {
     /// Where the last press happened, for placing its menu.
     pointer: Point,
     pub menu: Option<Menu>,
-    /// What's being dragged into a playlist, or to a new place in its list.
+    /// What's being dragged into a playlist or the queue, or to a new place in its list.
     pub drag: Option<Drag>,
     /// Held while adding songs to a playlist or taking them out again. One after the other, so
     /// each sees what's there already.
@@ -695,13 +699,18 @@ impl App {
                 let Some(drag) = &self.drag else {
                     return Task::none();
                 };
-                let by = |list, y| scroll_by(list, AbsoluteOffset { x: 0.0, y });
-                let list = match &drag.place {
-                    Some((ListId::Queue, _)) => by(ui::QUEUE_SCROLL, drag.speed),
-                    Some((ListId::Page(_), _)) => by(MAIN_SCROLL, drag.speed),
-                    None => Task::none(),
-                };
-                Task::batch([list, by(ui::PLAYLISTS_SCROLL, drag.playlists_speed)])
+                let speeds = drag.speeds;
+                let lists = [
+                    (ui::PLAYLISTS_SCROLL, speeds.playlists),
+                    (ui::QUEUE_SCROLL, speeds.queue),
+                    (MAIN_SCROLL, speeds.page),
+                ];
+                Task::batch(
+                    lists
+                        .into_iter()
+                        .filter(|(_, y)| *y != 0.0)
+                        .map(|(list, y)| scroll_by(list, AbsoluteOffset { x: 0.0, y })),
+                )
             }
             Message::DragReleased => {
                 self.drag = None;
@@ -1059,6 +1068,13 @@ impl App {
                 Task::none()
             }
             Message::Keyboard(event) => self.keyboard(event),
+            Message::TakeOut(mut uids) => {
+                // Not the one that's playing by now: that would skip it.
+                let playing = self.snapshot.current().map(|item| item.uid);
+                uids.retain(|uid| Some(*uid) != playing);
+                self.send(PlayerCommand::Remove(uids));
+                Task::none()
+            }
             Message::LeftField => {
                 // Its window should go at once, not only on a second press.
                 if self.dialog.as_ref().is_some_and(Dialog::has_field) {
@@ -1236,9 +1252,8 @@ impl App {
         pointer::track(
             Stack::with_children(layers),
             Message::PointerAt,
-            self.drag
-                .is_some()
-                .then_some((Message::DragMoved, Message::DragReleased)),
+            self.drag.is_some().then_some(Message::DragMoved),
+            Message::DragReleased,
         )
     }
 
@@ -3943,15 +3958,14 @@ impl App {
                         songs: Some(songs),
                         place: None,
                         at: self.pointer,
-                        speed: 0.0,
-                        playlists_speed: 0.0,
+                        speeds: Speeds::default(),
                     });
                 }
                 Task::none()
             }
             drag::Event::Playlists { speed } => {
                 if let Some(drag) = &mut self.drag {
-                    drag.playlists_speed = speed;
+                    drag.speeds.playlists = speed;
                 }
                 Task::none()
             }
@@ -3973,7 +3987,7 @@ impl App {
         }
     }
 
-    /// The name and songs of something in the library that can go in a playlist.
+    /// The name and songs of something in the library that can go in a playlist or the queue.
     fn carried(&self, target: &Target) -> Option<(String, SongSource)> {
         let song = |song: &Song| (song.title.clone(), SongSource::Songs(vec![song.clone()]));
         match target {
@@ -4002,21 +4016,22 @@ impl App {
                     songs,
                     place: Some((list, key)),
                     at,
-                    speed: 0.0,
-                    playlists_speed: 0.0,
+                    speeds: Speeds::default(),
                 });
                 Task::none()
             }
-            reorder::Event::Edge { speed } => {
+            reorder::Event::Edge { list, speed } => {
                 if let Some(drag) = &mut self.drag {
-                    drag.speed = speed;
+                    match list {
+                        ListId::Queue => drag.speeds.queue = speed,
+                        ListId::Page(_) => drag.speeds.page = speed,
+                    }
                 }
                 Task::none()
             }
             reorder::Event::Drop { list, from, slot } => {
                 let place = self.drag.take().and_then(|drag| drag.place);
-                let (Some((_, key)), Some(slot)) = (place.filter(|(from, _)| *from == list), slot)
-                else {
+                let Some((_, key)) = place.filter(|(from, _)| *from == list) else {
                     return Task::none();
                 };
                 match key {
@@ -4037,6 +4052,19 @@ impl App {
                         ListId::Queue => Task::none(),
                     },
                 }
+            }
+            reorder::Event::Insert { slot } => {
+                let dragged = self.drag.take_if(|drag| !drag.is_in(ListId::Queue));
+                let Some(songs) = dragged.and_then(|drag| drag.songs) else {
+                    return Task::none();
+                };
+                let queue = &self.snapshot.queue;
+                let uid = |index| queue.get(index).map(|item| item.uid);
+                let gap = Gap {
+                    after: slot.checked_sub(1).and_then(uid),
+                    before: uid(slot),
+                };
+                self.play_source(songs, false, Placement::At(gap))
             }
         }
     }
@@ -4088,6 +4116,7 @@ impl App {
             list,
             enabled: !state.moving,
             dragging: self.drag.as_ref().is_some_and(|drag| drag.is_in(list)),
+            accepts: false,
         })
     }
 
@@ -4553,6 +4582,11 @@ impl App {
                 self.send(PlayerCommand::AddLast(songs));
                 self.toast(format!("Added {count} to the queue"), false)
             }
+            // The message comes once they're there, with what "Undo" takes out again.
+            Placement::At(gap) => {
+                self.send(PlayerCommand::Insert { songs, gap });
+                Task::none()
+            }
         }
     }
 
@@ -4601,6 +4635,11 @@ impl App {
             }
             PlayerEvent::TrackChanged(_) => {}
             PlayerEvent::AutoDjAdded { .. } => {}
+            PlayerEvent::Inserted(uids) => {
+                let count = crate::format::count(uids.len() as u64, "song", "songs");
+                let undo = ("Undo", Message::TakeOut(uids));
+                return self.push_toast(format!("Added {count} to the queue"), false, Some(undo));
+            }
             PlayerEvent::RadioReady { name, count: 0 } => {
                 return self.toast(format!("Found no songs like {name} in your library"), true);
             }

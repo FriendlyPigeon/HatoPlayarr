@@ -117,6 +117,15 @@ pub struct WaitingAlbum {
     pub requested_at: u64,
 }
 
+/// A place between two items, by uid, since rows may come and go before something is put there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gap {
+    /// The item above it; `None` at the very top.
+    pub after: Option<u64>,
+    /// The item below it; `None` at the very end.
+    pub before: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Queue {
     items: Vec<QueueItem>,
@@ -295,6 +304,36 @@ impl Queue {
         }
         let at = self.after_current();
         self.items.splice(at..at, items);
+        uids
+    }
+
+    /// Insert songs into a gap. Should the items around it be gone, they go last. Returns their
+    /// uids.
+    pub fn insert(&mut self, songs: Vec<Song>, gap: Gap) -> Vec<u64> {
+        let items = self.make_songs(songs, Origin::User);
+        let uids = uids(&items);
+        let position = |uid: Option<u64>| uid.and_then(|uid| self.position_of(uid));
+        let at = match gap.after {
+            None => 0,
+            after => position(after)
+                .map(|i| i + 1)
+                .or_else(|| position(gap.before))
+                .unwrap_or(self.items.len()),
+        };
+        let above = at.checked_sub(1).map(|i| self.items[i].uid);
+        if let Some(order) = &mut self.unshuffled {
+            // After the same item in the original order.
+            let at = above.map_or(0, |above| {
+                let above = order.iter().position(|uid| *uid == above);
+                above.map_or(order.len(), |p| p + 1)
+            });
+            order.splice(at..at, uids.iter().copied());
+        }
+        self.items.splice(at..at, items);
+        self.current = self
+            .current
+            .map(|i| if i >= at { i + uids.len() } else { i });
+        self.settle();
         uids
     }
 
@@ -706,6 +745,77 @@ mod tests {
         assert_eq!(current_title(&queue), "1");
     }
 
+    /// The gap above row `slot`.
+    fn gap(queue: &Queue, slot: usize) -> Gap {
+        let uid = |i: usize| queue.get(i).map(|item| item.uid);
+        Gap {
+            after: slot.checked_sub(1).and_then(uid),
+            before: uid(slot),
+        }
+    }
+
+    #[test]
+    fn songs_go_into_the_gap_they_are_dropped_in() {
+        let mut queue = Queue::new();
+        queue.insert(named(&["x"]), gap(&queue, 0));
+        assert_eq!(titles(&queue), ["x"]);
+        assert_eq!(queue.current(), None, "dropping doesn't play");
+
+        queue.replace(songs(4), 1);
+        let uids = queue.insert(named(&["x", "y"]), gap(&queue, 3));
+        assert_eq!(titles(&queue), ["1", "2", "3", "x", "y", "4"]);
+        assert_eq!(uids, [queue.items()[3].uid, queue.items()[4].uid]);
+        assert_eq!(current_title(&queue), "2");
+        // Above the current song, which stays current.
+        queue.insert(named(&["top"]), gap(&queue, 0));
+        assert_eq!(titles(&queue), ["top", "1", "2", "3", "x", "y", "4"]);
+        assert_eq!(current_title(&queue), "2");
+        queue.insert(named(&["next"]), gap(&queue, 3));
+        assert_eq!(queue.peek_next(true), Some(3));
+        queue.insert(named(&["last"]), gap(&queue, queue.len()));
+        assert_eq!(
+            titles(&queue),
+            ["top", "1", "2", "next", "3", "x", "y", "4", "last"]
+        );
+    }
+
+    #[test]
+    fn a_gap_is_found_again_when_the_queue_changed() {
+        let mut queue = Queue::new();
+        queue.replace(songs(4), 0);
+        let between = gap(&queue, 2);
+        let end = gap(&queue, 4);
+        // Auto DJ adding songs doesn't push it further down.
+        queue.add_last(named(&["dj"]), Origin::AutoDj);
+        queue.insert(named(&["x"]), end);
+        assert_eq!(titles(&queue), ["1", "2", "3", "4", "x", "dj"]);
+        queue.remove(&[between.after.unwrap()]);
+        queue.insert(named(&["y"]), between);
+        assert_eq!(titles(&queue), ["1", "y", "3", "4", "x", "dj"]);
+        queue.remove(&[between.before.unwrap()]);
+        queue.insert(named(&["z"]), between);
+        assert_eq!(titles(&queue), ["1", "y", "4", "x", "dj", "z"]);
+    }
+
+    #[test]
+    fn inserted_songs_keep_their_neighbour_when_unshuffled() {
+        let mut queue = Queue::new();
+        queue.replace(songs(8), 0);
+        queue.set_shuffle(true);
+        queue.insert(named(&["x", "y"]), gap(&queue, 4));
+        let shuffled = titles(&queue);
+        assert_eq!(shuffled[4..6], ["x", "y"], "not shuffled in");
+        queue.set_shuffle(false);
+        let order = titles(&queue);
+        let at = order
+            .iter()
+            .position(|title| *title == shuffled[3])
+            .unwrap();
+        assert_eq!(order[at + 1..at + 3], ["x", "y"]);
+        assert_eq!(order.len(), 10);
+        assert_eq!(current_title(&queue), "1");
+    }
+
     #[test]
     fn same_song_twice_gets_distinct_uids() {
         let mut queue = Queue::new();
@@ -991,6 +1101,11 @@ mod tests {
         let two = queue.items()[1].uid;
         queue.move_item(two, 3);
         assert_eq!(titles(&queue), ["1", "3", "(a)", "(b)", "2", "4"]);
+        // Nor do songs dropped there from elsewhere.
+        let inside = gap(&queue, 3);
+        let x = queue.insert(named(&["x"]), inside);
+        assert_eq!(titles(&queue), ["1", "3", "(a)", "(b)", "x", "2", "4"]);
+        queue.remove(&x);
         // Among the songs already played: next up instead.
         queue.jump_to(two);
         queue.move_item(b, 0);

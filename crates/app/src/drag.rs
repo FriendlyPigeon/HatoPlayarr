@@ -1,14 +1,13 @@
-//! Dragging songs, albums and artists onto a playlist's name in the sidebar.
+//! Dragging songs, albums and artists onto a playlist's name in the sidebar, or into the queue.
 //!
 //! [`handle`] makes something draggable, [`playlist`] is where it can be dropped, and [`edges`]
-//! scrolls the playlists when the pointer nears their top or bottom. In the queue and on playlist
-//! pages a drag can also put a song elsewhere in its list, which [`crate::reorder`] takes care of;
+//! scrolls the playlists when the pointer nears their top or bottom. [`crate::reorder`] takes care
+//! of drops into the queue, and of putting a song elsewhere in the queue or on a playlist's page;
 //! such a drag starts there, and can end on a playlist just the same.
 //!
 //! As there, the press lives in the handle's widget state, so a press, drag and release that
-//! arrive in one batch of events still pair up. The sidebar comes before the pages and the queue
-//! in the window, so it hears a release first: a drop on a playlist is known before the handle
-//! (or the list) reports that the drag is over.
+//! arrive in one batch of events still pair up. Where something can be dropped reports every
+//! release over it, and [`crate::pointer`] ends the drag after all of them.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
@@ -35,16 +34,22 @@ const LABEL_WIDTH: f32 = 260.0;
 pub struct Drag {
     /// Its name, shown next to the pointer.
     pub label: String,
-    /// What it adds to a playlist; nothing for an album that isn't here yet.
+    /// What it adds to a playlist or the queue; nothing for an album that isn't here yet.
     pub songs: Option<SongSource>,
     /// The list it can be put elsewhere in.
     pub place: Option<(ListId, Key)>,
     /// The pointer, in window coordinates.
     pub at: Point,
-    /// Auto-scroll speed of that list in pixels per frame (negative is up).
-    pub speed: f32,
-    /// The same for the playlists in the sidebar.
-    pub playlists_speed: f32,
+    pub speeds: Speeds,
+}
+
+/// How fast to scroll what the pointer is near the top or bottom of, in pixels per frame (negative
+/// is up).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Speeds {
+    pub playlists: f32,
+    pub queue: f32,
+    pub page: f32,
 }
 
 impl Drag {
@@ -54,7 +59,7 @@ impl Drag {
     }
 
     pub fn scrolls(&self) -> bool {
-        self.speed != 0.0 || self.playlists_speed != 0.0
+        self.speeds != Speeds::default()
     }
 }
 
@@ -123,6 +128,26 @@ pub fn label(drag: &Drag) -> Element<'_, Message> {
         .into()
     })
     .into()
+}
+
+/// Shows that what's being dragged can be dropped here.
+pub fn highlight(renderer: &mut Renderer, bounds: Rectangle) {
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds,
+            border: Border {
+                radius: theme::RADIUS.into(),
+                width: 1.5,
+                color: theme::ACCENT,
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        },
+        Color {
+            a: 0.2,
+            ..theme::ACCENT
+        },
+    );
 }
 
 fn area<'a>(content: impl Into<Element<'a, Message>>, role: Role) -> Element<'a, Message> {
@@ -248,7 +273,6 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             ) => match state.press.take() {
                 Some(press) if press.active => {
-                    shell.publish(Message::DragReleased);
                     // What was pressed must not take this release as a click.
                     content_cursor = mouse::Cursor::Unavailable;
                 }
@@ -330,22 +354,7 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         );
         if matches!(self.role, Role::Playlist { lit: true, .. }) && cursor.is_over(layout.bounds())
         {
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: layout.bounds(),
-                    border: Border {
-                        radius: theme::RADIUS.into(),
-                        width: 1.5,
-                        color: theme::ACCENT,
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Color {
-                    a: 0.2,
-                    ..theme::ACCENT
-                },
-            );
+            highlight(renderer, layout.bounds());
         }
     }
 

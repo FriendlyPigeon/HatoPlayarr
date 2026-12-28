@@ -169,7 +169,7 @@ fn downloads_badge(app: &App) -> Option<Element<'static, Message>> {
     )
 }
 
-/// Whether something is being dragged that can go in a playlist.
+/// Whether something is being dragged that can go in a playlist or the queue.
 fn carries_songs(app: &App) -> bool {
     app.drag.as_ref().is_some_and(|drag| drag.songs.is_some())
 }
@@ -582,7 +582,8 @@ fn panel_title<'a>(name: String, caption: Option<String>, folded: bool) -> Eleme
 fn queue(app: &App) -> Element<'_, Message> {
     let queue = &app.snapshot.queue;
     if queue.is_empty() {
-        return widgets::empty("Nothing queued. Play an album or song to start.");
+        let hint = "Nothing queued. Play an album or song to start, or drag one here.";
+        return queue_zone(app, widgets::empty(hint), 0.0);
     }
     let upcoming_dj = queue
         .items()
@@ -646,10 +647,6 @@ fn queue_list(app: &App) -> Element<'_, Message> {
     let queue = &app.snapshot.queue;
     let current = queue.current_index();
     let scroll = app.queue_scroll;
-    let dragging = app
-        .drag
-        .as_ref()
-        .is_some_and(|drag| drag.is_in(ListId::Queue));
     responsive(move |size: Size| {
         let count = queue.len();
         let scroll =
@@ -739,23 +736,37 @@ fn queue_list(app: &App) -> Element<'_, Message> {
             .height(Fill)
             .style(theme::scrollbar)
             .on_scroll(Message::QueueScrolled);
-        reorder::zone(
-            list,
-            reorder::Options {
-                list: ListId::Queue,
-                enabled: true,
-                dragging,
-            },
-            reorder::Geometry {
-                scroll,
-                header: 0.0,
-                row_height: QUEUE_ROW_HEIGHT,
-                count,
-                inset: QUEUE_INSET,
-            },
-        )
+        queue_zone(app, list, scroll)
     })
     .into()
+}
+
+/// Songs in the queue can be dragged elsewhere in it, and others dropped between them.
+fn queue_zone<'a>(
+    app: &App,
+    list: impl Into<Element<'a, Message>>,
+    scroll: f32,
+) -> Element<'a, Message> {
+    let dragging = app
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.is_in(ListId::Queue));
+    reorder::zone(
+        list,
+        reorder::Options {
+            list: ListId::Queue,
+            enabled: true,
+            dragging,
+            accepts: carries_songs(app) && !dragging,
+        },
+        reorder::Geometry {
+            scroll,
+            header: 0.0,
+            row_height: QUEUE_ROW_HEIGHT,
+            count: app.snapshot.queue.len(),
+            inset: QUEUE_INSET,
+        },
+    )
 }
 
 /// A track of an album that isn't in the library yet. The album's first row says how far along
