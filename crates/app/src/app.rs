@@ -1220,6 +1220,11 @@ impl App {
 
     /// Start whatever loading the page needs next (first load, next page, retry).
     fn load_page(&mut self, id: PageId) -> Task<Message> {
+        if let Some(page) = self.router.page_mut(id)
+            && matches!(page.screen, Screen::Settings)
+        {
+            return self.find_devices();
+        }
         let library = self.load_library_page(id, false);
         Task::batch([library, self.load_remote(id, false)])
     }
@@ -1853,6 +1858,23 @@ impl App {
                 self.settings.playback.crossfade_albums = on;
                 self.apply_crossfade()
             }
+            FormMessage::Output(output) => {
+                self.settings.playback.audio_device = output.name;
+                self.settings.playback.audio_device_label = output.label;
+                Task::batch([self.save_settings(), self.use_output()])
+            }
+            FormMessage::OutputChanged(Ok(())) => Task::none(),
+            FormMessage::OutputChanged(Err(error)) => {
+                self.toast(format!("Couldn't change the sound device: {error}"), true)
+            }
+            FormMessage::FindDevices => self.find_devices(),
+            FormMessage::DevicesFound(Ok(devices)) => {
+                form.devices = Some(devices);
+                Task::none()
+            }
+            FormMessage::DevicesFound(Err(error)) => {
+                self.toast(format!("Couldn't look up the sound devices: {error}"), true)
+            }
             FormMessage::Bitrate(bitrate) => {
                 self.settings.playback.max_bitrate_kbps = bitrate.0;
                 self.send(PlayerCommand::SetStreamOptions(self.stream_options()));
@@ -1979,6 +2001,37 @@ impl App {
             self.settings.playback.crossfade(),
         ));
         self.save_settings()
+    }
+
+    /// Play through the chosen sound device.
+    fn use_output(&mut self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        let name = self.settings.playback.audio_device.clone();
+        // Off the UI thread, as opening a device can take a moment.
+        Task::perform(
+            tokio::task::spawn_blocking(move || engine.set_device(name.as_deref())),
+            |done| {
+                let done = done.map_err(|error| error.to_string());
+                let done = done.and_then(|done| done.map_err(|error| error.to_string()));
+                Message::Settings(FormMessage::OutputChanged(done))
+            },
+        )
+    }
+
+    fn find_devices(&self) -> Task<Message> {
+        let Some(engine) = self.engine.clone() else {
+            return Task::none();
+        };
+        Task::perform(
+            tokio::task::spawn_blocking(move || engine.devices()),
+            |found| {
+                let found = found.map_err(|error| error.to_string());
+                let found = found.and_then(|found| found.map_err(|error| error.to_string()));
+                Message::Settings(FormMessage::DevicesFound(found))
+            },
+        )
     }
 
     fn player_config(&self) -> PlayerConfig {

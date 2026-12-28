@@ -8,13 +8,14 @@ publish.workspace = true
 
 [features]
 default = ["mpv"]
-mpv = ["dep:libmpv2"]
+mpv = ["dep:libmpv2", "dep:serde_json"]
 
 [dependencies]
 music-core.workspace = true
 flume.workspace = true
 libmpv2 = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 

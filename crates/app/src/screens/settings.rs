@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use audio_engine::AudioDevice;
 use iced::widget::{
     Space, button, checkbox, column, container, pick_list, row, slider, text, text_input, toggler,
 };
@@ -26,6 +27,8 @@ pub struct Form {
     pub lidarr_url: String,
     pub lidarr_key: String,
     pub lidarr_status: Status,
+    /// The connected sound devices, once they were looked up.
+    pub devices: Option<Vec<AudioDevice>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -47,6 +50,7 @@ impl Form {
             lidarr_url: settings.lidarr.url.clone(),
             lidarr_key: settings.lidarr.api_key.clone(),
             lidarr_status: Status::Idle,
+            devices: None,
         }
     }
 
@@ -70,6 +74,11 @@ pub enum FormMessage {
     CrossfadeSeconds(u32),
     CrossfadeCommit,
     CrossfadeAlbums(bool),
+    Output(Output),
+    OutputChanged(Result<(), String>),
+    /// Look up which sound devices are connected.
+    FindDevices,
+    DevicesFound(Result<Vec<AudioDevice>, String>),
     Bitrate(Bitrate),
     Scrobble(bool),
     AutoDj(bool),
@@ -99,6 +108,82 @@ impl fmt::Display for Choice {
     }
 }
 
+/// A sound device to play through.
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// `None` is the system's default.
+    pub name: Option<String>,
+    pub label: String,
+    connected: bool,
+}
+
+impl PartialEq for Output {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+
+impl fmt::Display for Output {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.label.chars().count() > OUTPUT_CHARS {
+            let start: String = self.label.chars().take(OUTPUT_CHARS - 1).collect();
+            write!(f, "{}…", start.trim_end())?;
+        } else {
+            f.write_str(&self.label)?;
+        }
+        if !self.connected {
+            f.write_str(" (not connected)")?;
+        }
+        Ok(())
+    }
+}
+
+/// The devices to choose from, and which of them is chosen. That one is there even while it's
+/// not connected.
+fn outputs(playback: &PlaybackSettings, devices: Option<&[AudioDevice]>) -> (Vec<Output>, Output) {
+    let default = Output {
+        name: None,
+        label: "System default".into(),
+        connected: true,
+    };
+    let found = devices.unwrap_or_default();
+    let same_label = |device: &AudioDevice| {
+        let same = found.iter().filter(|d| d.description == device.description);
+        same.count() > 1
+    };
+    let mut outputs = vec![default.clone()];
+    outputs.extend(found.iter().map(|device| Output {
+        name: Some(device.name.clone()),
+        label: if device.description.is_empty() || same_label(device) {
+            format!("{} ({})", device.description, device.name)
+                .trim_start()
+                .to_owned()
+        } else {
+            device.description.clone()
+        },
+        connected: true,
+    }));
+    let Some(name) = &playback.audio_device else {
+        return (outputs, default);
+    };
+    let known = outputs.iter().find(|o| o.name.as_ref() == Some(name));
+    let chosen = known.cloned().unwrap_or_else(|| {
+        let missing = Output {
+            name: Some(name.clone()),
+            label: if playback.audio_device_label.is_empty() {
+                name.clone()
+            } else {
+                playback.audio_device_label.clone()
+            },
+            // Until they were looked up, nobody knows.
+            connected: devices.is_none(),
+        };
+        outputs.push(missing.clone());
+        missing
+    });
+    (outputs, chosen)
+}
+
 /// Streaming quality: `None` streams the original file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bitrate(pub Option<u32>);
@@ -111,6 +196,9 @@ impl fmt::Display for Bitrate {
         }
     }
 }
+
+/// How much of a sound device's name fits on a line.
+const OUTPUT_CHARS: usize = 78;
 
 const BITRATES: [Bitrate; 5] = [
     Bitrate(None),
@@ -187,6 +275,21 @@ pub fn view<'a>(
     );
 
     let playback = &settings.playback;
+    let (outputs, output) = outputs(playback, form.devices.as_deref());
+    let disconnected = (!output.connected)
+        .then(|| note("It isn't connected right now, so songs play through the system's default."));
+    let output = column![
+        text("Play through"),
+        // On its own line, as the names can be long.
+        pick_list(outputs, Some(output), |v| {
+            Message::Settings(FormMessage::Output(v))
+        })
+        .on_open(msg(FormMessage::FindDevices))
+        .text_size(14)
+        .width(Fill),
+        disconnected,
+    ]
+    .spacing(6);
     let even_volume = column![
         setting(
             "Even out volume",
@@ -228,6 +331,7 @@ pub fn view<'a>(
         "Playback",
         "",
         column![
+            output,
             even_volume,
             measuring,
             setting(
@@ -569,4 +673,53 @@ fn lidarr_card<'a>(
          Lidarr monitors an artist. Nothing is downloaded that you didn't ask for.",
         body,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chosen_device_is_always_there_to_see() {
+        let device = |name: &str, description: &str| AudioDevice {
+            name: name.into(),
+            description: description.into(),
+        };
+        let found = [
+            device("pipewire/a", "Speakers"),
+            device("pipewire/b", "Screen"),
+            device("pipewire/c", "Screen"),
+        ];
+        let labels = |outputs: &[Output]| outputs.iter().map(Output::to_string).collect::<Vec<_>>();
+        let mut playback = PlaybackSettings::default();
+
+        let (all, chosen) = outputs(&playback, Some(&found));
+        assert_eq!(chosen.name, None);
+        assert_eq!(
+            labels(&all),
+            [
+                "System default",
+                "Speakers",
+                "Screen (pipewire/b)",
+                "Screen (pipewire/c)"
+            ]
+        );
+
+        playback.audio_device = Some("pipewire/a".into());
+        playback.audio_device_label = "Speakers".into();
+        assert_eq!(outputs(&playback, Some(&found)).1.to_string(), "Speakers");
+        // Unplugged.
+        let (all, chosen) = outputs(&playback, Some(&found[1..2]));
+        assert_eq!(chosen.to_string(), "Speakers (not connected)");
+        assert_eq!(
+            labels(&all),
+            ["System default", "Screen", "Speakers (not connected)"]
+        );
+        playback.audio_device_label = "é".repeat(100);
+        let label = outputs(&playback, None).1.to_string();
+        assert_eq!(label, format!("{}…", "é".repeat(OUTPUT_CHARS - 1)));
+        playback.audio_device_label = "Speakers".into();
+        // Not looked up yet, so don't claim that.
+        assert_eq!(outputs(&playback, None).1.to_string(), "Speakers");
+    }
 }

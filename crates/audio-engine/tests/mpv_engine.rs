@@ -389,3 +389,36 @@ fn only_whole_songs_are_measured() {
         .measure(&whole, &AtomicBool::new(true))
         .unwrap_err();
 }
+
+#[test]
+fn plays_on_when_the_chosen_device_is_missing() {
+    let song = sine_wav("device.wav", 1.0);
+    let missing = "nothing/like-this";
+    let engine = MpvEngine::new(MpvOptions {
+        audio_output: Some("null".into()),
+        audio_device: Some(missing.into()),
+        ..MpvOptions::default()
+    })
+    .unwrap();
+    let listed = engine.devices().unwrap();
+    assert!(
+        listed.iter().all(|d| d.name != missing && d.name != "auto"),
+        "{listed:?}"
+    );
+
+    let events = engine.events();
+    engine.load(&source(&song), false).unwrap();
+    let seen = collect_until(
+        &events,
+        Duration::from_secs(10),
+        |e| matches!(e, EngineEvent::Position(at) if at.as_millis() > 200),
+    );
+    engine.set_device(None).unwrap();
+    engine.set_device(Some(missing)).unwrap();
+    let rest = collect_until(&events, Duration::from_secs(10), |e| {
+        *e == EngineEvent::Ended
+    });
+    assert_eq!(rest.last(), Some(&EngineEvent::Ended), "{seen:?} {rest:?}");
+    let failed = |e: &EngineEvent| matches!(e, EngineEvent::Error(_));
+    assert!(!seen.iter().chain(&rest).any(failed), "{seen:?} {rest:?}");
+}

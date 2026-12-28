@@ -17,12 +17,14 @@ use std::time::{Duration, Instant};
 use libmpv2::events::{Event, PropertyData};
 use libmpv2::{Format, Mpv, mpv_end_file_reason};
 
-use crate::{EngineError, EngineEvent, MediaSource, PlaybackEngine, Result, Transition, fade};
+use crate::{
+    AudioDevice, EngineError, EngineEvent, MediaSource, PlaybackEngine, Result, Transition, fade,
+};
 
 /// Startup settings for [`MpvEngine`].
 #[derive(Debug, Clone)]
 pub struct MpvOptions {
-    /// mpv `audio-device` name; `None` uses the default output.
+    /// An [`AudioDevice`]'s name; `None` uses the default output.
     pub audio_device: Option<String>,
     /// mpv `ao` driver override, e.g. `"null"` for tests. `None` lets mpv pick.
     pub audio_output: Option<String>,
@@ -57,6 +59,10 @@ const OBS_DURATION: u64 = 3;
 const OBS_PAUSE: u64 = 4;
 const OBS_CACHE_PAUSE: u64 = 5;
 const OBS_IDLE: u64 = 6;
+const OBS_DEVICES: u64 = 7;
+
+/// What mpv calls the system's default device.
+const DEFAULT_DEVICE: &str = "auto";
 
 /// Loud songs peak a few dB above full scale once they are decoded and converted to the sound
 /// card's sample rate. Windows squashes anything above it, which distorts, so everything is
@@ -123,6 +129,13 @@ struct State {
     paused: bool,
     volume: f32,
     muted: bool,
+    /// The chosen device, connected or not. `None` is the system's default.
+    device: Option<String>,
+    /// The one mpv was told to use. Only the chosen one while it's connected: with some systems,
+    /// mpv plays nothing at all on a device that isn't there.
+    device_in_use: Option<String>,
+    /// Hearing about devices that come and go, which only matters once one was chosen.
+    watching_devices: bool,
 }
 
 struct Shared {
@@ -156,6 +169,9 @@ impl MpvEngine {
             paused: false,
             volume: options.volume,
             muted: false,
+            device: options.audio_device.clone(),
+            device_in_use: None,
+            watching_devices: false,
         };
         let shared = Arc::new(Shared {
             options,
@@ -165,7 +181,13 @@ impl MpvEngine {
             closing: AtomicBool::new(false),
             sender,
         });
-        start_deck(&shared, 0, &shared.lock())?;
+        {
+            let mut state = shared.lock();
+            start_deck(&shared, 0, &state)?;
+            if let Err(error) = shared.use_chosen_device(&mut state) {
+                tracing::warn!(%error, "couldn't use the chosen sound device");
+            }
+        }
         Ok(Self { shared, events })
     }
 }
@@ -323,6 +345,19 @@ impl PlaybackEngine for MpvEngine {
             .map_err(mpv_err("af"))
     }
 
+    fn devices(&self) -> Result<Vec<AudioDevice>> {
+        let deck = self.shared.deck(self.shared.lock().active);
+        let driver = deck.get_property::<String>("current-ao").ok();
+        let chosen = self.shared.lock().device.clone();
+        Ok(of_one_driver(list_devices(deck)?, driver, chosen))
+    }
+
+    fn set_device(&self, name: Option<&str>) -> Result<()> {
+        let mut state = self.shared.lock();
+        state.device = name.map(Into::into);
+        self.shared.use_chosen_device(&mut state)
+    }
+
     fn events(&self) -> flume::Receiver<EngineEvent> {
         self.events.clone()
     }
@@ -352,7 +387,7 @@ fn start_deck(shared: &Arc<Shared>, index: usize, state: &State) -> Result<()> {
         init.set_option("volume", volume_value(state.volume))?;
         init.set_option("volume-gain", HEADROOM_DB)?;
         init.set_option("mute", state.muted)?;
-        if let Some(device) = &options.audio_device {
+        if let Some(device) = &state.device_in_use {
             init.set_option("audio-device", device.as_str())?;
         }
         if let Some(ao) = &options.audio_output {
@@ -403,6 +438,29 @@ impl Shared {
         for deck in self.decks() {
             deck.set_property(name, value).map_err(mpv_err(name))?;
         }
+        Ok(())
+    }
+
+    /// Go to the chosen device if it's connected, or else to the system's default.
+    fn use_chosen_device(&self, state: &mut State) -> Result<()> {
+        // Both decks hear the same, so one is enough to ask.
+        let deck = self.deck(0);
+        if state.device.is_some() && !state.watching_devices {
+            deck.observe_property("audio-device-list", Format::String, OBS_DEVICES)
+                .map_err(mpv_err("observe audio-device-list"))?;
+            state.watching_devices = true;
+        }
+        let device = match &state.device {
+            Some(name) if list_devices(deck)?.iter().any(|d| d.name == *name) => Some(name),
+            _ => None,
+        };
+        if state.device_in_use.as_ref() == device {
+            return Ok(());
+        }
+        tracing::info!(?device, "changing the sound device");
+        let device = device.cloned();
+        self.set_on_decks("audio-device", device.as_deref().unwrap_or(DEFAULT_DEVICE))?;
+        state.device_in_use = device;
         Ok(())
     }
 
@@ -478,6 +536,14 @@ impl Shared {
             let active = state.active == index;
             match event {
                 Event::Shutdown => break,
+                Event::PropertyChange {
+                    reply_userdata: OBS_DEVICES,
+                    ..
+                } => {
+                    if let Err(error) = self.use_chosen_device(&mut state) {
+                        tracing::warn!(%error, "couldn't change the sound device");
+                    }
+                }
                 Event::StartFile => {
                     last_end_reason = None;
                     if active {
@@ -713,6 +779,35 @@ impl Shared {
     }
 }
 
+/// Every device mpv knows, of every driver it could use.
+fn list_devices(deck: &Mpv) -> Result<Vec<AudioDevice>> {
+    let list = deck
+        .get_property::<String>("audio-device-list")
+        .map_err(mpv_err("audio-device-list"))?;
+    serde_json::from_str(&list).map_err(|e| EngineError::Command(format!("audio-device-list: {e}")))
+}
+
+/// mpv lists the same devices again for each driver, as `driver/device`. Keeps those of the
+/// driver it uses, or else the first one with any, which is the one it tries first. The chosen
+/// one always stays.
+fn of_one_driver(
+    devices: Vec<AudioDevice>,
+    current: Option<String>,
+    chosen: Option<String>,
+) -> Vec<AudioDevice> {
+    let driver_of = |device: &AudioDevice| Some(device.name.split_once('/')?.0.to_owned());
+    let drivers: Vec<String> = devices.iter().filter_map(driver_of).collect();
+    let driver = current
+        .filter(|current| drivers.contains(current))
+        .or_else(|| drivers.first().cloned());
+    devices
+        .into_iter()
+        .filter(|device| {
+            chosen.as_ref() == Some(&device.name) || driver.is_some() && driver_of(device) == driver
+        })
+        .collect()
+}
+
 /// The filter for a song's own level. mpv's volume settings would change what's still to be heard
 /// of the song before it too, when songs follow each other without a gap.
 fn gain_filter(gain_db: Option<f32>) -> String {
@@ -759,4 +854,45 @@ fn seek_to(mpv: &Mpv, position: Duration) -> Result<()> {
     let seconds = format!("{:.3}", position.as_secs_f64());
     mpv.command("seek", &[&seconds, "absolute"])
         .map_err(mpv_err("seek"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_the_devices_of_one_driver() {
+        let list: Vec<AudioDevice> = [
+            "auto",
+            "pipewire",
+            "pipewire/speakers",
+            "pipewire/screen",
+            "pulse/speakers",
+            "alsa",
+            "alsa/front:CARD=Generic,DEV=0",
+        ]
+        .map(|name| AudioDevice {
+            name: name.into(),
+            description: name.to_uppercase(),
+        })
+        .into();
+        let names = |current: Option<&str>, chosen: Option<&str>| {
+            let devices = of_one_driver(
+                list.clone(),
+                current.map(Into::into),
+                chosen.map(Into::into),
+            );
+            devices.into_iter().map(|d| d.name).collect::<Vec<_>>()
+        };
+        let pipewire = ["pipewire/speakers", "pipewire/screen"];
+        assert_eq!(names(None, None), pipewire);
+        assert_eq!(names(Some("null"), Some("gone")), pipewire);
+        assert_eq!(names(Some("pulse"), None), ["pulse/speakers"]);
+        // One from another driver, chosen in the settings file.
+        assert_eq!(
+            names(Some("pulse"), Some("alsa")),
+            ["pulse/speakers", "alsa"]
+        );
+        assert!(of_one_driver(Vec::new(), None, None).is_empty());
+    }
 }

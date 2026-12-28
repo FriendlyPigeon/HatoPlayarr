@@ -99,8 +99,10 @@ pub struct PlaybackSettings {
     /// Ask the server to transcode down to this bitrate; `None` streams originals.
     pub max_bitrate_kbps: Option<u32>,
     pub scrobble: bool,
-    /// mpv audio device name; `None` uses the system default.
+    /// The name of the sound device to play through; `None` uses the system's default.
     pub audio_device: Option<String>,
+    /// What people call it, to show while it's not connected.
+    pub audio_device_label: String,
 }
 
 impl PlaybackSettings {
@@ -128,6 +130,7 @@ impl Default for PlaybackSettings {
             max_bitrate_kbps: None,
             scrobble: true,
             audio_device: None,
+            audio_device_label: String::new(),
         }
     }
 }

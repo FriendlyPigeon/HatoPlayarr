@@ -6,8 +6,8 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::{
-    EngineError, EngineEvent, Loudness, LoudnessMeter, MediaSource, PlaybackEngine, Result,
-    Transition,
+    AudioDevice, EngineError, EngineEvent, Loudness, LoudnessMeter, MediaSource, PlaybackEngine,
+    Result, Transition,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -25,6 +25,7 @@ pub enum FakeCall {
     SetVolume(f32),
     SetMuted(bool),
     SetGain(Option<f32>),
+    SetDevice(Option<String>),
 }
 
 pub struct FakeEngine {
@@ -108,6 +109,14 @@ impl PlaybackEngine for FakeEngine {
 
     fn set_gain(&self, gain_db: Option<f32>) -> Result<()> {
         self.record(FakeCall::SetGain(gain_db))
+    }
+
+    fn devices(&self) -> Result<Vec<AudioDevice>> {
+        Ok(Vec::new())
+    }
+
+    fn set_device(&self, name: Option<&str>) -> Result<()> {
+        self.record(FakeCall::SetDevice(name.map(Into::into)))
     }
 
     fn events(&self) -> flume::Receiver<EngineEvent> {

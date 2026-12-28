@@ -63,6 +63,15 @@ pub enum Transition {
     Crossfade(Duration),
 }
 
+/// Something sound can come out of: speakers, headphones, a screen.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct AudioDevice {
+    /// Identifies it, also the next time the app runs.
+    pub name: String,
+    /// For people.
+    pub description: String,
+}
+
 /// An audio backend.
 pub trait PlaybackEngine: Send + Sync {
     /// Replace everything and start (or prepare, if `paused`) this source.
@@ -79,6 +88,11 @@ pub trait PlaybackEngine: Send + Sync {
     fn set_muted(&self, muted: bool) -> Result<()>;
     /// Change the current source's [`MediaSource::gain_db`] while it plays.
     fn set_gain(&self, gain_db: Option<f32>) -> Result<()>;
+    /// The devices that are connected now. May take a moment.
+    fn devices(&self) -> Result<Vec<AudioDevice>>;
+    /// Play through the device with this name, also when it's connected later; until then, and
+    /// for `None`, through the system's default. May take a moment.
+    fn set_device(&self, name: Option<&str>) -> Result<()>;
     /// Events, in order. Each engine has one receiver; clone it to share.
     fn events(&self) -> flume::Receiver<EngineEvent>;
 }
