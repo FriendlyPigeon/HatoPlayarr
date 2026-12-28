@@ -196,6 +196,17 @@ pub fn view<'a>(
             "Shuffle",
             Some(Message::Page(id, PageMessage::PlayArtist { shuffle: true }))
         ),
+        widgets::with_tip(
+            widgets::pill_button(
+                Icon::Radio,
+                "Radio",
+                Some(Message::StartArtistRadio(
+                    artist.id.clone(),
+                    artist.name.clone()
+                ))
+            ),
+            "Songs by them and similar artists, from your library"
+        ),
         widgets::heart_button(LibraryItemId::Artist(artist.id.clone()), starred, 22.0),
     ]
     .push(lidarr::artist_button(ctx, &state.remote))

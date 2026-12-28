@@ -314,6 +314,110 @@ async fn shuffle_keeps_the_current_track_and_preloads_the_new_next() {
     }
 }
 
+// --- Radio ---
+
+fn radio(h: &Harness, song: &str) -> PlayerCommand {
+    PlayerCommand::StartRadio {
+        seed: Box::new(h.library.song_by_id(song)),
+        name: "Test".into(),
+    }
+}
+
+/// How many songs the radio got.
+async fn radio_ready(events: &mut tokio::sync::broadcast::Receiver<PlayerEvent>) -> usize {
+    let found = async {
+        loop {
+            if let Ok(PlayerEvent::RadioReady { name, count }) = events.recv().await {
+                assert_eq!(name, "Test");
+                return count;
+            }
+        }
+    };
+    let found = tokio::time::timeout(Duration::from_secs(2), found).await;
+    found.expect("no radio")
+}
+
+#[tokio::test]
+async fn a_radio_takes_over_the_queue() {
+    // Auto DJ is on, but the radio's own songs are enough.
+    let config = PlayerConfig {
+        auto_dj: AutoDjSettings {
+            enabled: true,
+            ..AutoDjSettings::default()
+        },
+        ..PlayerConfig::default()
+    };
+    let h = harness(MemoryLibrary::generate(3, 2, 4, &["Rock"]), config);
+    let mut events = h.player.subscribe();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: h.library.songs[..5].to_vec(),
+        start: 0,
+    });
+    until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    h.engine.take_calls();
+
+    h.player.send(radio(&h, "so2.1.1"));
+    let added = radio_ready(&mut events).await;
+    assert_eq!(added, 22, "all but this one and the one that just played");
+    let snapshot = h.player.snapshot();
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 2.1.1"));
+    assert_eq!(snapshot.queue.current_index(), Some(0));
+    assert_eq!(snapshot.queue.len(), 23);
+    let items = snapshot.queue.items();
+    assert!(items.iter().all(|item| item.origin == Origin::User));
+    assert_eq!(
+        loads_and_preloads(&h.engine.take_calls())[0],
+        "load so2.1.1"
+    );
+}
+
+#[tokio::test]
+async fn a_radio_of_the_playing_song_lets_it_play_on() {
+    let h = harness(
+        MemoryLibrary::generate(3, 1, 4, &["Rock"]),
+        PlayerConfig::default(),
+    );
+    let mut events = h.player.subscribe();
+    h.player.send(PlayerCommand::PlayNow {
+        songs: h.library.songs[..4].to_vec(),
+        start: 1,
+    });
+    h.player.send(PlayerCommand::Pause);
+    until(&h.player, |s| s.status == PlaybackStatus::Paused).await;
+    h.engine.take_calls();
+
+    h.player.send(radio(&h, "so1.1.2"));
+    assert_eq!(radio_ready(&mut events).await, 11);
+    let snapshot = h.player.snapshot();
+    assert_eq!(snapshot.status, PlaybackStatus::Playing);
+    assert_eq!(snapshot.queue.current_index(), Some(0));
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.2"));
+    let calls = h.engine.take_calls();
+    assert!(
+        !calls.iter().any(|c| matches!(c, FakeCall::Load { .. })),
+        "started over: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_radio_that_was_replaced_adds_nothing() {
+    let h = harness(
+        MemoryLibrary::generate(3, 1, 4, &["Rock"]),
+        PlayerConfig::default(),
+    );
+    h.player.send(radio(&h, "so1.1.1"));
+    h.player.send(PlayerCommand::PlayNow {
+        songs: h.library.songs[4..6].to_vec(),
+        start: 0,
+    });
+    until(&h.player, |s| {
+        current_title(s).as_deref() == Some("Song 2.1.1")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(h.player.snapshot().queue.len(), 2);
+}
+
 // --- Albums that aren't in the library yet ---
 
 /// Two songs of album 1 playing, and album 2 (songs `so1.2.*`) to wait for.

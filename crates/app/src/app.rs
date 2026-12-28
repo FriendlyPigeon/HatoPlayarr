@@ -76,6 +76,7 @@ const SIMILAR_ARTISTS: u32 = 40;
 /// Position reports come every 250 ms; a lyric line starting sooner than this gets its own wake-up.
 const LYRICS_TICK_WITHIN: Duration = Duration::from_millis(300);
 pub const SEARCH_INPUT: &str = "search-input";
+const NO_PLAYBACK: &str = "Audio playback isn't available (libmpv failed to start)";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -172,6 +173,12 @@ pub enum Message {
     /// Fetch a playlist's songs, then play or queue them.
     PlayPlaylist(PlaylistId, Placement),
     ShuffleGenre(String),
+    /// Play a song, and songs from the library that go well with it.
+    StartRadio(Box<Song>),
+    /// The same, starting with one of the artist's songs.
+    StartArtistRadio(ArtistId, String),
+    /// The song for the radio with this name to start with.
+    RadioSeedFound(String, Result<Option<Song>, String>),
     Enqueue(Result<Vec<Song>, String>, Placement),
     SeekPreview(f32),
     SeekCommit,
@@ -893,6 +900,21 @@ impl App {
             Message::ShuffleGenre(genre) => {
                 self.play_source(SongSource::Genre(genre), true, Placement::Now)
             }
+            Message::StartRadio(song) => {
+                let name = format!("“{}”", song.title);
+                self.start_radio(name, *song)
+            }
+            Message::StartArtistRadio(artist, name) => match self.library.clone() {
+                Some(library) => Task::perform(source::radio_seed(library, artist), move |seed| {
+                    Message::RadioSeedFound(name.clone(), seed)
+                }),
+                None => Task::none(),
+            },
+            Message::RadioSeedFound(name, seed) => match seed {
+                Ok(Some(song)) => self.start_radio(name, song),
+                Ok(None) => self.toast(format!("Found no songs by {name}"), true),
+                Err(error) => self.toast(format!("Couldn't start {name} radio: {error}"), true),
+            },
             Message::PlayPlaylist(id, placement) => {
                 self.play_source(SongSource::Playlist(id), false, placement)
             }
@@ -3494,14 +3516,20 @@ impl App {
             Target::Artist(artist) => {
                 let play = |placement| Message::PlayArtist(artist.id.clone(), placement);
                 Self::play_entries(&mut menu, play);
-                menu.group().item(
-                    Icon::PlaylistAdd,
-                    "Add to playlist…",
-                    Message::Playlist(PlaylistMessage::AddTo(
-                        SongSource::Artist(artist.id.clone()),
-                        artist.name.clone(),
-                    )),
-                );
+                menu.group()
+                    .item(
+                        Icon::Radio,
+                        "Start radio",
+                        Message::StartArtistRadio(artist.id.clone(), artist.name.clone()),
+                    )
+                    .item(
+                        Icon::PlaylistAdd,
+                        "Add to playlist…",
+                        Message::Playlist(PlaylistMessage::AddTo(
+                            SongSource::Artist(artist.id.clone()),
+                            artist.name.clone(),
+                        )),
+                    );
                 let item = LibraryItemId::Artist(artist.id.clone());
                 let starred = self.is_starred(&item, artist.starred);
                 menu.group().favorite(item, starred);
@@ -3616,16 +3644,22 @@ impl App {
             .item(Icon::Add, "Add to queue", play(Placement::Last));
     }
 
-    /// What every song's menu has: add to a playlist, go to its album and artists, favorite.
+    /// What every song's menu has: start a radio, add to a playlist, go to its album and artists, favorite.
     fn song_entries(&self, menu: &mut menu::Builder, song: &Song, screen: Option<&Screen>) {
-        menu.group().item(
-            Icon::PlaylistAdd,
-            "Add to playlist…",
-            Message::Playlist(PlaylistMessage::AddTo(
-                SongSource::Songs(vec![song.clone()]),
-                song.title.clone(),
-            )),
-        );
+        menu.group()
+            .item(
+                Icon::Radio,
+                "Start radio",
+                Message::StartRadio(Box::new(song.clone())),
+            )
+            .item(
+                Icon::PlaylistAdd,
+                "Add to playlist…",
+                Message::Playlist(PlaylistMessage::AddTo(
+                    SongSource::Songs(vec![song.clone()]),
+                    song.title.clone(),
+                )),
+            );
         menu.group();
         if let Some(album) = &song.album_id {
             let on_its_page = matches!(screen, Some(Screen::Album(state)) if &state.id == album);
@@ -4078,10 +4112,7 @@ impl App {
             return Task::none();
         }
         if self.player.is_none() {
-            return self.toast(
-                "Audio playback isn't available (libmpv failed to start)",
-                true,
-            );
+            return self.toast(NO_PLAYBACK, true);
         }
         let count = crate::format::count(songs.len() as u64, "song", "songs");
         match placement {
@@ -4098,6 +4129,16 @@ impl App {
                 self.toast(format!("Added {count} to the queue"), false)
             }
         }
+    }
+
+    /// Its other songs come once the player has found them.
+    fn start_radio(&mut self, name: String, seed: Song) -> Task<Message> {
+        if self.player.is_none() {
+            return self.toast(NO_PLAYBACK, true);
+        }
+        let seed = Box::new(seed);
+        self.send(PlayerCommand::StartRadio { seed, name });
+        Task::none()
     }
 
     fn player_event(&mut self, event: PlayerEvent) -> Task<Message> {
@@ -4135,6 +4176,13 @@ impl App {
             }
             PlayerEvent::TrackChanged(_) => {}
             PlayerEvent::AutoDjAdded { .. } => {}
+            PlayerEvent::RadioReady { name, count: 0 } => {
+                return self.toast(format!("Found no songs like {name} in your library"), true);
+            }
+            PlayerEvent::RadioReady { name, count } => {
+                let count = crate::format::count(count as u64, "song", "songs");
+                return self.toast(format!("{name} radio: added {count}"), false);
+            }
             // The settings show how far it is.
             PlayerEvent::Measured => {}
             PlayerEvent::LibraryMeasured(result) => {

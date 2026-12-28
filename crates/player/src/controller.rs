@@ -92,6 +92,11 @@ pub enum PlayerEvent {
     AutoDjAdded {
         count: usize,
     },
+    /// The songs for a radio are in the queue, or there were none.
+    RadioReady {
+        name: String,
+        count: usize,
+    },
     /// The [`LevelStore`] has something new.
     Measured,
     /// Measuring the whole library ended by itself; the error is a message for people.
@@ -105,6 +110,13 @@ pub enum PlayerCommand {
     PlayNow {
         songs: Vec<Song>,
         start: usize,
+    },
+    /// Replace the queue with `seed` and songs that go well with it. If it's playing already, it
+    /// goes on where it is.
+    StartRadio {
+        seed: Box<Song>,
+        /// What the radio is of, for [`PlayerEvent::RadioReady`].
+        name: String,
     },
     PlayNext(Vec<Song>),
     AddLast(Vec<Song>),
@@ -165,6 +177,7 @@ impl std::fmt::Debug for PlayerCommand {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PlayNow { songs, start } => write!(f, "PlayNow({} songs, {start})", songs.len()),
+            Self::StartRadio { seed, .. } => write!(f, "StartRadio({})", seed.id),
             Self::PlayNext(s) => write!(f, "PlayNext({})", s.len()),
             Self::AddLast(s) => write!(f, "AddLast({})", s.len()),
             Self::Wait(album) => write!(f, "Wait({}, {:?})", album.mbid, album.when),
@@ -291,7 +304,7 @@ pub fn spawn(
         tracing::warn!(%error, "could not set initial volume");
     }
 
-    let (auto_dj_tx, auto_dj_rx) = mpsc::unbounded_channel();
+    let (picked_tx, picked_rx) = mpsc::unbounded_channel();
     let (measured_tx, measured_rx) = mpsc::unbounded_channel();
     let mut controller = Controller {
         engine_events: engine.events(),
@@ -322,8 +335,9 @@ pub fn spawn(
         scrobble_enabled: config.scrobble,
         scrobble: ScrobbleTracker::default(),
         auto_dj: config.auto_dj,
-        auto_dj_tx,
-        auto_dj_in_flight: false,
+        picked_tx,
+        picking: None,
+        pickings: 0,
         auto_dj_last_attempt: None,
         artist_index: None,
         history: VecDeque::new(),
@@ -331,7 +345,7 @@ pub fn spawn(
         snapshot: snapshot_tx,
     };
     controller.restart_measurer();
-    tokio::spawn(controller.run(command_rx, auto_dj_rx, measured_rx));
+    tokio::spawn(controller.run(command_rx, picked_rx, measured_rx));
 
     PlayerHandle {
         commands: command_tx,
@@ -340,8 +354,17 @@ pub fn spawn(
     }
 }
 
-/// What a finished Auto DJ run sends back to the controller.
-struct AutoDjResult {
+/// Songs being looked for, by Auto DJ or for a radio.
+struct Picking {
+    id: u64,
+    /// The radio's name, if it's for one.
+    radio: Option<String>,
+}
+
+/// What came of a [`Picking`].
+struct Picked {
+    id: u64,
+    /// The queue item the songs should go with.
     seed: u64,
     outcome: AutoDjOutcome,
     /// The library artist index, if this run had to build it.
@@ -412,8 +435,10 @@ struct Controller {
     scrobble: ScrobbleTracker,
 
     auto_dj: AutoDjSettings,
-    auto_dj_tx: mpsc::UnboundedSender<AutoDjResult>,
-    auto_dj_in_flight: bool,
+    picked_tx: mpsc::UnboundedSender<Picked>,
+    picking: Option<Picking>,
+    /// Counts them, to tell their results apart.
+    pickings: u64,
     /// (seed uid, remaining) of the last Auto DJ run, so one situation triggers once.
     auto_dj_last_attempt: Option<(u64, usize)>,
     artist_index: Option<(Instant, Arc<LibraryArtistIndex>)>,
@@ -428,7 +453,7 @@ impl Controller {
     async fn run(
         mut self,
         mut commands: mpsc::UnboundedReceiver<PlayerCommand>,
-        mut auto_dj_results: mpsc::UnboundedReceiver<AutoDjResult>,
+        mut picked: mpsc::UnboundedReceiver<Picked>,
         mut measured: mpsc::UnboundedReceiver<Measured>,
     ) {
         let engine_events = self.engine_events.clone();
@@ -446,7 +471,7 @@ impl Controller {
                     Ok(event) => self.on_engine(event),
                     Err(_) => break,
                 },
-                Some(result) = auto_dj_results.recv() => self.on_auto_dj(result),
+                Some(picked) = picked.recv() => self.on_picked(picked),
                 Some(measured) = measured.recv() => self.on_measured(measured),
                 () = tokio::time::sleep_until(held_until.unwrap_or_else(Instant::now).into()),
                     if held_until.is_some() => self.release(),
@@ -463,6 +488,7 @@ impl Controller {
                 self.queue_changed();
                 self.load_current(true);
             }
+            PlayerCommand::StartRadio { seed, name } => self.start_radio(*seed, name),
             PlayerCommand::PlayNext(songs) => {
                 self.queue.play_next(songs);
                 self.after_queue_edit();
@@ -596,6 +622,7 @@ impl Controller {
                 self.levels = levels;
                 self.restart_measurer();
                 self.artist_index = None;
+                self.picking = None;
                 self.queue.clear();
                 self.queue_changed();
                 self.stop();
@@ -740,27 +767,66 @@ impl Controller {
         self.load_current(!hold);
     }
 
-    fn on_auto_dj(&mut self, result: AutoDjResult) {
-        let AutoDjResult {
-            seed,
-            outcome,
-            built_index,
-        } = result;
-        self.auto_dj_in_flight = false;
-        if let Some(index) = built_index {
-            self.artist_index = Some((Instant::now(), index));
-        }
-        tracing::info!(tiers = ?outcome.tiers, "auto dj");
-        // The user may have turned it off or cleared the queue meanwhile.
-        if !self.auto_dj.enabled || self.queue.position_of(seed).is_none() {
+    fn start_radio(&mut self, seed: Song, name: String) {
+        let current = self.queue.current().map(|item| item.uid);
+        let playing = self.loaded.is_some()
+            && self
+                .queue
+                .current_song()
+                .is_some_and(|song| song.id == seed.id);
+        if !playing {
+            self.queue.replace(vec![seed], 0);
+            self.queue_changed();
+            // First, or Auto DJ would go looking for songs too.
+            self.pick(Some(name));
+            self.load_current(true);
             return;
         }
-        let count = outcome.songs.len();
+        let others: Vec<u64> = self
+            .queue
+            .items()
+            .iter()
+            .filter(|item| item.song().is_some() && Some(item.uid) != current)
+            .map(|item| item.uid)
+            .collect();
+        self.queue.remove(&others);
+        self.pick(Some(name));
+        if self.status != PlaybackStatus::Playing {
+            self.set_paused(false);
+        }
+        self.after_queue_edit();
+    }
+
+    fn on_picked(&mut self, picked: Picked) {
+        let Some(Picking { radio, .. }) = self.picking.take_if(|picking| picking.id == picked.id)
+        else {
+            // A radio was started since.
+            return;
+        };
+        if let Some(index) = picked.built_index {
+            self.artist_index = Some((Instant::now(), index));
+        }
+        let AutoDjOutcome { songs, tiers } = picked.outcome;
+        tracing::info!(?tiers, radio = radio.is_some(), "picked songs");
+        // The user may have turned it off or cleared the queue meanwhile.
+        let wanted = radio.is_some() || self.auto_dj.enabled;
+        if !wanted || self.queue.position_of(picked.seed).is_none() {
+            self.maybe_auto_dj();
+            return;
+        }
+        let count = songs.len();
         if count > 0 {
-            self.queue.add_last(outcome.songs, Origin::AutoDj);
+            let origin = match radio {
+                Some(_) => Origin::User,
+                None => Origin::AutoDj,
+            };
+            self.queue.add_last(songs, origin);
             self.after_queue_edit();
         }
-        self.send(PlayerEvent::AutoDjAdded { count });
+        self.send(match radio {
+            Some(name) => PlayerEvent::RadioReady { name, count },
+            None => PlayerEvent::AutoDjAdded { count },
+        });
     }
 
     /// Load the current queue item into the engine.
@@ -1089,11 +1155,10 @@ impl Controller {
     }
 
     fn maybe_auto_dj(&mut self) {
-        if !self.auto_dj.enabled || self.auto_dj_in_flight {
+        if !self.auto_dj.enabled || self.picking.is_some() {
             return;
         }
-        let current = self.queue.current().map(|item| item.uid);
-        let (Some(seed), Some(seed_song)) = (current, self.queue.current_song()) else {
+        let Some(seed) = self.queue.current().map(|item| item.uid) else {
             return;
         };
         let remaining = self.queue.remaining();
@@ -1103,6 +1168,16 @@ impl Controller {
         if self.auto_dj_last_attempt == Some((seed, remaining)) {
             return;
         }
+        self.auto_dj_last_attempt = Some((seed, remaining));
+        self.pick(None);
+    }
+
+    /// Look for songs that go with the current one: as many as a radio has, or for Auto DJ.
+    fn pick(&mut self, radio: Option<String>) {
+        let current = self.queue.current().map(|item| item.uid);
+        let (Some(seed), Some(seed_song)) = (current, self.queue.current_song()) else {
+            return;
+        };
         let mut exclude: HashSet<SongId> = self.history.iter().cloned().collect();
         exclude.extend(self.queue.songs().map(|song| song.id.clone()));
         let request = AutoDjRequest {
@@ -1120,17 +1195,18 @@ impl Controller {
                 .map(|artist| artist.name.clone()),
             seed: seed_song.clone(),
         };
-        self.auto_dj_last_attempt = Some((seed, remaining));
-        self.auto_dj_in_flight = true;
+        self.pickings += 1;
+        let id = self.pickings;
+        let settings = radio.is_none().then(|| self.auto_dj.clone());
+        self.picking = Some(Picking { id, radio });
         let library = self.library.clone();
         let similarity = self.similarity.clone();
-        let settings = self.auto_dj.clone();
         let cached_index = self
             .artist_index
             .as_ref()
             .filter(|(at, _)| at.elapsed() < ARTIST_INDEX_TTL)
             .map(|(_, index)| index.clone());
-        let results = self.auto_dj_tx.clone();
+        let results = self.picked_tx.clone();
 
         tokio::spawn(async move {
             let mut built_index = None;
@@ -1145,15 +1221,15 @@ impl Controller {
                 }
                 None => Arc::new(LibraryArtistIndex::default()),
             };
-            let outcome = auto_dj::collect(
-                library.as_ref(),
-                similarity.as_deref(),
-                &index,
-                &settings,
-                &request,
-            )
-            .await;
-            let _ = results.send(AutoDjResult {
+            let (library, similarity) = (library.as_ref(), similarity.as_deref());
+            let outcome = match settings {
+                Some(settings) => {
+                    auto_dj::collect(library, similarity, &index, &settings, &request).await
+                }
+                None => auto_dj::radio(library, similarity, &index, &request).await,
+            };
+            let _ = results.send(Picked {
+                id,
                 seed,
                 outcome,
                 built_index,

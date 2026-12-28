@@ -22,6 +22,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
   stop wanting one.
 - **Auto DJ:** adds fitting songs when the queue is about to run out. It only picks from your
   library and never downloads anything.
+- **Radio:** right-click a song or artist and choose "Start radio" to play about 50 songs that go
+  well with it, from your library.
 - **Suggestions:** artists similar to the one playing that you don't have, ready to add to
   Lidarr.
 - **Downloads:** the Activity page follows Lidarr's queue, warns about failed downloads and

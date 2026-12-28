@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use music_core::{
-    AlbumId, ArtistId, LibraryProvider, Playlist, PlaylistId, RandomSongsQuery, Song, SongId,
+    AlbumId, ArtistId, ArtistRef, LibraryProvider, Playlist, PlaylistId, RandomSongsQuery, Song,
+    SongId,
 };
 
 use crate::services::describe;
@@ -14,6 +15,8 @@ use crate::services::describe;
 pub const ARTIST_SONGS: u32 = 300;
 /// How many of a genre's songs "shuffle" fetches: as many as Navidrome gives at once.
 const GENRE_SONGS: u32 = 500;
+/// How many of an artist's songs their radio picks its first one from.
+const RADIO_SEEDS: u32 = 50;
 
 #[derive(Debug, Clone)]
 pub enum SongSource {
@@ -55,6 +58,33 @@ pub async fn artist_songs(
         (a.year, &a.album, a.disc, a.track).cmp(&(b.year, &b.album, b.disc, b.track))
     });
     Ok(songs)
+}
+
+/// A song for an artist's radio to start with: any, but rather one of their own than one they're
+/// only a guest on.
+pub async fn radio_seed(
+    library: Arc<dyn LibraryProvider>,
+    artist: ArtistId,
+) -> Result<Option<Song>, String> {
+    let songs = library
+        .artist_songs(&artist, RADIO_SEEDS)
+        .await
+        .map_err(|e| describe(&e))?;
+    Ok(pick_seed(songs, &artist))
+}
+
+/// The songs come in random order.
+fn pick_seed(mut songs: Vec<Song>, artist: &ArtistId) -> Option<Song> {
+    let by_them = |credits: &[ArtistRef]| {
+        let first = credits.first();
+        first.is_some_and(|credit| credit.id.as_ref() == Some(artist))
+    };
+    let own = songs
+        .iter()
+        .position(|song| by_them(&song.album_artists) && by_them(&song.artists))
+        .or_else(|| songs.iter().position(|song| by_them(&song.artists)))
+        .unwrap_or(0);
+    (!songs.is_empty()).then(|| songs.swap_remove(own))
 }
 
 /// What adding to a playlist did.
@@ -171,6 +201,31 @@ mod tests {
         let new: Vec<&str> = new.iter().map(|id| id.as_str()).collect();
         assert_eq!(new, vec!["c", "d"]);
         assert_eq!(already, 2);
+    }
+
+    #[test]
+    fn an_artists_radio_starts_with_a_song_of_their_own() {
+        let by = |name: &str| ArtistRef {
+            id: Some(name.into()),
+            name: name.into(),
+            mbid: None,
+        };
+        let mut all = songs(&["guest", "lead", "own", "own too"]);
+        let credits = [
+            (vec!["X", "me"], "X"),
+            (vec!["me", "X"], "Various Artists"),
+            (vec!["me"], "me"),
+            (vec!["me"], "me"),
+        ];
+        for (song, (artists, album_artist)) in all.iter_mut().zip(credits) {
+            song.artists = artists.into_iter().map(by).collect();
+            song.album_artists = vec![by(album_artist)];
+        }
+        let picked = |songs: &[Song]| pick_seed(songs.to_vec(), &"me".into()).map(|s| s.id);
+        assert_eq!(picked(&all), Some("own".into()));
+        assert_eq!(picked(&all[..2]), Some("lead".into()));
+        assert_eq!(picked(&all[..1]), Some("guest".into()));
+        assert_eq!(picked(&[]), None);
     }
 
     #[test]

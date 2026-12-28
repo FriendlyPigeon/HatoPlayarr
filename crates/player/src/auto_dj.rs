@@ -8,8 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 use music_core::text::normalize_name;
 use music_core::{
-    AlbumId, Artist, ArtistId, LibraryProvider, Mbid, RandomSongsQuery, SimilarityProvider, Song,
-    SongId,
+    AlbumId, Artist, ArtistId, ArtistRef, LibraryProvider, Mbid, RandomSongsQuery,
+    SimilarityProvider, Song, SongId,
 };
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
@@ -145,6 +145,11 @@ pub struct AutoDjOutcome {
 const SIMILAR_ARTIST_POOL: usize = 15;
 const SIMILAR_ARTISTS_SAMPLED: usize = 5;
 
+/// How many songs a radio adds after the one it starts with.
+pub const RADIO_SONGS: usize = 49;
+/// How many of those are by the artist it starts with, when there's enough else that fits.
+const RADIO_OWN_SONGS: usize = RADIO_SONGS / 5;
+
 struct Picker<'a> {
     wanted: usize,
     selected: Vec<Song>,
@@ -275,25 +280,8 @@ async fn collect_songs(
         && let Some(seed_mbid) = seed_artist_mbid(seed, artists)
     {
         tried_similar = true;
-        let similar = log_err(
-            "similar artists",
-            similarity.similar_artists(&seed_mbid, 50).await,
-        )
-        .unwrap_or_default();
-
-        let mut owned: Vec<ArtistId> = similar
-            .iter()
-            .filter_map(|artist| artists.find(&artist.mbid, &artist.name).cloned())
-            .collect();
-        owned.truncate(SIMILAR_ARTIST_POOL);
-        owned.shuffle(&mut rand::rng());
-
-        let mut pool = Vec::new();
-        for id in owned.iter().take(SIMILAR_ARTISTS_SAMPLED) {
-            if let Some(songs) = log_err("similar artists", library.artist_songs(id, 4).await) {
-                pool.extend(songs);
-            }
-        }
+        let sampled = SIMILAR_ARTISTS_SAMPLED;
+        let pool = similar_artist_songs(library, similarity, artists, &seed_mbid, sampled).await;
         let max = picker.remaining();
         picker.offer("similar artists", pool, max);
         if settings.only_similar && !picker.is_empty() {
@@ -323,9 +311,9 @@ async fn collect_songs(
         }
     }
 
-    // 4. More by the same album artist.
+    // 4. More by the same artist.
     if picker.remaining() > 0
-        && let Some(artist_id) = seed.primary_album_artist().and_then(|a| a.id.clone())
+        && let Some(artist_id) = seed_artist(seed).and_then(|a| a.id.clone())
     {
         if let Some(songs) = log_err("artist", library.artist_songs(&artist_id, 50).await) {
             let max = picker.remaining();
@@ -345,6 +333,116 @@ async fn collect_songs(
     }
 
     finish(picker)
+}
+
+/// Songs by artists similar to the one with this MBID, as far as the library has them: a few each
+/// by `sampled` of them.
+async fn similar_artist_songs(
+    library: &dyn LibraryProvider,
+    similarity: &dyn SimilarityProvider,
+    artists: &LibraryArtistIndex,
+    mbid: &Mbid,
+    sampled: usize,
+) -> Vec<Song> {
+    let similar = log_err(
+        "similar artists",
+        similarity.similar_artists(mbid, 50).await,
+    )
+    .unwrap_or_default();
+
+    let mut owned: Vec<ArtistId> = similar
+        .iter()
+        .filter_map(|artist| artists.find(&artist.mbid, &artist.name).cloned())
+        .collect();
+    owned.truncate(SIMILAR_ARTIST_POOL);
+    owned.shuffle(&mut rand::rng());
+
+    let mut pool = Vec::new();
+    for id in owned.iter().take(sampled) {
+        if let Some(songs) = log_err("similar artists", library.artist_songs(id, 4).await) {
+            pool.extend(songs);
+        }
+    }
+    pool
+}
+
+/// Pick what a radio that starts with `request.seed` goes on with: the same kinds of songs as
+/// Auto DJ's, but many at once, with some more by the same artist, and never just anything. What
+/// fits best comes first. Never fails: what's unavailable is skipped.
+pub async fn radio(
+    library: &dyn LibraryProvider,
+    similarity: Option<&dyn SimilarityProvider>,
+    artists: &LibraryArtistIndex,
+    request: &AutoDjRequest,
+) -> AutoDjOutcome {
+    let seed = &request.seed;
+    let mut picker = Picker {
+        wanted: RADIO_SONGS,
+        selected: Vec::new(),
+        chosen: HashSet::new(),
+        exclude: &request.exclude,
+        allow_duplicates: false,
+        tiers: Vec::new(),
+    };
+
+    let mut own = Vec::new();
+    if let Some(artist) = seed_artist(seed).and_then(|a| a.id.clone())
+        && let Some(songs) = log_err(
+            "artist",
+            library.artist_songs(&artist, 2 * RADIO_SONGS as u32).await,
+        )
+    {
+        own = songs;
+    }
+    picker.offer("artist", own.clone(), RADIO_OWN_SONGS);
+    if library.capabilities().similar_songs
+        && let Some(songs) = log_err(
+            "similar songs",
+            library
+                .similar_songs(&seed.id, 2 * RADIO_SONGS as u32)
+                .await,
+        )
+    {
+        picker.offer("similar songs", songs, RADIO_SONGS);
+    }
+    if picker.remaining() > 0
+        && let Some(similarity) = similarity
+        && let Some(mbid) = seed_artist_mbid(seed, artists)
+    {
+        let sampled = SIMILAR_ARTIST_POOL;
+        let songs = similar_artist_songs(library, similarity, artists, &mbid, sampled).await;
+        picker.offer("similar artists", songs, RADIO_SONGS);
+    }
+
+    // The best matches are mixed; songs that only share the genre fill up after them.
+    let mut songs = std::mem::take(&mut picker.selected);
+    picker.wanted -= songs.len();
+    songs.shuffle(&mut rand::rng());
+    spread_artists(&mut songs, request.previous_artist.as_deref());
+    if picker.remaining() > 0
+        && let Some(genre) = seed.genres.first()
+    {
+        let query = RandomSongsQuery {
+            genre: Some(genre.clone()),
+            limit: 2 * RADIO_SONGS as u32,
+            ..RandomSongsQuery::default()
+        };
+        if let Some(songs) = log_err("genre", library.random_songs(&query).await) {
+            picker.offer("genre", songs, RADIO_SONGS);
+        }
+    }
+    picker.offer("artist", own, RADIO_SONGS);
+    let mut rest = std::mem::take(&mut picker.selected);
+    let last = songs.last().and_then(primary_artist_key);
+    spread_artists(
+        &mut rest,
+        last.as_deref().or(request.previous_artist.as_deref()),
+    );
+    songs.extend(rest);
+    AutoDjOutcome {
+        songs,
+        tiers: picker.tiers,
+    }
 }
 
 fn finish(picker: Picker<'_>) -> AutoDjOutcome {
@@ -396,8 +494,20 @@ async fn collect_albums(
     }
 }
 
+/// Whose song this is: the album's artist, unless they aren't on the song, as with the "Various
+/// Artists" of a compilation.
+fn seed_artist(seed: &Song) -> Option<&ArtistRef> {
+    let same = |a: &ArtistRef, b: &ArtistRef| {
+        (a.id.is_some() && a.id == b.id) || normalize_name(&a.name) == normalize_name(&b.name)
+    };
+    seed.primary_album_artist()
+        .filter(|album| seed.artists.iter().any(|artist| same(album, artist)))
+        .or_else(|| seed.artists.first())
+        .or_else(|| seed.primary_album_artist())
+}
+
 fn seed_artist_mbid(seed: &Song, artists: &LibraryArtistIndex) -> Option<Mbid> {
-    let artist = seed.primary_album_artist()?;
+    let artist = seed_artist(seed)?;
     artist.mbid.clone().or_else(|| {
         artist
             .id
@@ -591,6 +701,66 @@ mod tests {
         assert_eq!(albums.len(), 2);
         assert!(!albums.contains("al1.1"), "not the album already playing");
         assert_eq!(outcome.songs.len(), 8, "whole albums");
+    }
+
+    #[tokio::test]
+    async fn a_radio_mixes_the_artist_with_similar_ones() {
+        let library = MemoryLibrary::generate(20, 2, 5, &["Rock", "Jazz"]);
+        let index = LibraryArtistIndex::new(&library.artists);
+        // Artists 2 to 9: half of them play Jazz, unlike the seed's.
+        let near: Vec<_> = (2..=9)
+            .map(|n| similar(&format!("mbid-ar{n}"), &format!("Artist {n}")))
+            .collect();
+        let is_near = |song: &Song| near.iter().any(|artist| artist.name == artist_of(song));
+
+        let request = request(&library, "so1.1.1");
+        let similarity = FixedSimilarity(near.clone());
+        let outcome = radio(&library, Some(&similarity), &index, &request).await;
+
+        assert_eq!(outcome.songs.len(), RADIO_SONGS);
+        let ids: HashSet<_> = outcome.songs.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(ids.len(), RADIO_SONGS, "no duplicates");
+        assert!(!ids.contains(&request.seed.id));
+
+        // Four songs by each similar artist and some of the artist's own come first.
+        let (best, rest) = outcome.songs.split_at(8 * 4 + RADIO_OWN_SONGS);
+        let own = best.iter().filter(|s| artist_of(s) == "Artist 1").count();
+        assert_eq!(own, RADIO_OWN_SONGS);
+        assert_eq!(best.iter().filter(|s| is_near(s)).count(), 8 * 4);
+        assert!(rest.iter().all(|s| s.genres == ["Rock"]), "{rest:?}");
+    }
+
+    #[tokio::test]
+    async fn a_radio_never_plays_just_anything() {
+        // Nobody else plays Jazz, and nothing is known about similar artists.
+        let library = MemoryLibrary::generate(3, 1, 4, &["Jazz", "Rock", "Pop"]);
+        let index = LibraryArtistIndex::new(&library.artists);
+        let outcome = radio(&library, None, &index, &request(&library, "so1.1.1")).await;
+        assert_eq!(outcome.songs.len(), 3, "{:?}", outcome.tiers);
+        assert!(outcome.songs.iter().all(|s| artist_of(s) == "Artist 1"));
+    }
+
+    #[test]
+    fn songs_on_compilations_go_by_who_plays_them() {
+        let library = MemoryLibrary::generate(1, 1, 1, &["Rock"]);
+        let credit = |name: &str| ArtistRef {
+            id: Some(name.into()),
+            name: name.into(),
+            mbid: None,
+        };
+        let artist = |artists: &[&str], album_artists: &[&str]| {
+            let song = Song {
+                artists: artists.iter().map(|name| credit(name)).collect(),
+                album_artists: album_artists.iter().map(|name| credit(name)).collect(),
+                ..library.songs[0].clone()
+            };
+            seed_artist(&song).map(|artist| artist.name.clone())
+        };
+        let found = |name: &str| Some(name.to_owned());
+        assert_eq!(artist(&["X"], &["Various Artists"]), found("X"));
+        assert_eq!(artist(&["Guest", "X"], &["X"]), found("X"));
+        assert_eq!(artist(&[], &["X"]), found("X"));
+        assert_eq!(artist(&[], &[]), None);
     }
 
     #[test]
