@@ -22,7 +22,7 @@ use music_core::{
 };
 use player::{
     LevelStore, Levels, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle,
-    PlayerSnapshot, WaitingAlbum, When,
+    PlayerSnapshot, SleepTimer, WaitingAlbum, When,
 };
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -68,6 +68,16 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(5);
 /// How often new loudness measurements are saved: a big file, and cheap to lose a few of.
 const SAVE_LEVELS_INTERVAL: Duration = Duration::from_secs(30);
 const MEDIA_KEY_SEEK: Duration = Duration::from_secs(10);
+/// How many times Ctrl+Up goes from silent to full volume.
+const VOLUME_STEPS: f32 = 20.0;
+/// The sleep timer's choices, in minutes.
+const SLEEP_TIMES: [(u64, &str); 5] = [
+    (15, "15 minutes"),
+    (30, "30 minutes"),
+    (45, "45 minutes"),
+    (60, "1 hour"),
+    (120, "2 hours"),
+];
 /// How often to look for finished imports (to rescan the library) and failed downloads.
 const HISTORY_CHECK: Duration = Duration::from_secs(60);
 /// Lidarr fetches a new artist's albums in the background; look again after this long.
@@ -353,6 +363,8 @@ pub struct App {
     pub seek_preview: Option<f32>,
     pub volume_preview: Option<f32>,
     session_dirty: bool,
+    /// The volume was changed by key or from outside, and is yet to be saved.
+    volume_dirty: bool,
     saved_position: Duration,
     /// How loud songs are.
     levels: LevelStore,
@@ -456,6 +468,7 @@ impl App {
             seek_preview: None,
             volume_preview: None,
             session_dirty: false,
+            volume_dirty: false,
             saved_position: Duration::ZERO,
             levels: LevelStore::default(),
             levels_server: String::new(),
@@ -999,11 +1012,16 @@ impl App {
             }
             Message::Keyboard(event) => self.keyboard(event),
             Message::SaveTick => {
+                let volume = if self.volume_dirty {
+                    self.save_settings()
+                } else {
+                    Task::none()
+                };
                 let session = self.save_session(false);
                 if self.levels_saved.elapsed() < SAVE_LEVELS_INTERVAL {
-                    return session;
+                    return Task::batch([volume, session]);
                 }
-                Task::batch([session, self.save_levels()])
+                Task::batch([volume, session, self.save_levels()])
             }
             Message::Saved(result) => match result {
                 Ok(()) => Task::none(),
@@ -1028,6 +1046,9 @@ impl App {
                     && let Err(error) = crate::settings::write_file(&paths.queue, &json, false)
                 {
                     tracing::warn!(%error, "couldn't save the queue on exit");
+                }
+                if self.volume_dirty {
+                    let _ = self.save_settings();
                 }
                 self.save_levels_now();
                 window::close(id)
@@ -1973,6 +1994,7 @@ impl App {
     }
 
     fn save_settings(&mut self) -> Task<Message> {
+        self.volume_dirty = false;
         let Some(paths) = &self.paths else {
             return Task::none();
         };
@@ -3596,6 +3618,27 @@ impl App {
                         .danger(Icon::Close, "Remove from this playlist", remove);
                 }
             }
+            Target::SleepTimer => {
+                let set = |timer| Message::Control(PlayerCommand::SetSleep(timer));
+                for (minutes, name) in SLEEP_TIMES {
+                    menu.item(
+                        Icon::Moon,
+                        format!("Stop in {name}"),
+                        set(Some(SleepTimer::After(Duration::from_secs(minutes * 60)))),
+                    );
+                }
+                if self.snapshot.status != PlaybackStatus::Stopped {
+                    menu.item(
+                        Icon::Note,
+                        "Stop after this song",
+                        set(Some(SleepTimer::EndOfSong)),
+                    );
+                }
+                if self.snapshot.sleep.is_some() {
+                    menu.group()
+                        .item(Icon::Close, "Turn off the sleep timer", set(None));
+                }
+            }
             Target::QueueItem(uid) => {
                 let queue = &self.snapshot.queue;
                 let Some((at, item)) = queue
@@ -4398,7 +4441,8 @@ impl App {
                 return Task::none();
             }
             MediaControlEvent::SetVolume(volume) => {
-                PlayerCommand::SetVolume(volume.clamp(0.0, 1.0) as f32)
+                self.set_volume(volume as f32);
+                return Task::none();
             }
             MediaControlEvent::SetShuffle(on) => PlayerCommand::SetShuffle(on),
             MediaControlEvent::Raise => return window::latest().and_then(window::gain_focus),
@@ -4407,6 +4451,22 @@ impl App {
         };
         self.send(command);
         Task::none()
+    }
+
+    /// Not from the slider, which says when to save it.
+    fn set_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.settings.playback.volume = volume;
+        self.volume_dirty = true;
+        self.send(PlayerCommand::SetVolume(volume));
+    }
+
+    /// One step up or down with the keyboard.
+    fn step_volume(&mut self, up: bool) {
+        self.set_volume(volume_step(self.settings.playback.volume, up));
+        if up && self.snapshot.muted {
+            self.send(PlayerCommand::SetMuted(false));
+        }
     }
 
     fn seek_by(&mut self, direction: SeekDirection, amount: Duration) {
@@ -4521,7 +4581,15 @@ impl App {
             keyboard::Key::Named(Named::F11) => {
                 return self.now_playing_event(now_playing::Event::WholeScreen);
             }
-            keyboard::Key::Character("f") if modifiers.is_empty() && !repeat => {
+            keyboard::Key::Named(Named::ArrowUp) if modifiers.command() => self.step_volume(true),
+            keyboard::Key::Named(Named::ArrowDown) if modifiers.command() => {
+                self.step_volume(false);
+            }
+            // Either case, as Caps Lock may be on.
+            keyboard::Key::Character("m" | "M") if modifiers.is_empty() && !repeat => {
+                self.send(PlayerCommand::SetMuted(!self.snapshot.muted));
+            }
+            keyboard::Key::Character("f" | "F") if modifiers.is_empty() && !repeat => {
                 return self.now_playing_event(if self.now_playing.open {
                     now_playing::Event::Close
                 } else {
@@ -4614,6 +4682,19 @@ fn start_media_keys(window: Option<isize>) -> Option<Mpris> {
     Mpris::start(window)
         .inspect_err(|error| tracing::warn!(%error, "media keys unavailable"))
         .ok()
+}
+
+/// The next of [`VOLUME_STEPS`] above or below `volume`.
+fn volume_step(volume: f32, up: bool) -> f32 {
+    // So that one it's already on isn't its own neighbour.
+    const CLOSE: f32 = 0.05;
+    let step = volume * VOLUME_STEPS;
+    let next = if up {
+        (step + CLOSE).floor() + 1.0
+    } else {
+        (step - CLOSE).ceil() - 1.0
+    };
+    (next / VOLUME_STEPS).clamp(0.0, 1.0)
 }
 
 fn window_mode(whole_screen: bool) -> window::Mode {
@@ -4717,6 +4798,30 @@ fn similar_for_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_keys_go_from_step_to_step() {
+        let mut volume = 0.0;
+        for step in 1..=20 {
+            volume = volume_step(volume, true);
+            assert!(
+                (volume - step as f32 * 0.05).abs() < 1e-5,
+                "{step}: {volume}"
+            );
+        }
+        assert_eq!(volume_step(volume, true), 1.0);
+        for step in (0..20).rev() {
+            volume = volume_step(volume, false);
+            assert!(
+                (volume - step as f32 * 0.05).abs() < 1e-5,
+                "{step}: {volume}"
+            );
+        }
+        assert_eq!(volume_step(volume, false), 0.0);
+        // From between two steps, to the nearest in that direction.
+        assert_eq!(volume_step(0.47, true), 0.5);
+        assert_eq!(volume_step(0.47, false), 0.45);
+    }
 
     fn playlist_page(editable: bool) -> Screen {
         let library = music_core::memory::MemoryLibrary::generate(1, 1, 3, &["Rock"]);

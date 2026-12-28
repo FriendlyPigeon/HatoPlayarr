@@ -1,5 +1,5 @@
 //! Right-click menus: a flat list of what can be done with a song, album, artist, queue entry
-//! or playlist, opened where the click happened.
+//! or playlist, opened where the click happened. The sleep timer's choices are one too.
 
 use std::sync::Arc;
 
@@ -37,6 +37,8 @@ pub enum Target {
     Playlist(Playlist),
     /// An album that isn't in the library.
     RemoteAlbum(Arc<RemoteAlbum>),
+    /// The sleep timer button, with a normal click.
+    SleepTimer,
 }
 
 pub enum Entry {
@@ -50,7 +52,7 @@ pub enum Entry {
 }
 
 pub struct Menu {
-    /// Where the right-click happened, in window coordinates.
+    /// Where the click happened, in window coordinates.
     pub at: Point,
     pub entries: Vec<Entry>,
 }

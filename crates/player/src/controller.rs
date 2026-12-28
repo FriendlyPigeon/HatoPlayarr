@@ -39,6 +39,21 @@ pub enum PlaybackStatus {
     Paused,
 }
 
+/// When to stop the music for the night.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepTimer {
+    After(Duration),
+    /// When the song that's playing by then ends.
+    EndOfSong,
+}
+
+/// A running [`SleepTimer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sleep {
+    At(Instant),
+    EndOfSong,
+}
+
 /// Everything the UI needs to draw the player, except the live position.
 #[derive(Debug, Clone, Default)]
 pub struct PlayerSnapshot {
@@ -50,8 +65,10 @@ pub struct PlayerSnapshot {
     pub muted: bool,
     pub buffering: bool,
     pub auto_dj: AutoDjSettings,
-    /// The queue is from the last session and nothing has been played since.
-    pub restored: bool,
+    pub sleep: Option<Sleep>,
+    /// Nothing starts by itself: the queue is from the last session and nothing has been played
+    /// since, or the sleep timer ended the music.
+    pub quiet: bool,
 }
 
 impl PlayerSnapshot {
@@ -66,14 +83,14 @@ impl PlayerSnapshot {
     /// Whether an arriving album waits for the user to press play, even one that's meant to
     /// play as soon as it's ready.
     pub fn holds_arrivals(&self) -> bool {
-        holds_arrivals(self.status, self.restored)
+        holds_arrivals(self.status, self.quiet)
     }
 }
 
-fn holds_arrivals(status: PlaybackStatus, restored: bool) -> bool {
+fn holds_arrivals(status: PlaybackStatus, quiet: bool) -> bool {
     match status {
         PlaybackStatus::Paused => true,
-        PlaybackStatus::Stopped => restored,
+        PlaybackStatus::Stopped => quiet,
         PlaybackStatus::Playing => false,
     }
 }
@@ -160,6 +177,8 @@ pub enum PlayerCommand {
     SetStreamOptions(StreamOptions),
     SetAutoDj(AutoDjSettings),
     SetScrobbling(bool),
+    /// Pause the music later. `None` turns it off again.
+    SetSleep(Option<SleepTimer>),
     /// Switch to another library (settings changed). Stops playback and clears the queue.
     SetLibrary {
         library: Arc<dyn LibraryProvider>,
@@ -225,6 +244,7 @@ fn command_name(command: &PlayerCommand) -> &'static str {
         PlayerCommand::SetStreamOptions(_) => "SetStreamOptions",
         PlayerCommand::SetAutoDj(_) => "SetAutoDj",
         PlayerCommand::SetScrobbling(_) => "SetScrobbling",
+        PlayerCommand::SetSleep(_) => "SetSleep",
         _ => "Command",
     }
 }
@@ -324,7 +344,8 @@ pub fn spawn(
         held: None,
         level_due: false,
         ran_out: false,
-        restored: false,
+        sleep: None,
+        quiet: false,
         stream: config.stream,
         even_volume: config.even_volume,
         meter,
@@ -418,9 +439,10 @@ struct Controller {
     level_due: bool,
     /// Playback reached the end with only waiting albums left: go on when one arrives.
     ran_out: bool,
-    /// The queue is from the last session and nothing has been played since: an arriving album
-    /// mustn't start making sound by itself.
-    restored: bool,
+    sleep: Option<Sleep>,
+    /// The queue is from the last session and nothing has been played since, or the sleep timer
+    /// ended the music: an arriving album mustn't start making sound by itself.
+    quiet: bool,
     stream: StreamOptions,
     crossfade: Option<Crossfade>,
 
@@ -459,6 +481,10 @@ impl Controller {
         let engine_events = self.engine_events.clone();
         loop {
             let held_until = self.held.as_ref().and_then(|held| held.until);
+            let sleep_at = match self.sleep {
+                Some(Sleep::At(at)) => Some(at),
+                Some(Sleep::EndOfSong) | None => None,
+            };
             tokio::select! {
                 command = commands.recv() => match command {
                     Some(command) => {
@@ -475,6 +501,8 @@ impl Controller {
                 Some(measured) = measured.recv() => self.on_measured(measured),
                 () = tokio::time::sleep_until(held_until.unwrap_or_else(Instant::now).into()),
                     if held_until.is_some() => self.release(),
+                () = tokio::time::sleep_until(sleep_at.unwrap_or_else(Instant::now).into()),
+                    if sleep_at.is_some() => self.fall_asleep(),
             }
         }
         let _ = self.engine.stop();
@@ -499,7 +527,7 @@ impl Controller {
             }
             PlayerCommand::Wait(album) => {
                 // Asked for just now, so it may start by itself again.
-                self.restored = false;
+                self.quiet = false;
                 self.queue.wait(album);
                 self.after_queue_edit();
             }
@@ -617,6 +645,15 @@ impl Controller {
                 self.maybe_auto_dj();
             }
             PlayerCommand::SetScrobbling(on) => self.scrobble_enabled = on,
+            PlayerCommand::SetSleep(timer) => {
+                self.sleep = match timer {
+                    Some(SleepTimer::After(time)) => Some(Sleep::At(Instant::now() + time)),
+                    Some(SleepTimer::EndOfSong) => self.loaded.map(|_| Sleep::EndOfSong),
+                    None => None,
+                };
+                self.sync_preload();
+                self.publish();
+            }
             PlayerCommand::SetLibrary { library, levels } => {
                 self.library = library;
                 self.levels = levels;
@@ -630,7 +667,7 @@ impl Controller {
             PlayerCommand::SetSimilarity(similarity) => self.similarity = similarity,
             PlayerCommand::Restore { queue, position } => {
                 self.queue = queue;
-                self.restored = true;
+                self.quiet = true;
                 self.queue_changed();
                 if self.queue.current().is_some() {
                     self.load_current(false);
@@ -698,7 +735,16 @@ impl Controller {
                 self.position = Duration::ZERO;
                 self.loaded = None;
                 self.preloaded = None;
-                self.ran_out = !self.queue.waiting().is_empty();
+                if self.end_sleep_of_song() {
+                    self.quiet = true;
+                    // The next song is ready for when the user is back.
+                    if self.queue.advance(true).is_some() {
+                        self.queue_changed();
+                        self.load_current(false);
+                    }
+                } else {
+                    self.ran_out = !self.queue.waiting().is_empty();
+                }
                 self.publish();
             }
             EngineEvent::Error(message) => {
@@ -707,10 +753,30 @@ impl Controller {
                 if self.preloaded.is_none() {
                     self.status = PlaybackStatus::Stopped;
                     self.loaded = None;
+                    self.end_sleep_of_song();
                     self.publish();
                 }
             }
         }
+    }
+
+    /// The sleep timer is up.
+    fn fall_asleep(&mut self) {
+        self.sleep = None;
+        self.ran_out = false;
+        self.quiet = true;
+        if self.status == PlaybackStatus::Playing {
+            self.set_paused(true);
+        } else {
+            self.publish();
+        }
+    }
+
+    /// The song is over. Returns whether the sleep timer waited for that.
+    fn end_sleep_of_song(&mut self) -> bool {
+        self.sleep
+            .take_if(|sleep| *sleep == Sleep::EndOfSong)
+            .is_some()
     }
 
     /// The engine moved to the preloaded item on its own.
@@ -762,7 +828,7 @@ impl Controller {
             return;
         }
         // Music that was paused stays paused.
-        let hold = holds_arrivals(self.status, self.restored);
+        let hold = holds_arrivals(self.status, self.quiet);
         self.queue_changed();
         self.load_current(!hold);
     }
@@ -857,7 +923,7 @@ impl Controller {
             }
         }
         if play {
-            self.restored = false;
+            self.quiet = false;
         }
         self.loaded = Some(uid);
         self.preloaded = None;
@@ -1046,7 +1112,10 @@ impl Controller {
         if self.loaded.is_none() || self.held.is_some() {
             return;
         }
-        let next_index = self.queue.peek_next(true);
+        // Nothing plays after this song if the sleep timer waits for its end.
+        let next_index = (self.sleep != Some(Sleep::EndOfSong))
+            .then(|| self.queue.peek_next(true))
+            .flatten();
         let next = next_index.and_then(|i| self.queue.get(i)).cloned();
         let level = self.level(next_index);
         let transition = self.transition_to(next.as_ref());
@@ -1108,7 +1177,7 @@ impl Controller {
 
     fn set_paused(&mut self, paused: bool) {
         if !paused {
-            self.restored = false;
+            self.quiet = false;
         }
         if let Some(held) = &mut self.held {
             held.until = (!paused).then(|| Instant::now() + LEVEL_WAIT);
@@ -1128,6 +1197,7 @@ impl Controller {
 
     fn stop(&mut self) {
         self.engine_call("stop", |e| e.stop());
+        self.end_sleep_of_song();
         self.ran_out = false;
         self.status = PlaybackStatus::Stopped;
         self.position = Duration::ZERO;
@@ -1281,7 +1351,8 @@ impl Controller {
         let snapshot = Arc::new(PlayerSnapshot {
             queue: self.queue_arc.clone(),
             status: self.status,
-            restored: self.restored,
+            sleep: self.sleep,
+            quiet: self.quiet,
             position: self.position,
             duration: self.duration,
             volume: self.volume,

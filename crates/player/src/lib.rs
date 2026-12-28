@@ -12,7 +12,8 @@ mod transition;
 
 pub use auto_dj::{AutoDjMode, AutoDjSettings, AutoDjStrategy};
 pub use controller::{
-    PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, spawn,
+    PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent, PlayerHandle, PlayerSnapshot, Sleep,
+    SleepTimer, spawn,
 };
 pub use levels::{LevelStore, Levels, MeasuringProgress};
 pub use queue::{Content, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};

@@ -9,7 +9,8 @@ use music_core::memory::MemoryLibrary;
 use music_core::{LibraryProvider, Mbid, Song, SongId};
 use player::{
     AutoDjSettings, Crossfade, LevelStore, Origin, PlaybackStatus, PlayerCommand, PlayerConfig,
-    PlayerEvent, PlayerHandle, PlayerSnapshot, Queue, Repeat, WaitingAlbum, When,
+    PlayerEvent, PlayerHandle, PlayerSnapshot, Queue, Repeat, Sleep, SleepTimer, WaitingAlbum,
+    When,
 };
 
 struct Harness {
@@ -1012,4 +1013,142 @@ async fn the_whole_library_can_be_measured() {
         [gain("so1.1.1", -3), gain("so1.1.2", -3)]
     );
     assert_eq!(h.meter.measured().len(), 4);
+}
+
+fn sleep(timer: SleepTimer) -> PlayerCommand {
+    PlayerCommand::SetSleep(Some(timer))
+}
+
+#[tokio::test]
+async fn the_sleep_timer_pauses_when_the_time_is_up() {
+    let h = playing_three().await;
+    h.player
+        .send(sleep(SleepTimer::After(Duration::from_millis(60))));
+    let snapshot = until(&h.player, |s| s.sleep.is_some()).await;
+    assert!(matches!(snapshot.sleep, Some(Sleep::At(_))));
+    assert_eq!(snapshot.status, PlaybackStatus::Playing);
+
+    let snapshot = until(&h.player, |s| s.sleep.is_none()).await;
+    assert_eq!(snapshot.status, PlaybackStatus::Paused);
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.1"));
+    assert_eq!(h.engine.take_calls(), [FakeCall::SetPaused(true)]);
+
+    // Turned off in time, it does nothing.
+    h.player.send(PlayerCommand::Play);
+    h.player
+        .send(sleep(SleepTimer::After(Duration::from_millis(60))));
+    h.player.send(PlayerCommand::SetSleep(None));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let snapshot = h.player.snapshot();
+    assert_eq!(
+        (snapshot.status, snapshot.sleep),
+        (PlaybackStatus::Playing, None)
+    );
+}
+
+#[tokio::test]
+async fn sleeping_after_a_song_leaves_the_next_one_ready() {
+    let h = playing_three().await;
+    h.player.send(sleep(SleepTimer::EndOfSong));
+    until(&h.player, |s| s.sleep == Some(Sleep::EndOfSong)).await;
+    // Turned off, the next song follows as usual.
+    h.player.send(PlayerCommand::SetSleep(None));
+    until(&h.player, |s| s.sleep.is_none()).await;
+    assert_eq!(
+        loads_and_preloads(&h.engine.take_calls()),
+        ["next -", "next so1.1.2"]
+    );
+
+    h.player.send(sleep(SleepTimer::EndOfSong));
+    // Editing the queue doesn't bring the next song back.
+    h.player
+        .send(PlayerCommand::AddLast(h.library.songs[..1].to_vec()));
+    until(&h.player, |s| s.queue.len() == 4).await;
+    h.engine.emit(EngineEvent::Ended);
+    let snapshot = until(&h.player, |s| s.sleep.is_none()).await;
+    assert_eq!(snapshot.status, PlaybackStatus::Paused);
+    assert_eq!(current_title(&snapshot).as_deref(), Some("Song 1.1.2"));
+    let calls = h.engine.take_calls();
+    assert_eq!(loaded_paused(&calls), Some(true));
+    assert_eq!(
+        loads_and_preloads(&calls),
+        ["next -", "load so1.1.2", "next so1.1.3"]
+    );
+}
+
+#[tokio::test]
+async fn sleeping_after_a_song_ends_with_it() {
+    let h = playing_three().await;
+    // Skipping keeps it for the song that plays then.
+    h.player.send(sleep(SleepTimer::EndOfSong));
+    h.player.send(PlayerCommand::Next);
+    let snapshot = until(&h.player, |s| s.queue.current_index() == Some(1)).await;
+    assert_eq!(snapshot.sleep, Some(Sleep::EndOfSong));
+    // There's no end to wait for anymore.
+    h.player.send(PlayerCommand::Stop);
+    let snapshot = until(&h.player, |s| s.status == PlaybackStatus::Stopped).await;
+    assert_eq!(snapshot.sleep, None);
+    h.player.send(sleep(SleepTimer::EndOfSong));
+    h.player.send(PlayerCommand::SetVolume(0.5));
+    let snapshot = until(&h.player, |s| s.volume == 0.5).await;
+    assert_eq!(snapshot.sleep, None);
+}
+
+#[tokio::test]
+async fn an_arriving_album_doesnt_wake_anyone() {
+    for (timer, when) in [
+        (SleepTimer::EndOfSong, When::Now),
+        (SleepTimer::EndOfSong, When::Next),
+        (SleepTimer::After(Duration::from_millis(30)), When::Now),
+        (SleepTimer::After(Duration::from_millis(30)), When::Next),
+    ] {
+        let h = waiting(when, PlayerConfig::default()).await;
+        h.engine.emit(EngineEvent::AdvancedToNext);
+        until(&h.player, |s| {
+            s.queue.current_index() == Some(1) || current_title(s).as_deref() == Some("Song 1.1.2")
+        })
+        .await;
+        if timer == SleepTimer::EndOfSong {
+            h.player.send(sleep(timer));
+            until(&h.player, |s| s.sleep.is_some()).await;
+            h.engine.emit(EngineEvent::Ended);
+        } else {
+            // The queue runs out before the time is up.
+            h.engine.emit(EngineEvent::Ended);
+            until(&h.player, |s| s.status == PlaybackStatus::Stopped).await;
+            h.player.send(sleep(timer));
+            until(&h.player, |s| s.sleep.is_some()).await;
+        }
+        let snapshot = until(&h.player, |s| s.sleep.is_none()).await;
+        assert_eq!(snapshot.status, PlaybackStatus::Stopped);
+        h.player.send(arrived(&h));
+        let snapshot = all_arrived(&h).await;
+        assert_ne!(
+            snapshot.status,
+            PlaybackStatus::Playing,
+            "{timer:?} {when:?}"
+        );
+        assert_ne!(loaded_paused(&h.engine.take_calls()), Some(false));
+        // Awake again.
+        h.player.send(PlayerCommand::Play);
+        until(&h.player, |s| {
+            s.status == PlaybackStatus::Playing && !s.quiet
+        })
+        .await;
+    }
+}
+
+/// Three songs of an album, with the first one playing.
+async fn playing_three() -> Harness {
+    let h = harness(
+        MemoryLibrary::generate(1, 1, 3, &["Rock"]),
+        PlayerConfig::default(),
+    );
+    h.player.send(PlayerCommand::PlayNow {
+        songs: album(&h.library),
+        start: 0,
+    });
+    until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    h.engine.take_calls();
+    h
 }

@@ -10,7 +10,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length, Size, mouse};
 use music_core::{LibraryItemId, Song};
 use player::{
-    Content, Origin, PlaybackStatus, PlayerCommand, QueueItem, Repeat, WaitingAlbum, WaitingTrack,
+    Content, Origin, PlaybackStatus, PlayerCommand, QueueItem, Repeat, Sleep, WaitingAlbum,
+    WaitingTrack,
 };
 
 use crate::app::{Acquire, App, Message, PlaylistMessage, SEARCH_INPUT, Toast};
@@ -210,13 +211,20 @@ impl BarEnd {
     const AUTO_DJ_TEXT: f32 = 54.0;
     const SPACING: f32 = 8.0;
     const SLIDER: f32 = 110.0;
-    /// Auto DJ, mute, lyrics and queue.
-    const BUTTONS: f32 = Self::AUTO_DJ + 3.0 * (Self::SPACING + Self::BUTTON);
+    /// Auto DJ, sleep timer, mute, lyrics and queue.
+    const BUTTONS: f32 = Self::AUTO_DJ + 4.0 * (Self::SPACING + Self::BUTTON);
+    /// From this width on, the volume slider gets room even if that's more than this end's share.
+    const SLIDER_FROM: f32 = 800.0;
 
     /// In a player bar whose contents are `bar` wide.
     fn fit(bar: f32) -> Self {
         // The parts share the bar 3:4:3, until this one needs more.
-        let width = ((bar - 2.0 * BAR_SPACING) * 0.3).max(Self::BUTTONS);
+        let least = if bar >= Self::SLIDER_FROM {
+            Self::BUTTONS + Self::SPACING + 80.0
+        } else {
+            Self::BUTTONS
+        };
+        let width = ((bar - 2.0 * BAR_SPACING) * 0.3).max(least);
         let spare = width - Self::BUTTONS - Self::SPACING;
         let slider =
             |room: f32, least: f32| (room >= least).then(|| room.min(Self::SLIDER).floor());
@@ -363,7 +371,7 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     .spacing(10)
     .align_y(Alignment::Center);
 
-    // Right: Auto DJ, volume, lyrics, queue.
+    // Right: Auto DJ, sleep timer, volume, lyrics, queue.
     let end = BarEnd::fit(width);
     let auto_dj = snapshot.auto_dj.enabled;
     let volume = app.volume_preview.unwrap_or(snapshot.volume);
@@ -387,6 +395,7 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
         .padding([6, 10])
         .style(theme::flat(auto_dj))
         .on_press(Message::Settings(FormMessage::AutoDj(!auto_dj))),
+        sleep_button(snapshot.sleep),
         button(tinted(
             if muted || volume == 0.0 {
                 Icon::VolumeOff
@@ -447,6 +456,25 @@ fn player_bar_contents(app: &App, width: f32) -> Element<'_, Message> {
     .height(Fill)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Opens the sleep timer's choices, and tells when the music stops.
+fn sleep_button<'a>(sleep: Option<Sleep>) -> Element<'a, Message> {
+    let tip = match sleep {
+        None => "Sleep timer".to_owned(),
+        Some(Sleep::EndOfSong) => "The music stops after this song".to_owned(),
+        Some(Sleep::At(at)) => {
+            let left = at.saturating_duration_since(Instant::now());
+            format!("The music stops in {}", format::left(left))
+        }
+    };
+    let on = sleep.is_some();
+    let color = if on { theme::ACCENT } else { theme::MUTED };
+    let moon = button(tinted(Icon::Moon, 18.0, Some(color)))
+        .padding(7)
+        .style(theme::flat(on))
+        .on_press(Message::OpenMenu(Target::SleepTimer));
+    widgets::with_tip(moon, tip)
 }
 
 fn bar_cover<'a>(app: &'a App, song: &Song) -> Element<'a, Message> {
@@ -944,11 +972,11 @@ mod tests {
     fn the_player_bar_makes_room_for_its_buttons() {
         let wide = BarEnd::fit(1568.0);
         assert_eq!((wide.auto_dj_text, wide.volume_slider), (true, Some(110.0)));
-        // Half of a 1080p screen: no text, but still the whole slider.
+        // Half of a 1080p screen: no text, but still a slider.
         let half = BarEnd::fit(928.0);
         assert_eq!(
             (half.auto_dj_text, half.volume_slider),
-            (false, Some(102.0)),
+            (false, Some(80.0)),
             "{half:?}"
         );
 

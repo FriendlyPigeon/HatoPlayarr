@@ -363,7 +363,7 @@ fn round_button<'a>(
 /// Name something in a tooltip above it.
 pub fn with_tip<'a>(
     content: impl Into<Element<'a, Message>>,
-    tip: &'a str,
+    tip: impl text::IntoFragment<'a>,
 ) -> Element<'a, Message> {
     tip_at(tooltip::Position::Top, content, tip)
 }
@@ -400,7 +400,7 @@ pub fn with_reasons<'a>(
 fn tip_at<'a>(
     position: tooltip::Position,
     content: impl Into<Element<'a, Message>>,
-    tip: &'a str,
+    tip: impl text::IntoFragment<'a>,
 ) -> Element<'a, Message> {
     tooltip(
         content,

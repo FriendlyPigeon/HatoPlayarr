@@ -1,7 +1,7 @@
-//! Where a right-click happened, in window coordinates.
+//! Where a click happened, in window coordinates, for opening a menu there.
 //!
 //! Inside a scrollable, iced shifts the cursor by the scroll offset, so a row deep in a page
-//! can't tell where on screen it was clicked. This wraps the whole window instead: on a right
+//! can't tell where on screen it was clicked. This wraps the whole window instead: on a
 //! press it reports the position *before* passing the press on, so the report arrives ahead of
 //! whatever the press opens (iced handles messages in the order they're published).
 //!
@@ -12,7 +12,7 @@ use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
-/// Wrap `content`; every right press anywhere in it publishes `on_press(position)` first.
+/// Wrap `content`; every left or right press anywhere in it publishes `on_press(position)` first.
 /// With `on_release`, every left release publishes it too, after `content` has seen the release.
 pub fn track<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
@@ -89,7 +89,8 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left | mouse::Button::Right)) =
+            event
             && let Some(position) = cursor.position()
         {
             shell.publish((self.on_press)(position));

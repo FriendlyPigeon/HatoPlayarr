@@ -13,14 +13,20 @@ pub fn clock(duration: Duration) -> String {
     }
 }
 
-/// `47 min`, `1 h 12 min`.
+/// `47 min`, `1 h 12 min`, `2 h`.
 pub fn long(duration: Duration) -> String {
     let mins = (duration.as_secs() + 30) / 60;
-    if mins >= 60 {
-        format!("{} h {} min", mins / 60, mins % 60)
-    } else {
-        format!("{mins} min")
+    match (mins / 60, mins % 60) {
+        (0, mins) => format!("{mins} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, mins) => format!("{hours} h {mins} min"),
     }
+}
+
+/// What's left of a countdown, rounded up: `1 min`, `1 h 12 min`.
+pub fn left(duration: Duration) -> String {
+    let minutes = duration.as_secs().div_ceil(60).max(1);
+    long(Duration::from_secs(minutes * 60))
 }
 
 /// `1 song`, `12 songs`.
@@ -72,6 +78,15 @@ pub fn day(date: &str, today: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn countdowns_round_up() {
+        let seconds = |n| left(Duration::from_secs(n));
+        assert_eq!(seconds(0), "1 min");
+        assert_eq!(seconds(60), "1 min");
+        assert_eq!(seconds(61), "2 min");
+        assert_eq!(seconds(120 * 60 - 1), "2 h");
+    }
 
     #[test]
     fn ages() {
