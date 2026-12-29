@@ -20,7 +20,7 @@ checksum = "366ffbaa4442f4684d91e2cd7c5ea7c4ed8add41959a31447066e279e432b618"
 
 [[package]]
 name = "acquire-lidarr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -138,7 +138,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "acquire-lidarr",
  "anyhow",
@@ -370,7 +370,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flume",
  "libmpv2",
@@ -1039,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "discovery"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "music-core",
@@ -2472,7 +2472,7 @@ checksum = "edb32cabe7176b7d270b0dca6ff418b75187ae8d3854423e3d06fbff376841e4"
 
 [[package]]
 name = "library-subsonic"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2588,7 +2588,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lyrics-lrclib"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "music-core",
@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "music-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3516,7 +3516,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "player"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3607,7 +3607,7 @@ dependencies = [
 
 [[package]]
 name = "presence-discord"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "music-core",
  "reqwest",
@@ -4466,7 +4466,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "similar-listenbrainz"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "futures",
