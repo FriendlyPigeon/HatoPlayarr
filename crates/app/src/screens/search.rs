@@ -3,19 +3,21 @@
 use discovery::in_library;
 use iced::widget::{Space, column, text};
 use iced::{Element, Fill};
-use music_core::{RemoteAlbum, RemoteArtist, SearchResults, SongId};
+use music_core::{RemoteAlbum, RemoteArtist, SearchResults};
 
 use crate::app::Message;
 use crate::router::Page;
 use crate::screens::lidarr::{self, Ctx};
 use crate::theme;
-use crate::widgets::{self, CARD_SIZE, album_card, artist_card, card_wrap, page_scroll, song_row};
+use crate::widgets::{
+    self, CARD_SIZE, SongRows, album_card, artist_card, card_wrap, page_scroll, song_row,
+};
 
 const ARTIST_SIZE: f32 = 136.0;
 /// Most provider results shown per kind.
 const REMOTE_LIMIT: usize = 12;
 /// Songs shown; the rest are a refinement away.
-const SONGS_SHOWN: usize = 8;
+pub const SONGS_SHOWN: usize = 8;
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoteResults {
@@ -49,7 +51,7 @@ pub fn view<'a>(
     page: &'a Page,
     state: &'a State,
     ctx: &Ctx<'a>,
-    playing: Option<&'a SongId>,
+    rows: SongRows<'a>,
 ) -> Element<'a, Message> {
     let images = ctx.images;
     let title = widgets::heading(format!("Results for “{}”", state.term));
@@ -69,14 +71,7 @@ pub fn view<'a>(
     if !results.songs.is_empty() {
         let mut songs = column![widgets::section_title("Songs")].spacing(2);
         for (i, song) in results.songs.iter().take(SONGS_SHOWN).enumerate() {
-            songs = songs.push(song_row(
-                images,
-                page.id,
-                i,
-                song,
-                playing == Some(&song.id),
-                None,
-            ));
+            songs = songs.push(song_row(rows, i, song, None));
         }
         content = content.push(songs);
     }

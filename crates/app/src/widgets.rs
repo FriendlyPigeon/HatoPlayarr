@@ -7,16 +7,18 @@ use iced::widget::{
     Row, Space, button, column, container, hover, image, mouse_area, opaque, responsive, row,
     scrollable, sensor, stack, text, tooltip,
 };
-use iced::{Alignment, Color, Element, Fill, Length, Size, mouse};
-use music_core::{Album, ArtistId, ArtistRef, LibraryItemId};
+use iced::{Alignment, Color, Element, Fill, Length, Size, Theme, mouse};
+use music_core::{Album, ArtistId, ArtistRef, LibraryItemId, Song, SongId};
 
 use crate::app::{Message, PageMessage, Placement};
 use crate::drag;
 use crate::icons::{Icon, icon, tinted};
 use crate::images::{self, ImageKey, Images};
 use crate::menu::Target;
+use crate::pointer::Held;
 use crate::reorder;
 use crate::router::{PageId, Route};
+use crate::selection::Selection;
 use crate::theme;
 
 /// The id of the page's main scrollable, used to restore scroll on Back/Forward.
@@ -800,17 +802,54 @@ pub fn carousel<'a>(cards: impl IntoIterator<Item = Element<'a, Message>>) -> El
 
 pub const SONG_ROW_HEIGHT: f32 = 56.0;
 
+/// What the rows of a page's songs have in common.
+#[derive(Clone, Copy)]
+pub struct SongRows<'a> {
+    pub page: PageId,
+    pub images: &'a Images,
+    pub playing: Option<&'a SongId>,
+    pub selection: &'a Selection,
+    pub held: &'a Held,
+}
+
+impl<'a> SongRows<'a> {
+    pub fn is_playing(&self, song: &Song) -> bool {
+        self.playing == Some(&song.id)
+    }
+
+    /// How row `index` looks when it's playing or selected.
+    pub fn style(
+        &self,
+        index: usize,
+        song: &Song,
+    ) -> impl Fn(&Theme, button::Status) -> button::Style + use<> {
+        let selected = self.selection.has_song(self.page, index, &song.id);
+        theme::row(self.is_playing(song), selected)
+    }
+
+    /// Row `index`, with its menu, to be dragged or selected.
+    pub fn item(
+        &self,
+        index: usize,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let page = self.page;
+        let target = Target::PageSong { page, index };
+        let content = drag::pickable(content, target.clone(), self.held.clone());
+        item(content, target)
+    }
+}
+
 /// A song in a general list (songs page, search, top songs): cover, title, artists, album.
 /// `here` is the artist whose page it's on, if it's on one.
 pub fn song_row<'a>(
-    images: &'a Images,
-    page: PageId,
+    rows: SongRows<'a>,
     index: usize,
-    song: &'a music_core::Song,
-    is_playing: bool,
+    song: &'a Song,
     here: Option<&ArtistId>,
 ) -> Element<'a, Message> {
-    let number: Element<'a, Message> = if is_playing {
+    let page = rows.page;
+    let number: Element<'a, Message> = if rows.is_playing(song) {
         tinted(Icon::Note, 16.0, Some(theme::ACCENT)).into()
     } else {
         text(index + 1).size(13).color(theme::MUTED).into()
@@ -828,7 +867,7 @@ pub fn song_row<'a>(
         row![
             container(number).width(36).align_x(Alignment::Center),
             cover(
-                images,
+                rows.images,
                 song.cover_art
                     .as_ref()
                     .map(|id| ImageKey::cover(id, images::TINY)),
@@ -853,7 +892,7 @@ pub fn song_row<'a>(
     .height(SONG_ROW_HEIGHT)
     .width(Fill)
     .padding([0, 8])
-    .style(theme::row(is_playing))
+    .style(rows.style(index, song))
     .on_press(Message::Page(page, PageMessage::PlayFrom(index)));
 
     let entry = row![
@@ -877,7 +916,7 @@ pub fn song_row<'a>(
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    item(entry, Target::PageSong { page, index })
+    rows.item(index, entry)
 }
 
 /// Right-clicking `content` opens the menu for `target`.
@@ -952,10 +991,10 @@ pub fn virtual_list_with_header<'a>(
             .height(Fill)
             .style(theme::scrollbar)
             .on_scroll(move |viewport| Message::Page(page, PageMessage::Scrolled(viewport)));
-        match reorder {
+        match &reorder {
             Some(options) => reorder::zone(
                 list,
-                options,
+                options.clone(),
                 reorder::Geometry {
                     scroll,
                     header: header_height,

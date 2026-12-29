@@ -22,7 +22,7 @@ use music_core::{
 };
 use player::{
     Gap, LevelStore, Levels, PlaybackStatus, PlayerCommand, PlayerConfig, PlayerEvent,
-    PlayerHandle, PlayerSnapshot, SleepTimer, WaitingAlbum, When,
+    PlayerHandle, PlayerSnapshot, SleepTimer, Taken, WaitingAlbum, When,
 };
 use rand::seq::SliceRandom;
 use souvlaki::{MediaControlEvent, MediaPosition, SeekDirection};
@@ -40,11 +40,11 @@ use crate::now_playing;
 use crate::panels::{self, Panel, SidePanel};
 use crate::persist::{self, Session};
 use crate::player_bridge;
-use crate::pointer;
+use crate::pointer::{self, Held};
 use crate::presence;
 use crate::releases;
-use crate::reorder::{self, Key, ListId};
-use crate::router::{PageId, Route, Router};
+use crate::reorder::{self, ListId, Moving};
+use crate::router::{Page, PageId, Route, Router};
 use crate::screens::albums::SortChoice;
 use crate::screens::lidarr::{Ctx, RemoteData, Section, album_actions, artist_route};
 use crate::screens::profile::Profile;
@@ -54,15 +54,16 @@ use crate::screens::{
     Screen, activity, album, albums, artist, artists, favorites, genres, home, playlist, playlists,
     remote_album, remote_artist, search, songs, wanted,
 };
+use crate::selection::{self, Action, Reach, Row, Selection};
 use crate::services::{self, Connection, LidarrConnection, describe};
 use crate::settings::{self, NavidromeSettings, Paths, Settings};
-use crate::source::{self, Added, SongSource};
+use crate::source::{self, Added, Removed, SongSource};
 use crate::suggestions::{self, Suggestions};
 use crate::theme;
 use crate::ui;
 use crate::viewer::{self, Viewer};
 use crate::waiting::{self, Waiting};
-use crate::widgets::{self, MAIN_SCROLL};
+use crate::widgets::{self, MAIN_SCROLL, SongRows};
 
 const TOAST_TIMEOUT: Duration = Duration::from_secs(5);
 /// For a message with a button.
@@ -154,7 +155,8 @@ pub enum Message {
 
     /// Star or unstar (optimistic; reverted if the server refuses).
     ToggleStar(LibraryItemId, bool),
-    Starred(LibraryItemId, bool, Result<(), String>),
+    /// What came of it: the first refusal, and all it left as they were.
+    Starred(bool, Result<(), (Vec<LibraryItemId>, String)>),
 
     Playlist(PlaylistMessage),
     Dialog(dialog::Event),
@@ -171,6 +173,12 @@ pub enum Message {
     DragFrame,
     /// The left button was let go after moving, which ends any drag.
     DragReleased,
+    /// A song's row was clicked with Ctrl or Shift held.
+    Pick(Target, Reach),
+    /// Do something with everything that's selected.
+    Selected(Action),
+    /// The pointer entered or left the queue.
+    OverQueue(bool),
     OpenMenu(Target),
     /// An entry was chosen: close the menu and do it.
     MenuPick(Box<Message>),
@@ -219,6 +227,8 @@ pub enum Message {
     ToastAction(u64),
     /// Take songs out of the queue again that were just dropped there.
     TakeOut(Vec<u64>),
+    /// Put songs back in the queue that were just removed.
+    PutBack(Box<Taken>),
     Keyboard(keyboard::Event),
     /// Escape was pressed in a text field, which keeps the key to itself.
     LeftField,
@@ -295,8 +305,8 @@ pub enum PlaylistMessage {
     New,
     /// Ask before deleting.
     ConfirmDelete(Playlist),
-    /// Take the songs at these positions out of a playlist.
-    Remove(PlaylistId, Vec<usize>),
+    /// Take songs out of a playlist, given where they are, from top to bottom.
+    Remove(PlaylistId, Vec<(usize, SongId)>),
     Created {
         result: Result<Playlist, String>,
         /// Open its page (an empty playlist, made from the Playlists page).
@@ -317,8 +327,11 @@ pub enum PlaylistMessage {
         result: Result<(), String>,
     },
     Deleted(Playlist, Result<(), String>),
-    Removed(PlaylistId, Result<usize, String>),
-    /// A dragged song was saved at its new place (or not).
+    Removed(PlaylistId, Result<Removed, String>),
+    /// Put songs back that were just removed.
+    PutBack(Removed),
+    ArePutBack(PlaylistId, Result<Removed, String>),
+    /// Dragged songs were saved at their new place (or not).
     Moved {
         page: PageId,
         playlist: PlaylistId,
@@ -451,6 +464,11 @@ pub struct App {
     pub menu: Option<Menu>,
     /// What's being dragged into a playlist or the queue, or to a new place in its list.
     pub drag: Option<Drag>,
+    pub selection: Selection,
+    /// The keys that make a click select something.
+    pub held: Held,
+    /// The pointer is over the queue.
+    over_queue: bool,
     /// Held while adding songs to a playlist or taking them out again. One after the other, so
     /// each sees what's there already.
     changing_playlist: Arc<tokio::sync::Mutex<()>>,
@@ -540,6 +558,9 @@ impl App {
             pointer: Point::ORIGIN,
             menu: None,
             drag: None,
+            selection: Selection::default(),
+            held: Held::default(),
+            over_queue: false,
             changing_playlist: Arc::default(),
         };
         app.similarity = services::similarity(app.settings.discovery.listenbrainz);
@@ -651,6 +672,12 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle(message);
+        self.check_selection();
+        task
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         if matches!(
             message,
             Message::Navigate(_) | Message::Back | Message::Forward | Message::Dialog(_)
@@ -664,6 +691,13 @@ impl App {
         ) {
             self.drag = None;
         }
+        if matches!(
+            message,
+            Message::Page(_, PageMessage::PlayFrom(_)) | Message::Control(PlayerCommand::JumpTo(_))
+        ) {
+            // A song was clicked without a key held.
+            self.selection.clear();
+        }
         match message {
             Message::PointerAt(point) => {
                 self.pointer = point;
@@ -672,7 +706,11 @@ impl App {
                 Task::none()
             }
             Message::OpenMenu(target) => {
-                let entries = self.menu_entries(&target);
+                let entries = if self.about_selection(&target) {
+                    self.selection_entries()
+                } else {
+                    self.menu_entries(&target)
+                };
                 self.menu = (!entries.is_empty()).then(|| Menu {
                     at: self.pointer,
                     entries,
@@ -685,6 +723,15 @@ impl App {
             }
             Message::CloseMenu => {
                 self.menu = None;
+                Task::none()
+            }
+            Message::Pick(target, reach) => {
+                self.pick(&target, reach);
+                Task::none()
+            }
+            Message::Selected(action) => self.selected_action(action),
+            Message::OverQueue(over) => {
+                self.over_queue = over;
                 Task::none()
             }
             Message::Reorder(event) => self.reorder_event(event),
@@ -887,34 +934,13 @@ impl App {
             Message::ArtistSettings(event) => self.artist_settings_event(event),
             Message::Waiting(event) => self.waiting_event(event),
 
-            Message::ToggleStar(item, starred) => {
-                let Some(library) = self.library.clone() else {
-                    return Task::none();
-                };
-                self.starred.insert(item.clone(), starred);
-                for page in self.router.pages_mut() {
-                    if let Screen::Favorites(state) = &mut page.screen {
-                        state.retain(|item| self.starred.get(item).copied().unwrap_or(true));
-                    }
-                }
-                Task::perform(
-                    {
-                        let item = item.clone();
-                        async move {
-                            library
-                                .set_starred(&item, starred)
-                                .await
-                                .map_err(|e| describe(&e))
-                        }
-                    },
-                    move |result| Message::Starred(item, starred, result),
-                )
-            }
-            Message::Starred(item, starred, result) => {
+            Message::ToggleStar(item, starred) => self.star(vec![item], starred),
+            Message::Starred(starred, result) => {
                 let toast = match result {
                     Ok(()) => Task::none(),
-                    Err(error) => {
-                        self.starred.insert(item, !starred);
+                    Err((items, error)) => {
+                        let undone = items.into_iter().map(|item| (item, !starred));
+                        self.starred.extend(undone);
                         self.toast(format!("Couldn't update favorites: {error}"), true)
                     }
                 };
@@ -1075,6 +1101,10 @@ impl App {
                 self.send(PlayerCommand::Remove(uids));
                 Task::none()
             }
+            Message::PutBack(taken) => {
+                self.send(PlayerCommand::PutBack(taken));
+                Task::none()
+            }
             Message::LeftField => {
                 // Its window should go at once, not only on a second press.
                 if self.dialog.as_ref().is_some_and(Dialog::has_field) {
@@ -1128,8 +1158,14 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let playing = self.snapshot.current_song().map(|song| &song.id);
         let ctx = self.acquire_ctx();
+        let song_rows = |page: &Page| SongRows {
+            page: page.id,
+            images: &self.images,
+            playing: self.snapshot.current_song().map(|song| &song.id),
+            selection: &self.selection,
+            held: &self.held,
+        };
         let content: Element<'_, Message> = match self.router.current() {
             None if self.form.status == Status::Connecting => {
                 widgets::empty("Connecting to your library…")
@@ -1145,7 +1181,7 @@ impl App {
                             detail.album.starred,
                         )
                     });
-                    album::view(page, state, &self.images, playing, starred)
+                    album::view(page, state, song_rows(page), starred)
                 }
                 Screen::Artists(state) => artists::view(page, state, &self.images),
                 Screen::Artist(state) => {
@@ -1158,10 +1194,10 @@ impl App {
                     let starred = state.artist.as_ref().is_some_and(|artist| {
                         self.is_starred(&LibraryItemId::Artist(artist.id.clone()), artist.starred)
                     });
-                    artist::view(page, state, &ctx, playing, web_url, starred)
+                    artist::view(page, state, &ctx, song_rows(page), web_url, starred)
                 }
-                Screen::Songs(state) => songs::view(page, state, &self.images, playing),
-                Screen::Favorites(state) => favorites::view(page, state, &self.images, playing),
+                Screen::Songs(state) => songs::view(page, state, song_rows(page)),
+                Screen::Favorites(state) => favorites::view(page, state, song_rows(page)),
                 Screen::Genres(state) => genres::view(page, state),
                 Screen::Playlists => playlists::view(
                     page,
@@ -1171,9 +1207,9 @@ impl App {
                 ),
                 Screen::Playlist(state) => {
                     let reorder = self.playlist_reorder(page.id, state);
-                    playlist::view(page, state, &self.images, playing, reorder)
+                    playlist::view(page, state, song_rows(page), reorder)
                 }
-                Screen::Search(state) => search::view(page, state, &ctx, playing),
+                Screen::Search(state) => search::view(page, state, &ctx, song_rows(page)),
                 Screen::Settings => settings_screen::view(
                     page.id,
                     &self.form,
@@ -1251,6 +1287,7 @@ impl App {
         layers.push(ui::toasts(self));
         pointer::track(
             Stack::with_children(layers),
+            self.held.clone(),
             Message::PointerAt,
             self.drag.is_some().then_some(Message::DragMoved),
             Message::DragReleased,
@@ -3685,7 +3722,7 @@ impl App {
                         to_page(PageMessage::QueueOne(*index, Placement::Last)),
                     );
                 self.song_entries(&mut menu, song, Some(screen));
-                if let Some(remove) = playlist_removal(screen, *index) {
+                if let Some(remove) = playlist_removal(screen, &[*index]) {
                     menu.group()
                         .danger(Icon::Close, "Remove from this playlist", remove);
                 }
@@ -3711,7 +3748,7 @@ impl App {
                         .item(Icon::Close, "Turn off the sleep timer", set(None));
                 }
             }
-            Target::QueueItem(uid) => {
+            Target::QueueItem(uid) | Target::QueueRow(uid) => {
                 let queue = &self.snapshot.queue;
                 let Some((at, item)) = queue
                     .position_of(*uid)
@@ -3730,23 +3767,16 @@ impl App {
                     }
                     (None, None) => return Vec::new(),
                 };
-                let current = queue.current_index();
-                if current != Some(at) {
+                if queue.current_index() != Some(at) {
                     menu.item(
                         Icon::Play,
                         "Play",
                         Message::Control(PlayerCommand::JumpTo(*uid)),
                     );
-                    // `Move` counts positions with the song taken out.
-                    let to = match current {
-                        Some(current) if at < current => current,
-                        Some(current) => current + 1,
-                        None => 0,
-                    };
                     menu.item(
                         Icon::PlayNext,
                         "Play next",
-                        Message::Control(PlayerCommand::Move { uid: *uid, to }),
+                        Message::Control(self.play_next_in_queue(vec![*uid])),
                     );
                 }
                 menu.item(
@@ -3770,7 +3800,8 @@ impl App {
                 menu.group().artist_links(&album.artists);
                 let item = LibraryItemId::Album(album.id.clone());
                 let starred = self.is_starred(&item, album.starred);
-                menu.group().favorite(item, starred);
+                menu.group()
+                    .favorite(starred, |on| Message::ToggleStar(item.clone(), on));
             }
             Target::Artist(artist) => {
                 let play = |placement| Message::PlayArtist(artist.id.clone(), placement);
@@ -3791,7 +3822,8 @@ impl App {
                     );
                 let item = LibraryItemId::Artist(artist.id.clone());
                 let starred = self.is_starred(&item, artist.starred);
-                menu.group().favorite(item, starred);
+                menu.group()
+                    .favorite(starred, |on| Message::ToggleStar(item.clone(), on));
             }
             Target::Playlist(playlist) => {
                 let play = |placement| Message::PlayPlaylist(playlist.id.clone(), placement);
@@ -3939,7 +3971,292 @@ impl App {
         menu.artist_links(&song.artists);
         let item = LibraryItemId::Song(song.id.clone());
         let starred = self.is_starred(&item, song.starred);
-        menu.group().favorite(item, starred);
+        menu.group()
+            .favorite(starred, |on| Message::ToggleStar(item.clone(), on));
+    }
+
+    // --- Selecting songs ---
+
+    /// Forget the selection once its list is out of sight, or has other songs in those places.
+    fn check_selection(&mut self) {
+        let queue_shows = self.queue_shows();
+        self.over_queue &= queue_shows;
+        let current = match self.selection.list() {
+            None => return,
+            Some(ListId::Queue) => queue_shows,
+            Some(ListId::Page(id)) => self.router.current().is_some_and(|page| {
+                page.id == id && self.selection.fits(page_song_list(&page.screen))
+            }),
+        };
+        if !current {
+            self.selection.clear();
+        }
+    }
+
+    /// Whether the queue is there to be seen, unless the full-screen view covers it.
+    fn queue_shows(&self) -> bool {
+        self.side_open && !self.settings.side_panel.is_folded(Panel::Queue)
+    }
+
+    /// The rows of a list that can be selected.
+    fn rows(&self, list: ListId) -> Vec<Row> {
+        match list {
+            ListId::Queue => {
+                let items = self.snapshot.queue.items();
+                items.iter().map(Row::of_queue).collect()
+            }
+            ListId::Page(id) => {
+                let page = self.router.page(id);
+                let songs = page.map_or(&[][..], |page| songs_shown(&page.screen));
+                songs.iter().enumerate().map(Row::of_page).collect()
+            }
+        }
+    }
+
+    fn pick(&mut self, target: &Target, reach: Reach) {
+        let (list, at) = match target {
+            Target::PageSong { page, index } => (ListId::Page(*page), Some(*index)),
+            Target::QueueRow(uid) => (ListId::Queue, self.snapshot.queue.position_of(*uid)),
+            _ => return,
+        };
+        if let Some(at) = at {
+            let rows = self.rows(list);
+            self.selection.click(list, &rows, at, reach);
+        }
+    }
+
+    /// Select the list that has a selection already, or else the queue with the pointer over it,
+    /// or else the page's songs.
+    fn select_all(&mut self) -> Task<Message> {
+        if self.now_playing.open
+            || self.menu.is_some()
+            || self.dialog.is_some()
+            || self.viewer.is_some()
+        {
+            return Task::none();
+        }
+        let list = self.selection.list().or_else(|| {
+            let page = self.router.current()?;
+            let queue = self.over_queue || songs_shown(&page.screen).is_empty();
+            Some(match queue {
+                true => ListId::Queue,
+                false => ListId::Page(page.id),
+            })
+        });
+        let list = match list {
+            Some(ListId::Queue) if !self.queue_shows() => return Task::none(),
+            Some(list) => list,
+            None => return Task::none(),
+        };
+        if let ListId::Page(id) = list
+            && let Some(Screen::Songs(state)) = self.router.page(id).map(|page| &page.screen)
+            && !state.exhausted
+        {
+            return self.toast(
+                "Not all your songs are loaded on this page, so they can't all be selected",
+                false,
+            );
+        }
+        let rows = self.rows(list);
+        self.selection.add(list, &rows);
+        Task::none()
+    }
+
+    /// Whether `target` is one of several things selected, so whatever is done to it is meant for
+    /// all of them. If it's a row that isn't selected, that ends the selection.
+    fn about_selection(&mut self, target: &Target) -> bool {
+        let selected = match target {
+            Target::PageSong { page, index } => {
+                let screen = self.router.page(*page).map(|page| &page.screen);
+                screen
+                    .and_then(|screen| page_song_list(screen).get(*index))
+                    .is_some_and(|song| self.selection.has_song(*page, *index, &song.id))
+            }
+            Target::QueueRow(uid) => self.selection.has_item(*uid),
+            _ => return false,
+        };
+        if !selected {
+            self.selection.clear();
+            return false;
+        }
+        let (songs, albums) = self.selected();
+        songs.len() + albums > 1
+    }
+
+    /// The selected songs in the order they're in, and how many albums are selected that aren't
+    /// in the library yet.
+    fn selected(&self) -> (Vec<&Song>, usize) {
+        match self.selection.list() {
+            None => (Vec::new(), 0),
+            Some(ListId::Queue) => {
+                let items = self.selection.items(&self.snapshot.queue);
+                let albums: HashSet<&Mbid> = items
+                    .iter()
+                    .filter_map(|item| item.waiting().map(|track| &track.album))
+                    .collect();
+                let songs = items.iter().filter_map(|item| item.song()).collect();
+                (songs, albums.len())
+            }
+            Some(ListId::Page(id)) => {
+                let page = self.router.page(id);
+                let songs = page.map_or(&[][..], |page| page_song_list(&page.screen));
+                let selected = self.selection.songs(id, songs);
+                (selected.into_iter().map(|(_, song)| song).collect(), 0)
+            }
+        }
+    }
+
+    /// The menu for everything that's selected.
+    fn selection_entries(&self) -> Vec<menu::Entry> {
+        let mut menu = menu::Builder::default();
+        let (songs, albums) = self.selected();
+        menu.title(selection::label(songs.len(), albums));
+        if self.selection.list() == Some(ListId::Queue) {
+            menu.item(
+                Icon::PlayNext,
+                "Play next",
+                Message::Selected(Action::Play(Placement::Next)),
+            )
+            .item(
+                Icon::Close,
+                "Remove from queue",
+                Message::Selected(Action::Remove),
+            );
+        } else {
+            Self::play_entries(&mut menu, |placement| {
+                Message::Selected(Action::Play(placement))
+            });
+        }
+        if !songs.is_empty() {
+            menu.group().item(
+                Icon::PlaylistAdd,
+                "Add to playlist…",
+                Message::Selected(Action::AddToPlaylist),
+            );
+            let all_starred = songs.iter().all(|song| self.is_favorite(song));
+            menu.group()
+                .favorite(all_starred, |on| Message::Selected(Action::Star(on)));
+        }
+        if self.selected_in_playlist().is_some() {
+            menu.group().danger(
+                Icon::Close,
+                "Remove from this playlist",
+                Message::Selected(Action::Remove),
+            );
+        }
+        menu.build()
+    }
+
+    /// The selected songs of a playlist the user may change, and where they are in it.
+    fn selected_in_playlist(&self) -> Option<Message> {
+        let Some(ListId::Page(id)) = self.selection.list() else {
+            return None;
+        };
+        let screen = &self.router.page(id)?.screen;
+        let songs = self.selection.songs(id, page_song_list(screen));
+        let rows: Vec<usize> = songs.into_iter().map(|(index, _)| index).collect();
+        playlist_removal(screen, &rows)
+    }
+
+    fn selected_action(&mut self, action: Action) -> Task<Message> {
+        let in_queue = self.selection.list() == Some(ListId::Queue);
+        let (songs, albums) = self.selected();
+        let songs: Vec<Song> = songs.into_iter().cloned().collect();
+        match action {
+            // They're in the queue already, so they move.
+            Action::Play(_) if in_queue => {
+                let playing = self.snapshot.current().map(|item| item.uid);
+                let items = self.selection.items(&self.snapshot.queue);
+                let uids = items.iter().map(|item| item.uid);
+                let uids = uids.filter(|uid| Some(*uid) != playing).collect();
+                self.send(self.play_next_in_queue(uids));
+                Task::none()
+            }
+            Action::Play(placement) => self.enqueue(songs, placement, 0),
+            Action::AddToPlaylist => {
+                let what = selection::label(songs.len(), 0);
+                self.playlist_message(PlaylistMessage::AddTo(SongSource::Songs(songs), what))
+            }
+            Action::Star(starred) => {
+                let items: Vec<LibraryItemId> = songs
+                    .iter()
+                    .filter(|song| self.is_favorite(song) != starred)
+                    .map(|song| LibraryItemId::Song(song.id.clone()))
+                    .collect();
+                let count = selection::label(items.len(), 0);
+                let text = if starred {
+                    format!("Added {count} to your favorites")
+                } else {
+                    format!("Removed {count} from your favorites")
+                };
+                Task::batch([self.toast(text, false), self.star(items, starred)])
+            }
+            Action::Remove if in_queue => {
+                let items = self.selection.items(&self.snapshot.queue);
+                let uids: Vec<u64> = items.iter().map(|item| item.uid).collect();
+                let taken = self.snapshot.queue.taken(&uids);
+                for album in taken.waiting() {
+                    self.waiting.remove(&album.mbid);
+                }
+                self.selection.clear();
+                self.send(PlayerCommand::Remove(uids));
+                let what = selection::label(songs.len(), albums);
+                let undo = ("Undo", Message::PutBack(Box::new(taken)));
+                self.push_toast(format!("Removed {what} from the queue"), false, Some(undo))
+            }
+            Action::Remove => match self.selected_in_playlist() {
+                Some(remove) => {
+                    self.selection.clear();
+                    self.update(remove)
+                }
+                None => Task::none(),
+            },
+        }
+    }
+
+    fn is_favorite(&self, song: &Song) -> bool {
+        self.is_starred(&LibraryItemId::Song(song.id.clone()), song.starred)
+    }
+
+    /// Add to the favorites, or take out of them. Shows right away, before the server has it.
+    fn star(&mut self, items: Vec<LibraryItemId>, starred: bool) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        let changed = items.iter().map(|item| (item.clone(), starred));
+        self.starred.extend(changed);
+        for page in self.router.pages_mut() {
+            if let Screen::Favorites(state) = &mut page.screen {
+                state.retain(|item| self.starred.get(item).copied().unwrap_or(true));
+            }
+        }
+        Task::perform(
+            async move {
+                for (done, item) in items.iter().enumerate() {
+                    if let Err(error) = library.set_starred(item, starred).await {
+                        return Err((items[done..].to_vec(), describe(&error)));
+                    }
+                }
+                Ok(())
+            },
+            move |result| Message::Starred(starred, result),
+        )
+    }
+
+    /// The gap above row `slot` of the queue.
+    fn queue_gap(&self, slot: usize) -> Gap {
+        let uid = |index| self.snapshot.queue.get(index).map(|item| item.uid);
+        Gap {
+            after: slot.checked_sub(1).and_then(uid),
+            before: uid(slot),
+        }
+    }
+
+    /// Moves queue items to right after the current song.
+    fn play_next_in_queue(&self, uids: Vec<u64>) -> PlayerCommand {
+        let next = self.snapshot.queue.current_index().map_or(0, |at| at + 1);
+        let gap = self.queue_gap(next);
+        PlayerCommand::Move { uids, gap }
     }
 
     // --- Dragging ---
@@ -3948,10 +4265,16 @@ impl App {
         match event {
             drag::Event::Start(target) => {
                 // In a list that can be reordered, the list has started it already.
-                if self.drag.is_none()
-                    && !self.now_playing.open
-                    && let Some((label, songs)) = self.carried(&target)
-                {
+                if self.drag.is_some() || self.now_playing.open {
+                    return Task::none();
+                }
+                let carried = if self.about_selection(&target) {
+                    let (label, songs) = self.carried_selection();
+                    songs.map(|songs| (label, songs))
+                } else {
+                    self.carried(&target)
+                };
+                if let Some((label, songs)) = carried {
                     self.menu = None;
                     self.drag = Some(Drag {
                         label,
@@ -3987,6 +4310,17 @@ impl App {
         }
     }
 
+    /// What to call the selection, and its songs in the library if there are any.
+    fn carried_selection(&self) -> (String, Option<SongSource>) {
+        let (songs, albums) = self.selected();
+        let label = selection::label(songs.len(), albums);
+        let songs: Vec<Song> = songs.into_iter().cloned().collect();
+        (
+            label,
+            (!songs.is_empty()).then_some(SongSource::Songs(songs)),
+        )
+    }
+
     /// The name and songs of something in the library that can go in a playlist or the queue.
     fn carried(&self, target: &Target) -> Option<(String, SongSource)> {
         let song = |song: &Song| (song.title.clone(), SongSource::Songs(vec![song.clone()]));
@@ -3995,7 +4329,7 @@ impl App {
                 let screen = &self.router.page(*page)?.screen;
                 page_song_list(screen).get(*index).map(song)
             }
-            Target::QueueItem(uid) => {
+            Target::QueueItem(uid) | Target::QueueRow(uid) => {
                 let queue = &self.snapshot.queue;
                 queue.get(queue.position_of(*uid)?)?.song().map(song)
             }
@@ -4011,10 +4345,11 @@ impl App {
         match event {
             reorder::Event::Start { list, index, at } => {
                 self.menu = None;
-                self.drag = self.draggable(list, index).map(|(key, label, songs)| Drag {
+                let dragged = self.draggable(list, index);
+                self.drag = dragged.map(|(moving, label, songs)| Drag {
                     label,
                     songs,
-                    place: Some((list, key)),
+                    place: Some((list, moving)),
                     at,
                     speeds: Speeds::default(),
                 });
@@ -4029,28 +4364,20 @@ impl App {
                 }
                 Task::none()
             }
-            reorder::Event::Drop { list, from, slot } => {
+            reorder::Event::Drop { list, slot } => {
                 let place = self.drag.take().and_then(|drag| drag.place);
-                let Some((_, key)) = place.filter(|(from, _)| *from == list) else {
-                    return Task::none();
-                };
-                match key {
-                    Key::Queue(uid) => {
-                        // Songs may have come and gone during the drag; go by where it is now.
-                        let to = self
-                            .snapshot
-                            .queue
-                            .position_of(uid)
-                            .and_then(|from| reorder::destination(from, slot));
-                        if let Some(to) = to {
-                            self.send(PlayerCommand::Move { uid, to });
-                        }
+                match place.filter(|(from, _)| *from == list) {
+                    Some((ListId::Queue, Moving::Queue(uids))) => {
+                        self.send(PlayerCommand::Move {
+                            uids: uids.into_iter().collect(),
+                            gap: self.queue_gap(slot),
+                        });
                         Task::none()
                     }
-                    Key::Song(song) => match list {
-                        ListId::Page(page) => self.move_playlist_song(page, &song, from, slot),
-                        ListId::Queue => Task::none(),
-                    },
+                    Some((ListId::Page(page), Moving::Songs(songs))) => {
+                        self.move_playlist_songs(page, songs, slot)
+                    }
+                    _ => Task::none(),
                 }
             }
             reorder::Event::Insert { slot } => {
@@ -4058,24 +4385,52 @@ impl App {
                 let Some(songs) = dragged.and_then(|drag| drag.songs) else {
                     return Task::none();
                 };
-                let queue = &self.snapshot.queue;
-                let uid = |index| queue.get(index).map(|item| item.uid);
-                let gap = Gap {
-                    after: slot.checked_sub(1).and_then(uid),
-                    before: uid(slot),
-                };
+                let gap = self.queue_gap(slot);
                 self.play_source(songs, false, Placement::At(gap))
             }
         }
     }
 
+    /// The rows of `list` that are being dragged to another place in it.
+    pub fn moving_rows(&self, list: ListId) -> Vec<usize> {
+        let place = self.drag.as_ref().and_then(|drag| drag.place.as_ref());
+        match place {
+            Some((from, Moving::Queue(uids))) if *from == list => {
+                let items = self.snapshot.queue.items().iter().enumerate();
+                items
+                    .filter(|(_, item)| uids.contains(&item.uid))
+                    .map(|(row, _)| row)
+                    .collect()
+            }
+            Some((from, Moving::Songs(songs))) if *from == list => {
+                songs.iter().map(|(row, _)| *row).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// What a drag starting on row `index` of `list` moves, its name, and what it would add to a
-    /// playlist. Nothing if that row can't move now.
-    fn draggable(&self, list: ListId, index: usize) -> Option<(Key, String, Option<SongSource>)> {
+    /// playlist. Nothing if that row can't move now. From a selected row, that's all of them.
+    fn draggable(
+        &mut self,
+        list: ListId,
+        index: usize,
+    ) -> Option<(Moving, String, Option<SongSource>)> {
+        let target = match list {
+            ListId::Queue => Target::QueueRow(self.snapshot.queue.get(index)?.uid),
+            ListId::Page(page) => Target::PageSong { page, index },
+        };
+        let all = self.about_selection(&target);
         let source = |song: &Song| Some(SongSource::Songs(vec![song.clone()]));
         match list {
             ListId::Queue => {
                 let queue = &self.snapshot.queue;
+                if all {
+                    let items = self.selection.items(queue);
+                    let uids = items.iter().map(|item| item.uid).collect();
+                    let (label, songs) = self.carried_selection();
+                    return Some((Moving::Queue(uids), label, songs));
+                }
                 let item = queue.get(index)?;
                 let (label, songs) = match (item.song(), item.waiting()) {
                     (Some(song), _) => (song.title.clone(), source(song)),
@@ -4085,17 +4440,25 @@ impl App {
                         (album.title.clone(), None)
                     }
                 };
-                Some((Key::Queue(item.uid), label, songs))
+                Some((Moving::Queue(queue.whole(&[item.uid])), label, songs))
             }
             ListId::Page(page) => {
                 let Screen::Playlist(state) = &self.router.page(page)?.screen else {
                     return None;
                 };
-                self.playlist_reorder(page, state)?
-                    .enabled
-                    .then(|| state.songs().get(index))
-                    .flatten()
-                    .map(|song| (Key::Song(song.id.clone()), song.title.clone(), source(song)))
+                if !self.playlist_reorder(page, state)?.enabled {
+                    return None;
+                }
+                if all {
+                    let songs = self.selection.songs(page, state.songs());
+                    let songs = songs.into_iter().map(|(at, song)| (at, song.id.clone()));
+                    let moving = Moving::Songs(songs.collect());
+                    let (label, songs) = self.carried_selection();
+                    return Some((moving, label, songs));
+                }
+                let song = state.songs().get(index)?;
+                let moving = Moving::Songs(vec![(index, song.id.clone())]);
+                Some((moving, song.title.clone(), source(song)))
             }
         }
     }
@@ -4115,17 +4478,16 @@ impl App {
         (editable && supported).then(|| reorder::Options {
             list,
             enabled: !state.moving,
-            dragging: self.drag.as_ref().is_some_and(|drag| drag.is_in(list)),
+            moving: self.moving_rows(list),
             accepts: false,
         })
     }
 
     /// Show the move at once, then save it; a failure puts the server's order back.
-    fn move_playlist_song(
+    fn move_playlist_songs(
         &mut self,
         page: PageId,
-        song: &SongId,
-        from: usize,
+        songs: Vec<(usize, SongId)>,
         slot: usize,
     ) -> Task<Message> {
         let Some(library) = self.library.clone() else {
@@ -4138,22 +4500,34 @@ impl App {
         let Some(detail) = state.detail.as_mut().filter(|_| !state.moving) else {
             return Task::none();
         };
-        if detail.songs.get(from).map(|s| &s.id) != Some(song) {
+        if !are_there(&detail.songs, &songs) {
             return Task::none();
         }
-        let Some(to) = reorder::destination(from, slot) else {
+        let rows: Vec<usize> = songs.iter().map(|(row, _)| *row).collect();
+        let moves = reorder::moves(&rows, slot);
+        if moves.is_empty() {
             return Task::none();
-        };
-        reorder::move_item(&mut detail.songs, from, to);
+        }
+        for (from, to) in &moves {
+            reorder::move_item(&mut detail.songs, *from, *to);
+        }
+        if self.selection.list() == Some(ListId::Page(page)) {
+            // It's what was dragged, so it goes along.
+            let first = slot - rows.partition_point(|row| *row < slot);
+            let songs = detail.songs.iter().enumerate();
+            let moved = songs.skip(first).take(rows.len()).map(Row::of_page);
+            let moved: Vec<Row> = moved.collect();
+            self.selection.clear();
+            self.selection.add(ListId::Page(page), &moved);
+        }
         state.moving = true;
         let playlist = detail.playlist.id.clone();
         let id = playlist.clone();
+        let turn = self.changing_playlist.clone();
         Task::perform(
             async move {
-                library
-                    .move_in_playlist(&id, from, to)
-                    .await
-                    .map_err(|e| describe(&e))
+                let _turn = turn.lock().await;
+                source::move_in_playlist(library, id, songs, moves).await
             },
             move |result| {
                 Message::Playlist(PlaylistMessage::Moved {
@@ -4216,21 +4590,46 @@ impl App {
                 });
                 Task::none()
             }
-            PlaylistMessage::Remove(id, positions) => {
+            PlaylistMessage::Remove(id, songs) => {
                 let Some(library) = self.library.clone() else {
                     return Task::none();
                 };
-                let count = positions.len();
-                let target = id.clone();
+                // Gone from its pages at once, so whatever is removed next goes by the new places.
+                for page in self.router.pages_mut() {
+                    if let Screen::Playlist(state) = &mut page.screen
+                        && state.id == id
+                        && let Some(detail) = &mut state.detail
+                        && are_there(&detail.songs, &songs)
+                    {
+                        for (at, _) in songs.iter().rev() {
+                            detail.songs.remove(*at);
+                        }
+                    }
+                }
+                let turn = self.changing_playlist.clone();
+                let playlist = id.clone();
                 Task::perform(
                     async move {
-                        library
-                            .remove_from_playlist(&target, &positions)
-                            .await
-                            .map(|()| count)
-                            .map_err(|e| describe(&e))
+                        let _turn = turn.lock().await;
+                        source::remove_from_playlist(library, playlist, songs).await
                     },
                     move |result| Message::Playlist(PlaylistMessage::Removed(id.clone(), result)),
+                )
+            }
+            PlaylistMessage::PutBack(removed) => {
+                let Some(library) = self.library.clone() else {
+                    return Task::none();
+                };
+                let turn = self.changing_playlist.clone();
+                let id = removed.playlist.clone();
+                Task::perform(
+                    async move {
+                        let _turn = turn.lock().await;
+                        source::put_back(library, removed).await
+                    },
+                    move |result| {
+                        Message::Playlist(PlaylistMessage::ArePutBack(id.clone(), result))
+                    },
                 )
             }
             PlaylistMessage::Created { result, open } => match result {
@@ -4320,21 +4719,29 @@ impl App {
                 }
                 Err(error) => self.dialog_failed(format!("Couldn't delete the playlist: {error}")),
             },
-            PlaylistMessage::Removed(id, result) => match result {
-                Ok(count) => {
-                    let toast = self.toast(
-                        format!(
-                            "Removed {} from the playlist",
-                            crate::format::count(count as u64, "song", "songs")
-                        ),
-                        false,
-                    );
-                    Task::batch([toast, self.playlist_changed(&id)])
-                }
-                Err(error) => {
-                    self.toast(format!("Couldn't remove from the playlist: {error}"), true)
-                }
-            },
+            PlaylistMessage::Removed(id, result) => {
+                let toast = match result {
+                    Ok(removed) => {
+                        let text = removed.summary();
+                        let undo = (!removed.songs.is_empty()).then(|| {
+                            let undo = Message::Playlist(PlaylistMessage::PutBack(removed));
+                            ("Undo", undo)
+                        });
+                        self.push_toast(text, false, undo)
+                    }
+                    Err(error) => {
+                        self.toast(format!("Couldn't remove from the playlist: {error}"), true)
+                    }
+                };
+                Task::batch([toast, self.playlist_changed(&id)])
+            }
+            PlaylistMessage::ArePutBack(id, result) => {
+                let toast = match result {
+                    Ok(removed) => self.toast(removed.undone(), false),
+                    Err(error) => self.toast(format!("Couldn't put the songs back: {error}"), true),
+                };
+                Task::batch([toast, self.playlist_changed(&id)])
+            }
             PlaylistMessage::Moved {
                 page,
                 playlist,
@@ -4349,7 +4756,8 @@ impl App {
                     // This page already shows the new order; others of the same playlist don't.
                     Ok(()) => self.refresh_playlist(&playlist, Some(page)),
                     Err(error) => {
-                        let toast = self.toast(format!("Couldn't move the song: {error}"), true);
+                        let error = format!("Couldn't change the playlist's order: {error}");
+                        let toast = self.toast(error, true);
                         Task::batch([toast, self.playlist_changed(&playlist)])
                     }
                 }
@@ -4605,6 +5013,7 @@ impl App {
             PlayerEvent::Changed(snapshot) => {
                 if !Arc::ptr_eq(&self.snapshot.queue, &snapshot.queue) {
                     self.session_dirty = true;
+                    self.selection.queue_changed(&snapshot.queue);
                 }
                 let track_changed = self.snapshot.current().map(|item| item.uid)
                     != snapshot.current().map(|item| item.uid);
@@ -4855,6 +5264,11 @@ impl App {
             keyboard::Key::Named(Named::Escape) if self.now_playing.open => {
                 return self.close_now_playing();
             }
+            keyboard::Key::Named(Named::Escape) => self.selection.clear(),
+            // Either case, as Caps Lock may be on.
+            keyboard::Key::Character("a" | "A") if modifiers.command() => {
+                return self.select_all();
+            }
             keyboard::Key::Named(Named::F11) => {
                 return self.now_playing_event(now_playing::Event::WholeScreen);
             }
@@ -4862,7 +5276,6 @@ impl App {
             keyboard::Key::Named(Named::ArrowDown) if modifiers.command() => {
                 self.step_volume(false);
             }
-            // Either case, as Caps Lock may be on.
             keyboard::Key::Character("m" | "M") if modifiers.is_empty() && !repeat => {
                 self.send(PlayerCommand::SetMuted(!self.snapshot.muted));
             }
@@ -5025,18 +5438,38 @@ fn page_song_list(screen: &Screen) -> &[Song] {
     }
 }
 
-/// "Remove from this playlist" for a song on a playlist page the user may change.
-fn playlist_removal(screen: &Screen, index: usize) -> Option<Message> {
+/// The songs a page shows, where that isn't all it lists.
+fn songs_shown(screen: &Screen) -> &[Song] {
+    let songs = page_song_list(screen);
+    match screen {
+        Screen::Search(_) => &songs[..songs.len().min(search::SONGS_SHOWN)],
+        _ => songs,
+    }
+}
+
+/// Whether these songs are in these places of a list.
+fn are_there(list: &[Song], songs: &[(usize, SongId)]) -> bool {
+    songs
+        .iter()
+        .all(|(at, id)| list.get(*at).map(|song| &song.id) == Some(id))
+}
+
+/// "Remove from this playlist" for the songs in `rows` (from top to bottom) of a playlist page
+/// the user may change.
+fn playlist_removal(screen: &Screen, rows: &[usize]) -> Option<Message> {
     let Screen::Playlist(state) = screen else {
         return None;
     };
     let detail = state.detail.as_ref()?;
-    (detail.playlist.editable && index < detail.songs.len()).then(|| {
-        Message::Playlist(PlaylistMessage::Remove(
-            detail.playlist.id.clone(),
-            vec![index],
-        ))
-    })
+    if !detail.playlist.editable || rows.is_empty() {
+        return None;
+    }
+    let songs = rows
+        .iter()
+        .map(|row| Some((*row, detail.songs.get(*row)?.id.clone())))
+        .collect::<Option<Vec<_>>>()?;
+    let remove = PlaylistMessage::Remove(detail.playlist.id.clone(), songs);
+    Some(Message::Playlist(remove))
 }
 
 /// A part of the wanted albums, and the upcoming ones along with the first.
@@ -5168,18 +5601,21 @@ mod tests {
 
     #[test]
     fn only_editable_playlists_offer_removal() {
-        match playlist_removal(&playlist_page(true), 2) {
-            Some(Message::Playlist(PlaylistMessage::Remove(id, positions))) => {
+        match playlist_removal(&playlist_page(true), &[0, 2]) {
+            Some(Message::Playlist(PlaylistMessage::Remove(id, songs))) => {
                 assert_eq!(id.as_str(), "p1");
-                assert_eq!(positions, vec![2]);
+                let songs: Vec<(usize, &str)> =
+                    songs.iter().map(|(at, id)| (*at, id.as_str())).collect();
+                assert_eq!(songs, [(0, "so1.1.1"), (2, "so1.1.3")]);
             }
             other => panic!("expected a removal, got {other:?}"),
         }
-        assert!(playlist_removal(&playlist_page(false), 2).is_none());
+        assert!(playlist_removal(&playlist_page(false), &[2]).is_none());
         assert!(
-            playlist_removal(&playlist_page(true), 3).is_none(),
+            playlist_removal(&playlist_page(true), &[2, 3]).is_none(),
             "past the end"
         );
-        assert!(playlist_removal(&Screen::Settings, 0).is_none());
+        assert!(playlist_removal(&playlist_page(true), &[]).is_none());
+        assert!(playlist_removal(&Screen::Settings, &[0]).is_none());
     }
 }

@@ -4,14 +4,13 @@ use std::fmt;
 
 use iced::widget::{Space, column, pick_list, row, text};
 use iced::{Alignment, Element, Fill, Size};
-use music_core::{Page as ResultPage, Song, SongId, SongQuery, SongSort};
+use music_core::{Page as ResultPage, Song, SongQuery, SongSort};
 
 use crate::app::{Message, PageMessage};
 use crate::format;
-use crate::images::Images;
 use crate::router::Page;
 use crate::theme;
-use crate::widgets::{self, SONG_ROW_HEIGHT, song_row, virtual_list};
+use crate::widgets::{self, SONG_ROW_HEIGHT, SongRows, song_row, virtual_list};
 
 pub const PAGE_SIZE: u32 = 200;
 
@@ -119,12 +118,7 @@ impl State {
     }
 }
 
-pub fn view<'a>(
-    page: &'a Page,
-    state: &'a State,
-    images: &'a Images,
-    playing: Option<&'a SongId>,
-) -> Element<'a, Message> {
+pub fn view<'a>(page: &'a Page, state: &'a State, rows: SongRows<'a>) -> Element<'a, Message> {
     let id = page.id;
     let count = state
         .total
@@ -156,12 +150,7 @@ pub fn view<'a>(
             state.count(),
             SONG_ROW_HEIGHT,
             page.scroll,
-            move |i| {
-                state
-                    .songs
-                    .get(i)
-                    .map(|song| song_row(images, id, i, song, playing == Some(&song.id), None))
-            },
+            move |i| state.songs.get(i).map(|song| song_row(rows, i, song, None)),
         )
     };
     column![header, body].into()

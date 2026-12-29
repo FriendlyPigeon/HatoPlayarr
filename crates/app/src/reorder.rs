@@ -9,6 +9,8 @@
 //! that arrive in one batch of events still pair up. The app hears when a drag starts, how fast to
 //! auto-scroll, and where it was dropped. See [`crate::drag`] for dropping it outside the list.
 
+use std::collections::HashSet;
+
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, mouse, overlay, renderer};
@@ -36,11 +38,14 @@ pub enum ListId {
     Page(PageId),
 }
 
-/// What's being dragged, checked again on drop since the list may change meanwhile.
+/// What's being dragged to another place in its list, checked again on drop since the list may
+/// change meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Key {
-    Queue(u64),
-    Song(SongId),
+pub enum Moving {
+    /// Queue items, by uid.
+    Queue(HashSet<u64>),
+    /// Songs on a playlist's page and where they are, from top to bottom.
+    Songs(Vec<(usize, SongId)>),
 }
 
 #[derive(Debug, Clone)]
@@ -53,25 +58,21 @@ pub enum Event {
     },
     /// The pointer moved during a drag: how fast to scroll the list.
     Edge { list: ListId, speed: f32 },
-    /// A row was let go in the list it's from: `slot` is the gap under the pointer.
-    Drop {
-        list: ListId,
-        from: usize,
-        slot: usize,
-    },
+    /// What was dragged was let go in the list it's from: `slot` is the gap under the pointer.
+    Drop { list: ListId, slot: usize },
     /// The button was let go over the queue with no row of its own held, whether or not something
     /// from elsewhere was dragged there.
     Insert { slot: usize },
 }
 
 /// How a list takes part in reordering.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub list: ListId,
     /// Presses can start drags (false while an earlier move is still being saved).
     pub enabled: bool,
-    /// The app accepted a drag on this list, so the drop line should show.
-    pub dragging: bool,
+    /// The rows being dragged to another place in this list, from top to bottom.
+    pub moving: Vec<usize>,
     /// Something from elsewhere is being dragged that can be dropped in this list.
     pub accepts: bool,
 }
@@ -132,16 +133,18 @@ pub fn edge_speed(y: f32, height: f32) -> f32 {
     }
 }
 
-/// Where the item at `from` ends up when dropped into gap `slot`, counted with the item taken
-/// out (as both the queue and Navidrome count). `None` when it wouldn't move.
-pub fn destination(from: usize, slot: usize) -> Option<usize> {
-    if slot == from || slot == from + 1 {
-        None
-    } else if slot > from {
-        Some(slot - 1)
-    } else {
-        Some(slot)
-    }
+/// How to put `rows` (from top to bottom) together into gap `slot`, moving one after the other:
+/// from where to where, counted with that one taken out (as Navidrome counts too). Nothing if
+/// they're there already.
+pub fn moves(rows: &[usize], slot: usize) -> Vec<(usize, usize)> {
+    let (above, below) = rows.split_at(rows.partition_point(|row| *row < slot));
+    // Starting next to the gap, so the others are still where they were when it's their turn.
+    let down = above.iter().rev().enumerate();
+    let up = below.iter().enumerate();
+    down.map(|(done, from)| (*from, slot - 1 - done))
+        .chain(up.map(|(done, from)| (*from, slot + done)))
+        .filter(|(from, to)| from != to)
+        .collect()
 }
 
 /// Move `items[from]` to `to`, counted with it taken out.
@@ -294,10 +297,7 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
                 let held = state.press.take().filter(|press| press.active);
                 let slot = self.slot_under(cursor, bounds);
                 match (held, slot) {
-                    (Some(press), Some(slot)) => {
-                        let from = press.index;
-                        self.publish(shell, Event::Drop { list, from, slot });
-                    }
+                    (Some(_), Some(slot)) => self.publish(shell, Event::Drop { list, slot }),
                     (None, Some(slot)) if list == ListId::Queue => {
                         self.publish(shell, Event::Insert { slot });
                     }
@@ -364,11 +364,12 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
         );
 
         let state = tree.state.downcast_ref::<State>();
-        // The row being moved, if it's one of this list.
-        let held = state
-            .press
-            .filter(|press| press.active && self.options.dragging);
-        if held.is_none() && !self.options.accepts {
+        // The rows being moved, if they're from this list.
+        let moving: &[usize] = match state.press {
+            Some(press) if press.active => &self.options.moving,
+            _ => &[],
+        };
+        if moving.is_empty() && !self.options.accepts {
             return;
         }
         let bounds = layout.bounds();
@@ -383,28 +384,27 @@ impl Widget<Message, Theme, Renderer> for Zone<'_> {
         let left = bounds.x + geometry.inset;
         let width = (bounds.width - 2.0 * geometry.inset).max(0.0);
         renderer.with_layer(bounds, |renderer| {
-            // Dim the row being moved.
-            if let Some(press) = held {
-                fill(
-                    renderer,
-                    Rectangle {
-                        x: left,
-                        y: bounds.y + geometry.top_of(press.index),
-                        width,
-                        height: geometry.row_height,
-                    },
-                    Color {
+            // Dim the rows being moved, those of them that are on screen.
+            for row in moving {
+                let row = Rectangle {
+                    x: left,
+                    y: bounds.y + geometry.top_of(*row),
+                    width,
+                    height: geometry.row_height,
+                };
+                if row.intersects(&bounds) {
+                    let dim = Color {
                         a: 0.6,
                         ..theme::BACKGROUND
-                    },
-                    theme::RADIUS,
-                );
+                    };
+                    fill(renderer, row, dim, theme::RADIUS);
+                }
             }
-            // Mark the gap it would land in.
+            // Mark the gap they would land in.
             let Some(slot) = slot else {
                 return;
             };
-            if held.is_none_or(|press| destination(press.index, slot).is_some()) {
+            if moving.is_empty() || !moves(moving, slot).is_empty() {
                 // Centred on the gap, but kept whole at the list's very top and bottom.
                 let y = (bounds.y + geometry.top_of(slot) - 1.0)
                     .clamp(bounds.y, bounds.y + bounds.height - 2.0);
@@ -503,17 +503,30 @@ mod tests {
     }
 
     #[test]
-    fn destinations_count_without_the_moved_item() {
-        assert_eq!(destination(2, 2), None, "dropped where it was");
-        assert_eq!(destination(2, 3), None, "dropped just after itself");
-        assert_eq!(destination(2, 0), Some(0));
-        assert_eq!(destination(0, 3), Some(2), "before the old row 3");
-        assert_eq!(destination(0, 4), Some(3), "at the end of four");
+    fn moves_count_without_the_moved_item() {
+        assert_eq!(moves(&[2], 2), [], "dropped where it was");
+        assert_eq!(moves(&[2], 3), [], "dropped just after itself");
+        assert_eq!(moves(&[2], 0), [(2, 0)]);
+        assert_eq!(moves(&[0], 3), [(0, 2)], "before the old row 3");
+        assert_eq!(moves(&[0], 4), [(0, 3)], "at the end of four");
+        assert_eq!(moves(&[1, 2, 3], 2), [], "into their own middle");
+        assert_eq!(moves(&[], 2), []);
+    }
 
-        let mut items = vec!["a", "b", "c", "d"];
-        move_item(&mut items, 0, destination(0, 3).unwrap());
-        assert_eq!(items, ["b", "c", "a", "d"]);
-        move_item(&mut items, 3, destination(3, 0).unwrap());
-        assert_eq!(items, ["d", "b", "c", "a"]);
+    #[test]
+    fn several_moves_end_up_together_in_order() {
+        let dropped = |rows: &[usize], slot: usize| -> String {
+            let mut items: Vec<char> = "abcdefgh".chars().collect();
+            for (from, to) in moves(rows, slot) {
+                move_item(&mut items, from, to);
+            }
+            items.into_iter().collect()
+        };
+        assert_eq!(dropped(&[1, 3], 6), "acefbdgh");
+        assert_eq!(dropped(&[4, 6, 7], 1), "aeghbcdf");
+        assert_eq!(dropped(&[0, 2, 5, 7], 4), "bdacfheg");
+        assert_eq!(dropped(&[2, 3, 6], 3), "abcdgefh", "next to one of them");
+        assert_eq!(dropped(&[0, 1, 2], 8), "defghabc");
+        assert_eq!(dropped(&[0, 1, 2, 3, 4, 5, 6, 7], 5), "abcdefgh");
     }
 }

@@ -6,6 +6,7 @@
 //! them, so the current item is always a song. [`Queue::settle`] keeps them ahead of what's
 //! playing, and [`Queue::arrive`] swaps in the real songs.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use music_core::{Mbid, Song};
@@ -124,6 +125,31 @@ pub struct Gap {
     pub after: Option<u64>,
     /// The item below it; `None` at the very end.
     pub before: Option<u64>,
+}
+
+/// Items on their way out of the queue and where they were, for [`Queue::put_back`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Taken {
+    items: Vec<QueueItem>,
+    /// Where each was among the others, from top to bottom.
+    shown: Vec<(u64, Gap)>,
+    /// The same in the order from before shuffle was turned on.
+    unshuffled: Vec<(u64, Gap)>,
+    /// The albums that waiting items belong to.
+    waiting: Vec<WaitingAlbum>,
+    /// The current item, if it's one of them.
+    current: Option<u64>,
+}
+
+impl Taken {
+    /// How many songs there are, leaving out what isn't in the library yet.
+    pub fn songs(&self) -> usize {
+        self.items.iter().filter(|item| item.is_song()).count()
+    }
+
+    pub fn waiting(&self) -> &[WaitingAlbum] {
+        &self.waiting
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -311,15 +337,8 @@ impl Queue {
     /// uids.
     pub fn insert(&mut self, songs: Vec<Song>, gap: Gap) -> Vec<u64> {
         let items = self.make_songs(songs, Origin::User);
+        let at = place(&uids(&self.items), gap);
         let uids = uids(&items);
-        let position = |uid: Option<u64>| uid.and_then(|uid| self.position_of(uid));
-        let at = match gap.after {
-            None => 0,
-            after => position(after)
-                .map(|i| i + 1)
-                .or_else(|| position(gap.before))
-                .unwrap_or(self.items.len()),
-        };
         let above = at.checked_sub(1).map(|i| self.items[i].uid);
         if let Some(order) = &mut self.unshuffled {
             // After the same item in the original order.
@@ -341,77 +360,142 @@ impl Queue {
     /// song becomes current (or none, if nothing followed it). Removing any track of a waiting
     /// album removes the album.
     pub fn remove(&mut self, uids: &[u64]) -> bool {
-        let albums: Vec<Mbid> = self
-            .items
-            .iter()
-            .filter(|item| uids.contains(&item.uid))
-            .filter_map(|item| item.waiting().map(|track| track.album.clone()))
-            .collect();
+        let gone = self.whole(uids);
+        let albums = self.albums_of(&gone);
         self.waiting.retain(|album| !albums.contains(&album.mbid));
-        let gone = |item: &QueueItem| {
-            uids.contains(&item.uid) || albums.iter().any(|album| item.belongs_to(album))
-        };
 
-        let current_removed = self.current().is_some_and(gone);
+        let current_removed = self.current().is_some_and(|item| gone.contains(&item.uid));
         // The first surviving song at or after the current position takes over.
         let successor = self.current.and_then(|i| {
             self.items[i..]
                 .iter()
-                .find(|item| item.is_song() && !gone(item))
+                .find(|item| item.is_song() && !gone.contains(&item.uid))
                 .map(|item| item.uid)
         });
 
         if let Some(order) = &mut self.unshuffled {
-            let removed: Vec<u64> = self
-                .items
-                .iter()
-                .filter(|item| gone(item))
-                .map(|item| item.uid)
-                .collect();
-            order.retain(|uid| !removed.contains(uid));
+            order.retain(|uid| !gone.contains(uid));
         }
-        self.items.retain(|item| !gone(item));
+        self.items.retain(|item| !gone.contains(&item.uid));
         self.current = successor.and_then(|uid| self.position_of(uid));
         self.settle();
         current_removed
     }
 
-    /// Move an item to index `to` (clamped). The current item stays current. A waiting track
-    /// takes its whole album along, which then keeps its new place.
-    pub fn move_item(&mut self, uid: u64, to: usize) {
-        let Some(from) = self.position_of(uid) else {
-            return;
-        };
-        let current_uid = self.current().map(|item| item.uid);
-        let before = uids(&self.items);
-        let item = self.items.remove(from);
-        let to = to.min(self.items.len());
-        let album = item.waiting().map(|track| track.album.clone());
-        if let Some(album) = &album {
-            // `to` counts with one track taken out; the rest of its album comes along.
-            let anchor = self.items[to..]
+    /// What [`Self::remove`] would take out, to put it back later.
+    pub fn taken(&self, uids: &[u64]) -> Taken {
+        let gone = self.whole(uids);
+        let albums = self.albums_of(&gone);
+        let of_gone = |item: &&QueueItem| gone.contains(&item.uid);
+        let shown = gaps(&self::uids(&self.items), &gone);
+        Taken {
+            items: self.items.iter().filter(of_gone).cloned().collect(),
+            unshuffled: match &self.unshuffled {
+                Some(order) => gaps(order, &gone),
+                None => shown.clone(),
+            },
+            shown,
+            waiting: self
+                .waiting
                 .iter()
-                .find(|item| !item.belongs_to(album))
-                .map(|item| item.uid);
-            self.items.insert(from, item);
-            let (block, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
-                .into_iter()
-                .partition(|item| item.belongs_to(album));
-            self.items = others;
-            let at = anchor
-                .and_then(|uid| self.position_of(uid))
-                .unwrap_or(self.items.len());
-            self.items.splice(at..at, block);
-        } else {
-            self.items.insert(to, item);
+                .filter(|album| albums.contains(&album.mbid))
+                .cloned()
+                .collect(),
+            current: self.current().filter(of_gone).map(|item| item.uid),
         }
+    }
+
+    /// Put items back where they were, or next to what's left of what was around them. What
+    /// became current meanwhile stays that.
+    pub fn put_back(&mut self, taken: Taken) {
+        let current = self.current().map(|item| item.uid).or(taken.current);
+        let mut order = uids(&self.items);
+        let mut items: HashMap<u64, QueueItem> = taken
+            .items
+            .into_iter()
+            // An album that's waiting again by now has rows of its own.
+            .filter(|item| {
+                item.waiting()
+                    .is_none_or(|track| self.waiting_album(&track.album).is_none())
+            })
+            .filter(|item| !order.contains(&item.uid))
+            .map(|item| (item.uid, item))
+            .collect();
+        let new: HashSet<u64> = items.keys().copied().collect();
+        // Shuffle may have been turned on or off since.
+        let shown = if self.is_shuffled() {
+            taken.shown
+        } else {
+            taken.unshuffled.clone()
+        };
+        for (uid, gap) in shown {
+            if let Some(item) = items.remove(&uid) {
+                let at = place(&order, gap);
+                order.insert(at, uid);
+                self.items.insert(at, item);
+            }
+        }
+        if let Some(order) = &mut self.unshuffled {
+            for (uid, gap) in taken.unshuffled {
+                if new.contains(&uid) {
+                    order.insert(place(order, gap), uid);
+                }
+            }
+        }
+        for album in taken.waiting {
+            if self.waiting_album(&album.mbid).is_none() {
+                self.waiting.push(album);
+            }
+        }
+        self.current = current.and_then(|uid| self.position_of(uid));
+        self.settle();
+    }
+
+    /// Move items into a gap, together and in the order they're in. The current item stays
+    /// current. Albums that aren't here yet move as a whole, and then keep their new place.
+    pub fn move_items(&mut self, uids: &[u64], gap: Gap) {
+        let moving = self.whole(uids);
+        let albums = self.albums_of(&moving);
+        let current_uid = self.current().map(|item| item.uid);
+        let before = self::uids(&self.items);
+        // The gap may be between some that move themselves.
+        let at = before[..place(&before, gap)]
+            .iter()
+            .filter(|uid| !moving.contains(uid))
+            .count();
+        let (moved, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.items)
+            .into_iter()
+            .partition(|item| moving.contains(&item.uid));
+        self.items = others;
+        self.items.splice(at..at, moved);
         self.current = current_uid.and_then(|uid| self.position_of(uid));
-        if let Some(album) = album
-            && uids(&self.items) != before
-        {
-            self.set_when(&album, When::InPlace);
+        if self::uids(&self.items) != before {
+            for album in &albums {
+                self.set_when(album, When::InPlace);
+            }
         }
         self.settle();
+    }
+
+    /// These items, along with the other tracks of any waiting album among them: those only
+    /// move or go together.
+    pub fn whole(&self, uids: &[u64]) -> HashSet<u64> {
+        let mut all: HashSet<u64> = uids.iter().copied().collect();
+        let albums = self.albums_of(&all);
+        if !albums.is_empty() {
+            let of_albums = |item: &&QueueItem| albums.iter().any(|album| item.belongs_to(album));
+            all.extend(self.items.iter().filter(of_albums).map(|item| item.uid));
+        }
+        all
+    }
+
+    /// The waiting albums that any of these items belong to.
+    fn albums_of(&self, uids: &HashSet<u64>) -> HashSet<Mbid> {
+        self.items
+            .iter()
+            .filter(|item| uids.contains(&item.uid))
+            .filter_map(|item| item.waiting().map(|track| track.album.clone()))
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -677,6 +761,35 @@ fn uids(items: &[QueueItem]) -> Vec<u64> {
     items.iter().map(|item| item.uid).collect()
 }
 
+/// Where in `order` something put into `gap` goes: at the end, should the items around it be gone.
+fn place(order: &[u64], gap: Gap) -> usize {
+    let position = |uid: Option<u64>| uid.and_then(|uid| order.iter().position(|u| *u == uid));
+    match gap.after {
+        None => 0,
+        after => position(after)
+            .map(|i| i + 1)
+            .or_else(|| position(gap.before))
+            .unwrap_or(order.len()),
+    }
+}
+
+/// Where each of `gone` is in `order`: below the one above it, which may go as well, and above
+/// the next one that stays.
+fn gaps(order: &[u64], gone: &HashSet<u64>) -> Vec<(u64, Gap)> {
+    let mut gaps = Vec::with_capacity(gone.len());
+    let mut before = None;
+    for (at, uid) in order.iter().enumerate().rev() {
+        if gone.contains(uid) {
+            let after = at.checked_sub(1).map(|above| order[above]);
+            gaps.push((*uid, Gap { after, before }));
+        } else {
+            before = Some(*uid);
+        }
+    }
+    gaps.reverse();
+    gaps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,10 +972,118 @@ mod tests {
         let mut queue = Queue::new();
         queue.replace(songs(4), 1);
         let last = queue.items()[3].uid;
-        queue.move_item(last, 0);
+        queue.move_items(&[last], gap(&queue, 0));
         assert_eq!(titles(&queue), ["4", "1", "2", "3"]);
         assert_eq!(current_title(&queue), "2");
         assert_eq!(queue.current_index(), Some(2));
+    }
+
+    #[test]
+    fn items_move_together() {
+        let moved = |rows: &[usize], slot: usize| {
+            let mut queue = Queue::new();
+            queue.replace(songs(6), 2);
+            let uids: Vec<u64> = rows.iter().map(|row| queue.items()[*row].uid).collect();
+            queue.move_items(&uids, gap(&queue, slot));
+            assert_eq!(current_title(&queue), "3");
+            titles(&queue).concat()
+        };
+        assert_eq!(moved(&[4, 1], 3), "132546", "in the order they're in");
+        assert_eq!(moved(&[0, 5], 2), "216345", "from above and below");
+        assert_eq!(moved(&[1, 2, 3], 2), "123456", "into their own middle");
+        assert_eq!(moved(&[1, 3], 2), "124356", "one stays, the other joins it");
+        assert_eq!(
+            moved(&[2, 0], 6),
+            "245613",
+            "to the end, the current one too"
+        );
+        assert_eq!(moved(&[0, 1, 2, 3, 4, 5], 3), "123456");
+    }
+
+    #[test]
+    fn what_was_removed_goes_back_where_it_was() {
+        let mut queue = Queue::new();
+        queue.replace(songs(6), 1);
+        let original = queue.clone();
+        let uids = |rows: &[usize]| -> Vec<u64> {
+            rows.iter().map(|row| original.items()[*row].uid).collect()
+        };
+        for rows in [&[0, 3, 4][..], &[5], &[2, 3, 4, 5], &[0]] {
+            let taken = queue.taken(&uids(rows));
+            assert_eq!(taken.songs(), rows.len());
+            queue.remove(&uids(rows));
+            assert_eq!(queue.len(), 6 - rows.len());
+            queue.put_back(taken);
+            assert_eq!(queue, original, "{rows:?}");
+        }
+
+        // Another song took over from the current one, and keeps that role.
+        let taken = queue.taken(&uids(&[1, 2]));
+        queue.remove(&uids(&[1, 2]));
+        assert_eq!(current_title(&queue), "4");
+        queue.put_back(taken);
+        assert_eq!(titles(&queue), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(current_title(&queue), "4");
+
+        // With nothing left there was no current one.
+        let all = uids(&[0, 1, 2, 3, 4, 5]);
+        let taken = queue.taken(&all);
+        queue.remove(&all);
+        assert_eq!((queue.len(), queue.current_index()), (0, None));
+        queue.put_back(taken.clone());
+        assert_eq!(titles(&queue), ["1", "2", "3", "4", "5", "6"]);
+        assert_eq!(current_title(&queue), "4");
+
+        queue.put_back(taken);
+        assert_eq!(queue.len(), 6, "only once");
+    }
+
+    fn uid(queue: &Queue, title: &str) -> u64 {
+        let at = titles(queue).iter().position(|t| t == title).unwrap();
+        queue.items()[at].uid
+    }
+
+    #[test]
+    fn what_was_removed_finds_its_place_in_a_changed_queue() {
+        let mut queue = Queue::new();
+        queue.replace(songs(6), 0);
+        let picked = [uid(&queue, "2"), uid(&queue, "3")];
+        let taken = queue.taken(&picked);
+        queue.remove(&picked);
+        queue.move_items(&[uid(&queue, "4")], gap(&queue, 4));
+        queue.put_back(taken.clone());
+        assert_eq!(titles(&queue), ["1", "2", "3", "5", "6", "4"]);
+
+        queue.remove(&picked);
+        queue.remove(&[uid(&queue, "1")]);
+        queue.put_back(taken);
+        assert_eq!(
+            titles(&queue),
+            ["5", "6", "2", "3", "4"],
+            "above the one that was below them"
+        );
+    }
+
+    #[test]
+    fn what_was_removed_while_shuffled_keeps_both_places() {
+        let mut queue = Queue::new();
+        queue.replace(songs(12), 0);
+        queue.set_shuffle(true);
+        let shuffled = queue.clone();
+        let some: Vec<u64> = shuffled.items()[3..8].iter().map(|item| item.uid).collect();
+        let taken = queue.taken(&some);
+        queue.remove(&some);
+        let mut without = queue.clone();
+        queue.put_back(taken.clone());
+        assert_eq!(queue, shuffled);
+        queue.set_shuffle(false);
+        let in_order: Vec<String> = (1..=12).map(|n| n.to_string()).collect();
+        assert_eq!(titles(&queue), in_order);
+
+        // Shuffle was turned off before they came back.
+        without.set_shuffle(false);
+        without.put_back(taken);
+        assert_eq!(titles(&without), in_order);
     }
 
     #[test]
@@ -990,6 +1211,39 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_removed_album_waits_again_once_its_put_back() {
+        let mut queue = waiting_queue(3, When::InPlace);
+        let original = queue.clone();
+        assert_eq!(titles(&queue), ["1", "2", "3", "(a)", "(b)"]);
+        let picked = [uid(&queue, "2"), uid(&queue, "(b)")];
+        assert_eq!(queue.whole(&picked).len(), 3, "both tracks of the album");
+        let taken = queue.taken(&picked);
+        assert_eq!((taken.songs(), taken.waiting().len()), (1, 1));
+        queue.remove(&picked);
+        assert_eq!(titles(&queue), ["1", "3"]);
+        assert!(queue.waiting().is_empty());
+        queue.put_back(taken.clone());
+        assert_eq!(queue, original);
+
+        // Queued once more before it could come back.
+        queue.remove(&picked);
+        queue.wait(album("A", When::Next));
+        queue.put_back(taken);
+        assert_eq!(titles(&queue), ["1", "(A)", "2", "3"]);
+        assert_eq!(queue.waiting().len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_album_moves_along_with_songs() {
+        let mut queue = waiting_queue(4, When::Next);
+        assert_eq!(titles(&queue), ["1", "(a)", "(b)", "2", "3", "4"]);
+        let picked = [uid(&queue, "(a)"), uid(&queue, "3")];
+        queue.move_items(&picked, gap(&queue, 6));
+        assert_eq!(titles(&queue), ["1", "2", "4", "(a)", "(b)", "3"]);
+        assert_eq!(queue.waiting()[0].when, When::InPlace);
+    }
+
     /// Songs 1 to `n` with the first one playing, and an album of two tracks (a, b) on its way.
     fn waiting_queue(n: usize, when: When) -> Queue {
         let mut queue = Queue::new();
@@ -1090,16 +1344,16 @@ mod tests {
         let mut queue = waiting_queue(4, When::Next);
         let b = queue.items()[2].uid;
         // Within itself: not a move.
-        queue.move_item(b, 1);
+        queue.move_items(&[b], gap(&queue, 2));
         assert_eq!(titles(&queue), ["1", "(a)", "(b)", "2", "3", "4"]);
         assert_eq!(queue.waiting()[0].when, When::Next);
-        // Between 3 and 4, counted with the track taken out.
-        queue.move_item(b, 4);
+        // Between 3 and 4.
+        queue.move_items(&[b], gap(&queue, 5));
         assert_eq!(titles(&queue), ["1", "2", "3", "(a)", "(b)", "4"]);
         assert_eq!(queue.waiting()[0].when, When::InPlace);
         // A song dropped inside an album doesn't split it.
         let two = queue.items()[1].uid;
-        queue.move_item(two, 3);
+        queue.move_items(&[two], gap(&queue, 4));
         assert_eq!(titles(&queue), ["1", "3", "(a)", "(b)", "2", "4"]);
         // Nor do songs dropped there from elsewhere.
         let inside = gap(&queue, 3);
@@ -1108,7 +1362,7 @@ mod tests {
         queue.remove(&x);
         // Among the songs already played: next up instead.
         queue.jump_to(two);
-        queue.move_item(b, 0);
+        queue.move_items(&[b], gap(&queue, 0));
         assert_eq!(titles(&queue), ["1", "3", "2", "(a)", "(b)", "4"]);
         assert_eq!(current_title(&queue), "2");
 

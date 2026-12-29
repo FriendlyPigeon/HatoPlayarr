@@ -9,12 +9,14 @@ use async_trait::async_trait;
 use url::Url;
 
 use crate::error::{ProviderError, Result};
-use crate::ids::{AlbumId, ArtistId, CoverArtId, Mbid, SongId};
+use crate::ids::{AlbumId, ArtistId, CoverArtId, Mbid, PlaylistId, SongId};
 use crate::library::{
     AlbumQuery, LibraryCapabilities, LibraryProvider, RandomSongsQuery, SearchLimits, SongQuery,
 };
 use crate::media::{MediaSource, StreamOptions};
-use crate::model::{Album, AlbumDetail, Artist, ArtistRef, Page, SearchResults, Song};
+use crate::model::{
+    Album, AlbumDetail, Artist, ArtistRef, Page, Playlist, PlaylistDetail, SearchResults, Song,
+};
 
 #[derive(Default)]
 pub struct MemoryLibrary {
@@ -24,6 +26,8 @@ pub struct MemoryLibrary {
     /// What `similar_songs` returns for a seed song.
     pub similar: HashMap<SongId, Vec<SongId>>,
     scrobbles: Mutex<Vec<(SongId, bool)>>,
+    /// Their IDs are their names.
+    playlists: Mutex<HashMap<PlaylistId, Vec<Song>>>,
     /// Rotates "random" results so repeated calls differ, deterministically.
     rotation: AtomicUsize,
 }
@@ -112,6 +116,12 @@ impl MemoryLibrary {
         self.scrobbles.lock().unwrap().clone()
     }
 
+    fn change_playlist(&self, id: &PlaylistId, change: impl FnOnce(&mut Vec<Song>)) -> Result<()> {
+        let mut playlists = self.playlists.lock().unwrap();
+        change(playlists.get_mut(id).ok_or(ProviderError::NotFound)?);
+        Ok(())
+    }
+
     fn rotated<T: Clone>(&self, items: Vec<T>, limit: u32) -> Vec<T> {
         if items.is_empty() {
             return items;
@@ -133,6 +143,7 @@ impl LibraryProvider for MemoryLibrary {
     fn capabilities(&self) -> LibraryCapabilities {
         LibraryCapabilities {
             similar_songs: true,
+            reorder_playlists: true,
             ..LibraryCapabilities::default()
         }
     }
@@ -284,6 +295,54 @@ impl LibraryProvider for MemoryLibrary {
                 .take(limits.songs as usize)
                 .cloned()
                 .collect(),
+        })
+    }
+
+    async fn playlist(&self, id: &PlaylistId) -> Result<PlaylistDetail> {
+        let playlists = self.playlists.lock().unwrap();
+        let songs = playlists.get(id).ok_or(ProviderError::NotFound)?.clone();
+        Ok(PlaylistDetail {
+            playlist: Playlist {
+                id: id.clone(),
+                name: id.to_string(),
+                comment: None,
+                owner: None,
+                public: false,
+                song_count: songs.len() as u32,
+                duration: None,
+                cover_art: None,
+                editable: true,
+            },
+            songs,
+        })
+    }
+
+    async fn create_playlist(&self, name: &str, songs: &[SongId]) -> Result<Playlist> {
+        let id = PlaylistId(name.to_owned());
+        self.playlists
+            .lock()
+            .unwrap()
+            .insert(id.clone(), Vec::new());
+        self.add_to_playlist(&id, songs).await?;
+        Ok(self.playlist(&id).await?.playlist)
+    }
+
+    async fn add_to_playlist(&self, id: &PlaylistId, songs: &[SongId]) -> Result<()> {
+        let songs = songs.iter().map(|song| self.song_by_id(song.as_str()));
+        self.change_playlist(id, |playlist| playlist.extend(songs))
+    }
+
+    async fn remove_from_playlist(&self, id: &PlaylistId, positions: &[usize]) -> Result<()> {
+        self.change_playlist(id, |playlist| {
+            let mut at = 0..;
+            playlist.retain(|_| !positions.contains(&at.next().unwrap_or_default()));
+        })
+    }
+
+    async fn move_in_playlist(&self, id: &PlaylistId, from: usize, to: usize) -> Result<()> {
+        self.change_playlist(id, |playlist| {
+            let song = playlist.remove(from);
+            playlist.insert(to, song);
         })
     }
 

@@ -333,7 +333,8 @@ impl Arrangement {
     /// Where a panel ends up when dropped at `y`, counted with it taken out. `None` when it
     /// wouldn't move.
     fn destination(&self, panel: Panel, y: f32) -> Option<usize> {
-        reorder::destination(self.position_of(panel), self.gap_at(y))
+        let moves = reorder::moves(&[self.position_of(panel)], self.gap_at(y));
+        moves.first().map(|(_, to)| *to)
     }
 
     /// The open panels' heights with the line above panel number `below` moved by `dy`.

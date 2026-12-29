@@ -330,7 +330,7 @@ fn album_row<'a>(ctx: &Ctx<'a>, album: &'a Arc<RemoteAlbum>, today: &str) -> Ele
     .height(ROW_HEIGHT - 4.0)
     .width(Fill)
     .padding([0, 8])
-    .style(theme::row(false))
+    .style(theme::row(false, false))
     .on_press(Message::Navigate(Route::RemoteAlbum(album.clone())));
 
     let actions = lidarr::album_actions(ctx, album)

@@ -640,7 +640,10 @@ fn queue(app: &App) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Alignment::Center)
     .wrap();
-    column![container(header).padding([8, 12]), queue_list(app)].into()
+    mouse_area(column![container(header).padding([8, 12]), queue_list(app)])
+        .on_enter(Message::OverQueue(true))
+        .on_exit(Message::OverQueue(false))
+        .into()
 }
 
 fn queue_list(app: &App) -> Element<'_, Message> {
@@ -711,23 +714,22 @@ fn queue_list(app: &App) -> Element<'_, Message> {
                     .size(12)
                     .color(theme::MUTED),
             );
-            rows = rows.push(widgets::with_menu(
-                row![
-                    button(line)
-                        .width(Fill)
-                        .height(QUEUE_ROW_HEIGHT)
-                        .padding([0, 8])
-                        .style(theme::row(is_current))
-                        .on_press(Message::Control(PlayerCommand::JumpTo(item.uid))),
-                    icon_button(
-                        Icon::Close,
-                        14.0,
-                        Some(Message::Control(PlayerCommand::Remove(vec![item.uid])))
-                    ),
-                ]
-                .align_y(Alignment::Center),
-                Target::QueueItem(item.uid),
-            ));
+            let selected = app.selection.has_item(item.uid);
+            let entry = row![
+                button(line)
+                    .width(Fill)
+                    .height(QUEUE_ROW_HEIGHT)
+                    .padding([0, 8])
+                    .style(theme::row(is_current, selected))
+                    .on_press(Message::Control(PlayerCommand::JumpTo(item.uid))),
+                icon_button(
+                    Icon::Close,
+                    14.0,
+                    Some(Message::Control(PlayerCommand::Remove(vec![item.uid])))
+                ),
+            ]
+            .align_y(Alignment::Center);
+            rows = rows.push(queue_row(app, item.uid, entry));
         }
         rows = rows.push(Space::new().height((count - last) as f32 * QUEUE_ROW_HEIGHT));
 
@@ -741,13 +743,24 @@ fn queue_list(app: &App) -> Element<'_, Message> {
     .into()
 }
 
+/// A row of the queue, with its menu, to be selected. The list takes care of dragging it.
+fn queue_row<'a>(
+    app: &App,
+    uid: u64,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let target = Target::QueueRow(uid);
+    let content = drag::pickable(content, target.clone(), app.held.clone());
+    widgets::with_menu(content, target)
+}
+
 /// Songs in the queue can be dragged elsewhere in it, and others dropped between them.
 fn queue_zone<'a>(
     app: &App,
     list: impl Into<Element<'a, Message>>,
     scroll: f32,
 ) -> Element<'a, Message> {
-    let dragging = app
+    let own = app
         .drag
         .as_ref()
         .is_some_and(|drag| drag.is_in(ListId::Queue));
@@ -756,8 +769,8 @@ fn queue_zone<'a>(
         reorder::Options {
             list: ListId::Queue,
             enabled: true,
-            dragging,
-            accepts: carries_songs(app) && !dragging,
+            moving: app.moving_rows(ListId::Queue),
+            accepts: carries_songs(app) && !own,
         },
         reorder::Geometry {
             scroll,
@@ -832,17 +845,17 @@ fn waiting_row<'a>(
         // As wide as the button, so the durations line up.
         Space::new().width(26).into()
     };
-    widgets::with_menu(
-        row![
-            container(line)
-                .width(Fill)
-                .height(QUEUE_ROW_HEIGHT)
-                .padding([0, 8]),
-            remove,
-        ]
-        .align_y(Alignment::Center),
-        Target::QueueItem(item.uid),
-    )
+    let selected = app.selection.has_item(item.uid);
+    let entry = row![
+        container(line)
+            .width(Fill)
+            .height(QUEUE_ROW_HEIGHT)
+            .padding([0, 8])
+            .style(theme::waiting_row(selected)),
+        remove,
+    ]
+    .align_y(Alignment::Center);
+    queue_row(app, item.uid, entry)
 }
 
 fn suggestions(app: &App) -> Element<'_, Message> {

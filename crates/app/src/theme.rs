@@ -153,17 +153,32 @@ pub fn nav(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     }
 }
 
-/// Rows in track lists: transparent, highlighted on hover or when playing.
-pub fn row(playing: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+/// Rows in track lists: transparent, highlighted on hover, when playing or when selected.
+pub fn row(playing: bool, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let mut style = flat(false)(theme, status);
         if playing {
             style.text_color = ACCENT;
-            if style.background.is_none() {
-                style.background = Some(alpha(ACCENT, 0.08).into());
-            }
+        }
+        if selected {
+            let hovered = style.background.is_some();
+            style.background = Some(alpha(ACCENT, if hovered { 0.34 } else { 0.26 }).into());
+        } else if playing && style.background.is_none() {
+            style.background = Some(alpha(ACCENT, 0.08).into());
         }
         style
+    }
+}
+
+/// The same for rows that can only be selected.
+pub fn waiting_row(selected: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme| container::Style {
+        background: selected.then(|| alpha(ACCENT, 0.26).into()),
+        border: Border {
+            radius: RADIUS.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
     }
 }
 

@@ -6,20 +6,44 @@
 //! whatever the press opens (iced handles messages in the order they're published).
 //!
 //! It also reports where the pointer is during a drag, for the label that follows it, and the end of
-//! every drag, once everything in the window had its chance to take what was dragged.
+//! every drag, once everything in the window had its chance to take what was dragged. And it keeps
+//! track of the keys that make a click select something, as clicks don't tell.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, mouse, overlay, renderer};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::keyboard::{self, Modifiers};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, window};
 
 use crate::drag::THRESHOLD;
+use crate::selection::Reach;
+
+/// Whether Ctrl or Shift is held, kept up to date by [`track`]. It's shared, as rows need to know
+/// in the middle of a batch of events, before the view is built again with what those changed.
+#[derive(Debug, Clone, Default)]
+pub struct Held(Rc<Cell<Modifiers>>);
+
+impl Held {
+    /// What a click selects, if it's one that does.
+    pub fn reach(&self) -> Option<Reach> {
+        let keys = self.0.get();
+        if keys.shift() {
+            Some(Reach::Range)
+        } else {
+            keys.command().then_some(Reach::One)
+        }
+    }
+}
 
 /// Wrap `content`; every left or right press anywhere in it publishes `on_press(position)` first.
 /// With `on_move`, so does every move. A left press that moved publishes `on_dropped` when it's let
 /// go, after `content` has seen the release.
 pub fn track<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
+    held: Held,
     on_press: fn(Point) -> Message,
     on_move: Option<fn(Point) -> Message>,
     on_dropped: Message,
@@ -31,6 +55,7 @@ where
 {
     Element::new(Tracker {
         content: content.into(),
+        held,
         on_press,
         on_move,
         on_dropped,
@@ -39,6 +64,7 @@ where
 
 struct Tracker<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    held: Held,
     on_press: fn(Point) -> Message,
     on_move: Option<fn(Point) -> Message>,
     on_dropped: Message,
@@ -114,6 +140,9 @@ where
         let state = tree.state.downcast_mut::<State>();
         let mut dropped = false;
         match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(keys)) => self.held.0.set(*keys),
+            // They may be let go while another window has the keyboard.
+            Event::Window(window::Event::Unfocused) => self.held.0.set(Modifiers::empty()),
             Event::Mouse(mouse::Event::ButtonPressed(
                 button @ (mouse::Button::Left | mouse::Button::Right),
             )) => {

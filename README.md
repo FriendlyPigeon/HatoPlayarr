@@ -15,6 +15,8 @@ albums you're missing via [Lidarr](https://lidarr.audio).
 - **Playlists:** drag songs, albums or artists onto a playlist in the sidebar to add them, with an
   Undo. Create, rename and reorder your own playlists.
 - **Drag into the queue:** drop the same things between any two songs in the queue.
+- **Several songs at once:** Ctrl+click songs in a list or the queue to select them, or Shift+click
+  to select all up to there. Then right-click to play, queue or remove them together, or drag them.
 - **Queue albums you don't have yet:** artist pages and search also show what's missing from
   your library. Play or queue a missing album and Lidarr starts looking for it. It waits in
   the queue, showing its progress, until its songs arrive.
@@ -158,7 +160,8 @@ protection comes from your user folder's permissions.
 | F11 | Make the window fill the screen |
 | Alt+← / Alt+→ | Back or forward a page |
 | Ctrl+K or `/` | Search |
-| Escape | Close a menu, dialog, enlarged cover or the full-screen view, or cancel a drag |
+| Ctrl+A | Select every song on the page, or in the queue with the pointer over it |
+| Escape | Close a menu, dialog, enlarged cover or the full-screen view, cancel a drag, or clear the selection |
 
 ## What gets sent where
 

@@ -3,7 +3,7 @@
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
-use music_core::{PlaylistDetail, PlaylistId, Song, SongId};
+use music_core::{PlaylistDetail, PlaylistId, Song};
 
 use crate::app::{Message, PageMessage, Placement, PlaylistMessage};
 use crate::format;
@@ -14,7 +14,7 @@ use crate::router::Page;
 use crate::source::SongSource;
 use crate::theme;
 use crate::widgets::{
-    self, SONG_ROW_HEIGHT, cover, page_scroll, song_row, virtual_list_with_header,
+    self, SONG_ROW_HEIGHT, SongRows, cover, page_scroll, song_row, virtual_list_with_header,
 };
 
 const COVER_SIZE: f32 = 200.0;
@@ -48,8 +48,7 @@ impl State {
 pub fn view<'a>(
     page: &'a Page,
     state: &'a State,
-    images: &'a Images,
-    playing: Option<&'a SongId>,
+    rows: SongRows<'a>,
     reorder: Option<reorder::Options>,
 ) -> Element<'a, Message> {
     let Some(detail) = &state.detail else {
@@ -59,6 +58,7 @@ pub fn view<'a>(
         };
     };
     let id = page.id;
+    let images = rows.images;
     if detail.songs.is_empty() {
         return page_scroll(
             id,
@@ -80,7 +80,7 @@ pub fn view<'a>(
             detail
                 .songs
                 .get(i)
-                .map(|song| song_row(images, id, i, song, playing == Some(&song.id), None))
+                .map(|song| song_row(rows, i, song, None))
         },
         reorder,
     )

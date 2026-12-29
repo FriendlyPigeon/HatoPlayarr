@@ -3,7 +3,7 @@
 
 use iced::widget::{Space, column, container, row, text};
 use iced::{Alignment, Element, Fill};
-use music_core::{LibraryItemId, SearchResults, Song, SongId};
+use music_core::{LibraryItemId, SearchResults, Song};
 
 use crate::app::{Message, PageMessage};
 use crate::format;
@@ -12,8 +12,8 @@ use crate::images::Images;
 use crate::router::Page;
 use crate::theme;
 use crate::widgets::{
-    self, CARD_SIZE, CARD_TEXT_HEIGHT, SONG_ROW_HEIGHT, album_card, artist_card, carousel,
-    song_row, virtual_list_with_header,
+    self, CARD_SIZE, CARD_TEXT_HEIGHT, SONG_ROW_HEIGHT, SongRows, album_card, artist_card,
+    carousel, song_row, virtual_list_with_header,
 };
 
 /// A section's title, with room around it.
@@ -65,13 +65,9 @@ impl State {
     }
 }
 
-pub fn view<'a>(
-    page: &'a Page,
-    state: &'a State,
-    images: &'a Images,
-    playing: Option<&'a SongId>,
-) -> Element<'a, Message> {
+pub fn view<'a>(page: &'a Page, state: &'a State, rows: SongRows<'a>) -> Element<'a, Message> {
     let id = page.id;
+    let images = rows.images;
     let header = row![
         widgets::heading("Favorites"),
         text(state.found.as_ref().map(summary).unwrap_or_default()).color(theme::MUTED),
@@ -96,12 +92,7 @@ pub fn view<'a>(
             found.songs.len(),
             SONG_ROW_HEIGHT,
             page.scroll,
-            move |i| {
-                found
-                    .songs
-                    .get(i)
-                    .map(|song| song_row(images, id, i, song, playing == Some(&song.id), None))
-            },
+            move |i| found.songs.get(i).map(|song| song_row(rows, i, song, None)),
             None,
         ),
     };

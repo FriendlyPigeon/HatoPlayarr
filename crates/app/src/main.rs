@@ -24,6 +24,7 @@ mod releases;
 mod reorder;
 mod router;
 mod screens;
+mod selection;
 mod services;
 mod settings;
 mod source;

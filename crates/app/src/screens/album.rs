@@ -2,7 +2,7 @@
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Color, Element, Fill};
-use music_core::{AlbumDetail, AlbumId, LibraryItemId, Song, SongId};
+use music_core::{AlbumDetail, AlbumId, LibraryItemId, Song};
 
 use crate::app::{Message, PageMessage, Placement, PlaylistMessage};
 use crate::format;
@@ -13,7 +13,7 @@ use crate::router::Page;
 use crate::screens::genres;
 use crate::source::SongSource;
 use crate::theme;
-use crate::widgets::{self, Ink, artist_line, artist_links, cover, credits, page_scroll};
+use crate::widgets::{self, Ink, SongRows, artist_line, artist_links, cover, credits, page_scroll};
 
 const COVER_SIZE: f32 = 220.0;
 pub const TRACK_ROW_HEIGHT: f32 = 48.0;
@@ -51,8 +51,7 @@ impl State {
 pub fn view<'a>(
     page: &'a Page,
     state: &'a State,
-    images: &'a Images,
-    playing: Option<&'a SongId>,
+    rows: SongRows<'a>,
     starred: bool,
 ) -> Element<'a, Message> {
     let Some(detail) = &state.detail else {
@@ -114,7 +113,7 @@ pub fn view<'a>(
     .align_y(Alignment::Center);
 
     let header = header(
-        images,
+        rows.images,
         Header {
             kind,
             place: None,
@@ -136,7 +135,7 @@ pub fn view<'a>(
     let tracks = track_list(
         &detail.songs,
         |song| song.disc,
-        |i, song| track_row(id, i, song, &album_artists, playing == Some(&song.id)),
+        |i, song| track_row(rows, i, song, &album_artists),
     );
 
     page_scroll(
@@ -241,13 +240,13 @@ fn disc_headings(discs: &[Option<u32>]) -> Vec<Option<u32>> {
 
 /// One row of a track list, shared by album and other song lists.
 pub fn track_row<'a>(
-    page: crate::router::PageId,
+    rows: SongRows<'a>,
     index: usize,
     song: &'a Song,
     album_artists: &[&str],
-    is_playing: bool,
 ) -> Element<'a, Message> {
-    let number: Element<'a, Message> = if is_playing {
+    let page = rows.page;
+    let number: Element<'a, Message> = if rows.is_playing(song) {
         tinted(Icon::Note, 16.0, Some(theme::ACCENT)).into()
     } else {
         text(song.track.map_or(String::new(), |n| n.to_string()))
@@ -285,7 +284,7 @@ pub fn track_row<'a>(
     .height(TRACK_ROW_HEIGHT)
     .width(Fill)
     .padding([0, 8])
-    .style(theme::row(is_playing))
+    .style(rows.style(index, song))
     .on_press(Message::Page(page, PageMessage::PlayFrom(index)));
 
     let entry = row![
@@ -309,7 +308,7 @@ pub fn track_row<'a>(
     ]
     .spacing(2)
     .align_y(Alignment::Center);
-    widgets::item(entry, Target::PageSong { page, index })
+    rows.item(index, entry)
 }
 
 #[cfg(test)]

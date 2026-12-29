@@ -17,7 +17,9 @@ use tokio::sync::{broadcast, mpsc, watch};
 use crate::auto_dj::{self, AutoDjOutcome, AutoDjRequest, AutoDjSettings, LibraryArtistIndex};
 use crate::levels::LevelStore;
 use crate::measure::{self, Measured, Measurer, Wanted};
-use crate::queue::{Gap, Origin, Queue, QueueItem, Repeat, WaitingAlbum, WaitingTrack, When};
+use crate::queue::{
+    Gap, Origin, Queue, QueueItem, Repeat, Taken, WaitingAlbum, WaitingTrack, When,
+};
 use crate::scrobble::ScrobbleTracker;
 use crate::transition::{self, Crossfade};
 
@@ -157,9 +159,12 @@ pub enum PlayerCommand {
         songs: Vec<Song>,
     },
     Remove(Vec<u64>),
+    /// Put items back that were just removed.
+    PutBack(Box<Taken>),
+    /// Move items into a gap, together.
     Move {
-        uid: u64,
-        to: usize,
+        uids: Vec<u64>,
+        gap: Gap,
     },
     Clear,
     ClearAutoDj,
@@ -231,6 +236,7 @@ impl std::fmt::Debug for PlayerCommand {
 fn command_name(command: &PlayerCommand) -> &'static str {
     match command {
         PlayerCommand::Remove(_) => "Remove",
+        PlayerCommand::PutBack(_) => "PutBack",
         PlayerCommand::Move { .. } => "Move",
         PlayerCommand::Clear => "Clear",
         PlayerCommand::ClearAutoDj => "ClearAutoDj",
@@ -562,8 +568,12 @@ impl Controller {
                     self.after_queue_edit();
                 }
             }
-            PlayerCommand::Move { uid, to } => {
-                self.queue.move_item(uid, to);
+            PlayerCommand::PutBack(taken) => {
+                self.queue.put_back(*taken);
+                self.after_queue_edit();
+            }
+            PlayerCommand::Move { uids, gap } => {
+                self.queue.move_items(&uids, gap);
                 self.after_queue_edit();
             }
             PlayerCommand::Clear => {

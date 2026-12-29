@@ -1154,6 +1154,52 @@ async fn playing_three() -> Harness {
 }
 
 #[tokio::test]
+async fn moved_songs_play_next() {
+    let h = playing_three().await;
+    let queue = h.player.snapshot().queue.clone();
+    let uid = |row: usize| queue.items()[row].uid;
+    h.player.send(PlayerCommand::Move {
+        uids: vec![uid(2)],
+        gap: Gap {
+            after: Some(uid(0)),
+            before: Some(uid(1)),
+        },
+    });
+    let last = uid(1);
+    until(&h.player, |s| s.queue.items()[2].uid == last).await;
+    assert_eq!(loads_and_preloads(&h.engine.take_calls()), ["next so1.1.3"]);
+}
+
+#[tokio::test]
+async fn a_queue_that_was_removed_and_put_back_plays_on_from_the_same_song() {
+    let h = playing_three().await;
+    h.player.send(PlayerCommand::Next);
+    until(&h.player, |s| s.queue.current_index() == Some(1)).await;
+    let queue = h.player.snapshot().queue.clone();
+    let all: Vec<u64> = queue.items().iter().map(|item| item.uid).collect();
+    let taken = Box::new(queue.taken(&all));
+    h.player.send(PlayerCommand::Remove(all));
+    until(&h.player, |s| {
+        s.queue.is_empty() && s.status == PlaybackStatus::Stopped
+    })
+    .await;
+    h.player.send(PlayerCommand::PutBack(taken));
+    until(&h.player, |s| s.queue.len() == 3).await;
+    assert_eq!(h.player.snapshot().status, PlaybackStatus::Stopped);
+    h.engine.take_calls();
+    h.player.send(PlayerCommand::Play);
+    until(&h.player, |s| s.status == PlaybackStatus::Playing).await;
+    assert_eq!(
+        current_title(&h.player.snapshot()).as_deref(),
+        Some("Song 1.1.2")
+    );
+    assert_eq!(
+        loads_and_preloads(&h.engine.take_calls()),
+        ["load so1.1.2", "next so1.1.3"]
+    );
+}
+
+#[tokio::test]
 async fn songs_dropped_after_the_current_one_play_next() {
     let h = playing_three().await;
     let mut events = h.player.subscribe();

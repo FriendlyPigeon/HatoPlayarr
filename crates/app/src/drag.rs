@@ -2,8 +2,11 @@
 //!
 //! [`handle`] makes something draggable, [`playlist`] is where it can be dropped, and [`edges`]
 //! scrolls the playlists when the pointer nears their top or bottom. [`crate::reorder`] takes care
-//! of drops into the queue, and of putting a song elsewhere in the queue or on a playlist's page;
+//! of drops into the queue, and of putting songs elsewhere in the queue or on a playlist's page;
 //! such a drag starts there, and can end on a playlist just the same.
+//!
+//! [`pickable`] is for clicks with a key held, which select a row and would otherwise play its
+//! song.
 //!
 //! As there, the press lives in the handle's widget state, so a press, drag and release that
 //! arrive in one batch of events still pair up. Where something can be dropped reports every
@@ -20,7 +23,9 @@ use music_core::PlaylistId;
 
 use crate::app::Message;
 use crate::menu::Target;
-use crate::reorder::{self, Key, ListId};
+use crate::pointer::Held;
+use crate::reorder::{self, ListId, Moving};
+use crate::selection::Reach;
 use crate::source::SongSource;
 use crate::theme;
 
@@ -36,8 +41,8 @@ pub struct Drag {
     pub label: String,
     /// What it adds to a playlist or the queue; nothing for an album that isn't here yet.
     pub songs: Option<SongSource>,
-    /// The list it can be put elsewhere in.
-    pub place: Option<(ListId, Key)>,
+    /// The list it can be put elsewhere in, and what moves there.
+    pub place: Option<(ListId, Moving)>,
     /// The pointer, in window coordinates.
     pub at: Point,
     pub speeds: Speeds,
@@ -93,6 +98,17 @@ pub fn clickable<'a>(
     let target = Box::new(target);
     let click = Some(Box::new(click));
     area(content, Role::Handle { target, click })
+}
+
+/// A song's row that a click with Ctrl or Shift held selects. That goes for all of it, links and
+/// buttons included.
+pub fn pickable<'a>(
+    content: impl Into<Element<'a, Message>>,
+    target: Target,
+    held: Held,
+) -> Element<'a, Message> {
+    let target = Box::new(target);
+    area(content, Role::Row { target, held })
 }
 
 /// A playlist's name, to drop things on. With `lit`, it lights up under the pointer.
@@ -163,6 +179,10 @@ enum Role {
         target: Box<Target>,
         click: Option<Box<Message>>,
     },
+    Row {
+        target: Box<Target>,
+        held: Held,
+    },
     Playlist {
         id: PlaylistId,
         lit: bool,
@@ -177,10 +197,12 @@ struct Area<'a> {
     role: Role,
 }
 
-/// Only used by handles.
 #[derive(Debug, Default)]
 struct State {
+    /// Only used by handles.
     press: Option<Press>,
+    /// A row was pressed with a key held, and this is what that selects once it's let go.
+    pick: Option<Reach>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -248,6 +270,7 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<State>();
         let mut content_cursor = cursor;
+        let mut picking = false;
         match (&self.role, event) {
             (
                 Role::Handle { .. },
@@ -284,6 +307,27 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
                 _ => {}
             },
             (
+                Role::Row { held, .. },
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            ) => {
+                state.pick = held.reach().filter(|_| cursor.is_over(bounds));
+                if state.pick.is_some() {
+                    content_cursor = mouse::Cursor::Unavailable;
+                    picking = true;
+                }
+            }
+            (
+                Role::Row { target, .. },
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ) => {
+                // After a drag, what's around this row hides the pointer from it.
+                if let Some(reach) = state.pick.take()
+                    && cursor.is_over(bounds)
+                {
+                    shell.publish(Message::Pick(target.as_ref().clone(), reach));
+                }
+            }
+            (
                 Role::Playlist { id, .. },
                 iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             ) if cursor.is_over(bounds) => {
@@ -310,6 +354,9 @@ impl Widget<Message, Theme, Renderer> for Area<'_> {
             shell,
             viewport,
         );
+        if picking {
+            shell.capture_event();
+        }
     }
 
     fn mouse_interaction(

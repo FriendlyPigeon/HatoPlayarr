@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use music_core::{
-    AlbumId, ArtistId, ArtistRef, LibraryProvider, Playlist, PlaylistId, RandomSongsQuery, Song,
-    SongId,
+    AlbumId, ArtistId, ArtistRef, LibraryProvider, Playlist, PlaylistDetail, PlaylistId,
+    RandomSongsQuery, Song, SongId,
 };
 
 use crate::services::describe;
@@ -154,19 +154,123 @@ pub async fn add_to_playlist(
     })
 }
 
-/// Take what was added out of the playlist again, wherever it is by now. Returns how many songs
-/// that were.
-pub async fn undo_add(library: Arc<dyn LibraryProvider>, added: Added) -> Result<usize, String> {
+/// Take what was added out of the playlist again, wherever it is by now.
+pub async fn undo_add(library: Arc<dyn LibraryProvider>, added: Added) -> Result<Removed, String> {
     let current = library
         .playlist(&added.playlist)
         .await
         .map_err(|e| describe(&e))?;
-    let positions = positions_of(&current.songs, &added.added);
+    let songs = positions_of(&current.songs, &added.added)
+        .into_iter()
+        .map(|at| (at, current.songs[at].id.clone()))
+        .collect();
+    remove(library, current.playlist, songs).await
+}
+
+/// Songs taken out of a playlist and where they were, from top to bottom.
+#[derive(Debug, Clone)]
+pub struct Removed {
+    pub playlist: PlaylistId,
+    pub name: String,
+    pub songs: Vec<(usize, SongId)>,
+}
+
+impl Removed {
+    pub fn summary(&self) -> String {
+        format!("Removed {} from {}", count(self.songs.len()), self.name)
+    }
+
+    pub fn undone(&self) -> String {
+        format!("Put {} back in {}", count(self.songs.len()), self.name)
+    }
+}
+
+/// Take songs out of a playlist, given where they are in it, from top to bottom.
+pub async fn remove_from_playlist(
+    library: Arc<dyn LibraryProvider>,
+    playlist: PlaylistId,
+    songs: Vec<(usize, SongId)>,
+) -> Result<Removed, String> {
+    let current = still_there(library.as_ref(), &playlist, &songs).await?;
+    remove(library, current.playlist, songs).await
+}
+
+async fn remove(
+    library: Arc<dyn LibraryProvider>,
+    playlist: Playlist,
+    songs: Vec<(usize, SongId)>,
+) -> Result<Removed, String> {
+    let positions: Vec<usize> = songs.iter().map(|(at, _)| *at).collect();
     library
-        .remove_from_playlist(&added.playlist, &positions)
+        .remove_from_playlist(&playlist.id, &positions)
         .await
         .map_err(|e| describe(&e))?;
-    Ok(positions.len())
+    Ok(Removed {
+        playlist: playlist.id,
+        name: playlist.name,
+        songs,
+    })
+}
+
+/// Put songs back that were taken out of a playlist, where they were if the server can do that.
+pub async fn put_back(
+    library: Arc<dyn LibraryProvider>,
+    removed: Removed,
+) -> Result<Removed, String> {
+    let playlist = &removed.playlist;
+    let current = library.playlist(playlist).await;
+    let end = current.map_err(|e| describe(&e))?.songs.len();
+    let ids: Vec<SongId> = removed.songs.iter().map(|(_, id)| id.clone()).collect();
+    library
+        .add_to_playlist(playlist, &ids)
+        .await
+        .map_err(|e| describe(&e))?;
+    if library.capabilities().reorder_playlists {
+        for (done, (at, _)) in removed.songs.iter().enumerate() {
+            // Those before it are in their places already, the others wait at the end.
+            let from = end + done;
+            if *at < from {
+                library
+                    .move_in_playlist(playlist, from, *at)
+                    .await
+                    .map_err(|e| describe(&e))?;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Move songs within a playlist, one after the other; `songs` says which and where they are.
+pub async fn move_in_playlist(
+    library: Arc<dyn LibraryProvider>,
+    playlist: PlaylistId,
+    songs: Vec<(usize, SongId)>,
+    moves: Vec<(usize, usize)>,
+) -> Result<(), String> {
+    still_there(library.as_ref(), &playlist, &songs).await?;
+    for (from, to) in moves {
+        library
+            .move_in_playlist(&playlist, from, to)
+            .await
+            .map_err(|e| describe(&e))?;
+    }
+    Ok(())
+}
+
+/// The playlist as it is now, if these songs are still in these places. Otherwise it was changed
+/// somewhere else, and going by the places would hit other songs.
+async fn still_there(
+    library: &dyn LibraryProvider,
+    playlist: &PlaylistId,
+    songs: &[(usize, SongId)],
+) -> Result<PlaylistDetail, String> {
+    let current = library.playlist(playlist).await.map_err(|e| describe(&e))?;
+    let there = |(at, id): &(usize, SongId)| current.songs.get(*at).map(|s| &s.id) == Some(id);
+    if songs.iter().all(there) {
+        Ok(current)
+    } else {
+        Err("it was changed somewhere else. The list is up to date now".to_owned())
+    }
 }
 
 /// Where these songs are, each once: the last place, should one be there twice by now.
@@ -248,6 +352,75 @@ mod tests {
         let added = ["new".into(), "newer".into(), "removed since".into()];
         assert_eq!(positions_of(&now, &added), [3, 4]);
         assert_eq!(positions_of(&now, &[]), [0_usize; 0]);
+    }
+
+    /// A library with songs `so1.1.1` to `so1.1.8`, and a playlist with some of them by number.
+    async fn library_with_playlist(songs: &str) -> Arc<dyn LibraryProvider> {
+        let library = music_core::memory::MemoryLibrary::generate(1, 1, 8, &["Rock"]);
+        let ids: Vec<SongId> = songs.chars().map(song).collect();
+        library.create_playlist("Mix", &ids).await.unwrap();
+        Arc::new(library)
+    }
+
+    fn song(number: char) -> SongId {
+        format!("so1.1.{number}").as_str().into()
+    }
+
+    async fn in_playlist(library: &Arc<dyn LibraryProvider>) -> String {
+        let detail = library.playlist(&"Mix".into()).await.unwrap();
+        let ids = detail.songs.iter().map(|song| song.id.as_str());
+        ids.map(|id| id.replace("so1.1.", "")).collect()
+    }
+
+    fn picked(songs: &[(usize, char)]) -> Vec<(usize, SongId)> {
+        songs.iter().map(|(at, n)| (*at, song(*n))).collect()
+    }
+
+    #[tokio::test]
+    async fn removed_songs_go_back_where_they_were() {
+        let library = library_with_playlist("1234515").await;
+        let songs = picked(&[(0, '1'), (3, '4'), (4, '5'), (6, '5')]);
+        let removed = remove_from_playlist(library.clone(), "Mix".into(), songs)
+            .await
+            .unwrap();
+        assert_eq!(removed.summary(), "Removed 4 songs from Mix");
+        assert_eq!(in_playlist(&library).await, "231");
+        // Something else was added meanwhile.
+        let added = add_to_playlist(library.clone(), "Mix".into(), SongSource::Songs(vec![]));
+        added.await.unwrap();
+        library
+            .add_to_playlist(&"Mix".into(), &[song('8')])
+            .await
+            .unwrap();
+        let undone = put_back(library.clone(), removed).await.unwrap();
+        assert_eq!(undone.undone(), "Put 4 songs back in Mix");
+        assert_eq!(in_playlist(&library).await, "12345158");
+    }
+
+    #[tokio::test]
+    async fn only_removes_songs_that_are_still_there() {
+        let library = library_with_playlist("12345").await;
+        let playlist = PlaylistId::from("Mix");
+        library.remove_from_playlist(&playlist, &[0]).await.unwrap();
+        let songs = picked(&[(1, '2'), (2, '3')]);
+        remove_from_playlist(library.clone(), playlist.clone(), songs.clone())
+            .await
+            .unwrap_err();
+        move_in_playlist(library.clone(), playlist, songs, vec![(1, 0), (2, 1)])
+            .await
+            .unwrap_err();
+        assert_eq!(in_playlist(&library).await, "2345", "left alone");
+    }
+
+    #[tokio::test]
+    async fn songs_move_together_in_a_playlist() {
+        let library = library_with_playlist("123456").await;
+        let songs = picked(&[(0, '1'), (2, '3'), (5, '6')]);
+        let moves = crate::reorder::moves(&[0, 2, 5], 4);
+        move_in_playlist(library.clone(), "Mix".into(), songs, moves)
+            .await
+            .unwrap();
+        assert_eq!(in_playlist(&library).await, "241365");
     }
 
     #[test]

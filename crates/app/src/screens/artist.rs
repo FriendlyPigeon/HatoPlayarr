@@ -5,7 +5,6 @@ use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Fill};
 use music_core::{
     Album, Artist, ArtistId, ArtistInfo, LibraryItemId, Mbid, RemoteAlbum, SimilarArtist, Song,
-    SongId,
 };
 
 use crate::app::{Message, PageMessage};
@@ -20,7 +19,8 @@ use crate::screens::profile::{self, Profile};
 use crate::suggestions;
 use crate::theme;
 use crate::widgets::{
-    self, CARD_SIZE, Place, album_card, artist_card, card_wrap, page_scroll, portrait, song_row,
+    self, CARD_SIZE, Place, SongRows, album_card, artist_card, card_wrap, page_scroll, portrait,
+    song_row,
 };
 
 const BIO_PREVIEW_CHARS: usize = 360;
@@ -157,7 +157,7 @@ pub fn view<'a>(
     page: &'a Page,
     state: &'a State,
     ctx: &Ctx<'a>,
-    playing: Option<&'a SongId>,
+    rows: SongRows<'a>,
     web_url: Option<String>,
     starred: bool,
 ) -> Element<'a, Message> {
@@ -305,14 +305,7 @@ pub fn view<'a>(
     if !state.top_songs.is_empty() {
         let mut songs = column![widgets::section_title("Top songs")].spacing(2);
         for (i, song) in state.top_songs.iter().enumerate() {
-            songs = songs.push(song_row(
-                images,
-                id,
-                i,
-                song,
-                playing == Some(&song.id),
-                Some(&state.id),
-            ));
+            songs = songs.push(song_row(rows, i, song, Some(&state.id)));
         }
         content = content.push(songs);
     }

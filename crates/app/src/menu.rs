@@ -16,6 +16,7 @@ use crate::widgets;
 const WIDTH: f32 = 250.0;
 const ITEM_HEIGHT: f32 = 32.0;
 const SEPARATOR_HEIGHT: f32 = 9.0;
+const TITLE_HEIGHT: f32 = 28.0;
 const PADDING: f32 = 6.0;
 /// Keep at least this far from the window's edges.
 const MARGIN: f32 = 8.0;
@@ -30,8 +31,10 @@ pub enum Target {
         page: PageId,
         index: usize,
     },
-    /// A queue entry, by uid.
+    /// A queue entry, by uid, wherever it's shown.
     QueueItem(u64),
+    /// Its row in the queue itself, which can be one of several that are selected.
+    QueueRow(u64),
     Album(Album),
     Artist(Artist),
     Playlist(Playlist),
@@ -42,6 +45,8 @@ pub enum Target {
 }
 
 pub enum Entry {
+    /// What the menu is about, where that isn't clear from what was clicked.
+    Title(String),
     Item {
         icon: Icon,
         label: String,
@@ -66,6 +71,11 @@ pub struct Builder {
 }
 
 impl Builder {
+    pub fn title(&mut self, title: String) -> &mut Self {
+        self.entries.push(Entry::Title(title));
+        self
+    }
+
     pub fn item(&mut self, icon: Icon, label: impl Into<String>, message: Message) -> &mut Self {
         self.push(icon, label.into(), message, false)
     }
@@ -99,19 +109,12 @@ impl Builder {
         self
     }
 
-    pub fn favorite(&mut self, item: music_core::LibraryItemId, starred: bool) -> &mut Self {
+    /// Take out of the favorites if `starred`, or add to them; `set` gives the message for either.
+    pub fn favorite(&mut self, starred: bool, set: impl Fn(bool) -> Message) -> &mut Self {
         if starred {
-            self.item(
-                Icon::Heart,
-                "Remove from favorites",
-                Message::ToggleStar(item, false),
-            )
+            self.item(Icon::Heart, "Remove from favorites", set(false))
         } else {
-            self.item(
-                Icon::HeartOutline,
-                "Add to favorites",
-                Message::ToggleStar(item, true),
-            )
+            self.item(Icon::HeartOutline, "Add to favorites", set(true))
         }
     }
 
@@ -139,6 +142,7 @@ impl Menu {
             .entries
             .iter()
             .map(|entry| match entry {
+                Entry::Title(_) => TITLE_HEIGHT,
                 Entry::Item { .. } => ITEM_HEIGHT,
                 Entry::Separator => SEPARATOR_HEIGHT,
             })
@@ -170,6 +174,11 @@ pub fn view(menu: &Menu) -> Element<'_, Message> {
         let mut entries = column![];
         for entry in &menu.entries {
             entries = entries.push(match entry {
+                Entry::Title(title) => container(widgets::muted_line(title, 12.0))
+                    .padding([0, 10])
+                    .height(TITLE_HEIGHT)
+                    .align_y(Alignment::Center)
+                    .into(),
                 Entry::Item {
                     icon,
                     label,
