@@ -3,7 +3,9 @@
 A desktop music player for [Navidrome](https://www.navidrome.org) that can also get the
 albums you're missing via [Lidarr](https://lidarr.audio).
 
-![An artist page: albums in the library, an album missing from it, that album downloading in the play queue, and synced lyrics below it](docs/screenshot.png)
+![An artist page with three songs selected and their right-click menu open, an album downloading in the play queue, and synced lyrics below it](docs/screenshot.png)
+
+https://github.com/user-attachments/assets/890b8a22-da99-47fa-bd94-214f641cdd3b
 
 *Hato* (鳩) is Japanese for pigeon, and *Playarr* is a nod to the \*arr apps.
 
