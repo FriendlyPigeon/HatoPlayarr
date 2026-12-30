@@ -56,10 +56,9 @@ const FADE_STEP: Duration = Duration::from_millis(5);
 const OBS_PATH: u64 = 1;
 const OBS_TIME_POS: u64 = 2;
 const OBS_DURATION: u64 = 3;
-const OBS_PAUSE: u64 = 4;
-const OBS_CACHE_PAUSE: u64 = 5;
-const OBS_IDLE: u64 = 6;
-const OBS_DEVICES: u64 = 7;
+const OBS_CACHE_PAUSE: u64 = 4;
+const OBS_IDLE: u64 = 5;
+const OBS_DEVICES: u64 = 6;
 
 /// What mpv calls the system's default device.
 const DEFAULT_DEVICE: &str = "auto";
@@ -216,6 +215,7 @@ impl PlaybackEngine for MpvEngine {
         state.loaded = false;
         state.failed = false;
         state.pending_seek = None;
+        let pause_changed = state.paused != paused;
         state.paused = paused;
         let deck = self.shared.deck(state.active);
         if !was_fading {
@@ -226,6 +226,9 @@ impl PlaybackEngine for MpvEngine {
         if was_fading {
             deck.set_property("pause", paused)
                 .map_err(mpv_err("pause"))?;
+        }
+        if pause_changed {
+            self.shared.send(EngineEvent::Paused(paused));
         }
         Ok(())
     }
@@ -285,6 +288,7 @@ impl PlaybackEngine for MpvEngine {
 
     fn set_paused(&self, paused: bool) -> Result<()> {
         let mut state = self.shared.lock();
+        let changed = state.paused != paused;
         state.paused = paused;
         if let Some(fade) = &mut state.fade {
             fade.last_step = Instant::now();
@@ -297,7 +301,13 @@ impl PlaybackEngine for MpvEngine {
         self.shared
             .deck(state.active)
             .set_property("pause", paused)
-            .map_err(mpv_err("pause"))
+            .map_err(mpv_err("pause"))?;
+        // Not left to mpv: it says nothing about a deck that starts and is paused right after,
+        // as it only compares with what it reported last.
+        if changed {
+            self.shared.send(EngineEvent::Paused(paused));
+        }
+        Ok(())
     }
 
     fn stop(&self) -> Result<()> {
@@ -404,7 +414,6 @@ fn start_deck(shared: &Arc<Shared>, index: usize, state: &State) -> Result<()> {
     observe("path", Format::String, OBS_PATH)?;
     observe("time-pos", Format::Double, OBS_TIME_POS)?;
     observe("duration", Format::Double, OBS_DURATION)?;
-    observe("pause", Format::Flag, OBS_PAUSE)?;
     observe("paused-for-cache", Format::Flag, OBS_CACHE_PAUSE)?;
     observe("idle-active", Format::Flag, OBS_IDLE)?;
 
@@ -588,10 +597,6 @@ impl Shared {
                     }
                     (OBS_DURATION, PropertyData::Double(seconds)) => {
                         self.send(EngineEvent::Duration(secs(seconds)));
-                    }
-                    // Anything else is left over from before the decks traded places.
-                    (OBS_PAUSE, PropertyData::Flag(paused)) if paused == state.paused => {
-                        self.send(EngineEvent::Paused(paused));
                     }
                     (OBS_CACHE_PAUSE, PropertyData::Flag(waiting)) => {
                         self.send(EngineEvent::Buffering(waiting));
